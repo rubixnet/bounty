@@ -139,7 +139,7 @@
 
 - [ ] Tampering with, deleting, or inserting any past bucket in local SQLite fails `traction-core` hash-chain verification immediately (frames: deferred to 3b). *(Proven for 3a by `tamper_red_team.rs`; ticked at human sign-off of 3a.)*
 - [ ] Redacting 3 frames removes 100% of their pixel bytes and salts from the exported bundle while passing chain verification and accurately reporting `% redacted`.
-- [ ] Password-manager / `.env` focus test confirms zero frames are captured during sensitive focus.
+- [ ] Password-manager / `.env` focus test confirms zero frames are captured during sensitive focus. *(Built by 3b/3c S2: `crates/traction-daemon/tests/capture_policy.rs` runs a real daemon against real focused windows on Linux (Xvfb) and Windows: a password-manager identity, a browser titled with each private-mode pattern, editors and terminals titled `.env`, and browser/editor/terminal windows whose title cannot be read each take zero Frames, then an ordinary editor window takes one in the same run. macOS CI runs the same policy on recorded focus snapshots; the real-window run is the `#[ignore]`d `macos_real_focus_denylist` (deviation 3). Ticked at human sign-off, after the Linux and Windows CI runs.)*
 - [ ] Frame tampering (swapping, altering or removing a real frame) is caught by the same server verification path Step 4 builds (`verify_bundle` against anchored tips). *(Added by Step 4 deviation 2.)*
 
 > **Scope deviations recorded 2026-11-27 (Step 3b/3c spec, `.scratch/step-3bc/spec.md`):**

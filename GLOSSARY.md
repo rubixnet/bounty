@@ -153,7 +153,7 @@ The signed, text-free part of a Frame (`frame_id`, `frame_hash`, `captured_at_ms
 _Avoid_: Frame metadata, frame row
 
 **Visual Proof Mode**:
-Opt-in capture of Frames, off by default (`traction-daemon visual-proof enable`). The only path that ever prompts for macOS Screen Recording.
+Opt-in capture of Frames, off by default (`traction-daemon visual-proof enable`). The only path that ever prompts for macOS Screen Recording. `visual-proof status` is `on`, `off`, `permission_missing` or `unsupported(wayland | macos_version)`.
 _Avoid_: Screenshot mode, screen recording
 
 **Vault**:
@@ -161,8 +161,20 @@ _Avoid_: Screenshot mode, screen recording
 _Avoid_: Frame store, cache
 
 **Capture Nonce**:
-A per-device server secret delivered in the heartbeat reply, from which the daemon derives its scheduled capture times; the server rechecks those times at submission (Step 3b/3c S2). Until a device has one, it schedules by local jitter (`nonce_id: null`).
+A per-device server secret (32 bytes, rotated daily) delivered in the heartbeat reply, from which the daemon derives its scheduled capture times with `traction-core`'s schedule function; the server rechecks those times at submission (Step 3b/3c S2/S3). Until a device has one, and once its last one is older than 7 days, it schedules by local jitter (`nonce_id: null`). Never in a bundle or a log. See `docs/adr/0007`.
 _Avoid_: Seed, jitter key
+
+**Active Project**:
+A Project with a `FILE_MUTATION` or Harness event in the last 5 minutes (`CAPTURE_ACTIVE_WINDOW`). Visual Proof Mode takes no Frame unless one is active.
+_Avoid_: Open project, current project
+
+**Denylist**:
+The fail-closed rule that no Frame is taken while a password manager (matched by app identity), a private/incognito browser window or a focused `.env` file (matched by window title, in memory only) has focus, or while the title of a browser, IDE or terminal window cannot be read. Nothing it matched is stored.
+_Avoid_: Blocklist, privacy filter
+
+**Pin**:
+`traction-daemon vault pin <project_id>`: the Project's Frames never expire, by age or by the Vault size cap, until unpinned.
+_Avoid_: Keep, protect
 
 **Expired Frame**:
 A Frame whose pixels retention deleted after 45 days. Exported like a Redaction but counted apart from user Redactions.
