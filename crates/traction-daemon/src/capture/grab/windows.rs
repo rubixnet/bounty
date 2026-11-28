@@ -7,15 +7,22 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
     HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
     SelectObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+};
 
 use super::{Bgra, Focus, GrabError};
+use crate::capture::policy::{FocusSnapshot, TitleRead};
 
 pub fn focus() -> Option<Focus> {
     // SAFETY: no preconditions; null means no foreground window.
@@ -29,6 +36,66 @@ pub fn focus() -> Option<Focus> {
         token: format!("hwnd:{:x}", hwnd as usize),
         display: (monitor as usize).to_string(),
     })
+}
+
+/// The executable path of the process owning `hwnd`; empty when it cannot
+/// be queried (typically an elevated window), which is category `other`.
+fn process_image(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` came from GetForegroundWindow and `pid` is writable.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return String::new();
+    }
+    // SAFETY: a limited query right needs no elevation.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if process.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 units and `process` is a valid handle.
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: `process` was opened above and is closed exactly once.
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> TitleRead {
+    // SAFETY: a plain query on a window handle; 0 is an empty title or a
+    // failure, and both fail closed in the policy.
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return TitleRead::Unreadable;
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    // SAFETY: `buf` holds `len + 1` UTF-16 units.
+    let read = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if read <= 0 {
+        return TitleRead::Unreadable;
+    }
+    TitleRead::Text(String::from_utf16_lossy(&buf[..read as usize]))
+}
+
+/// The foreground window's identity, category and title, read in one pass.
+pub fn snapshot() -> Option<FocusSnapshot> {
+    // SAFETY: no preconditions; null means no foreground window.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: `hwnd` is a window handle; the flag never returns null.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+    let focus = Focus {
+        token: format!("hwnd:{:x}", hwnd as usize),
+        display: (monitor as usize).to_string(),
+    };
+    // The path lives only for this lookup.
+    let image = process_image(hwnd);
+    Some(FocusSnapshot::windows(&image, focus, window_title(hwnd)))
 }
 
 fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {

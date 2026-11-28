@@ -1,6 +1,9 @@
-//! S1 scheduling: while Visual Proof Mode is on and a Project is active,
-//! one scheduled Frame every 60–90 s from the OS CSPRNG (local jitter,
-//! `nonce_id: null`). S2 replaces the policy and adds the Capture Nonce.
+//! The capture thread. Each tick (1 s while Visual Proof Mode is on) it
+//! reads the clock, the stored Capture Nonce, new `TURN_START` / `TOOL_FAIL`
+//! events, the Project activity and the focused window, hands them to the
+//! [`Engine`] (all policy lives there and in [`super::policy`]) and runs one
+//! `capture-frame` child for an allowed attempt. It also runs the daily
+//! Vault retention pass, whether or not visual proof is on.
 //!
 //! The scheduler marks the window of each child it runs as in flight
 //! ([`InFlight`]); the finalizer does not seal that window until the child
@@ -13,15 +16,22 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
-use traction_core::{FrameRecord, FrameTrigger, TRACTION_RULES_1};
+use traction_core::{FrameRecord, TRACTION_RULES_1};
 
 use super::child::{ChildArgs, ChildReport};
+use super::engine::{Attempt, Engine, Readings};
+use super::nonce::StoredNonce;
+use super::schedule::{Schedule, Slot};
 use super::settings::VisualProof;
-use super::{CAPTURE_ACTIVE_WINDOW, CAPTURE_CHILD_TIMEOUT, grab, local_jitter_interval_ms, runner};
+use super::triggers::{EventTriggers, RateFloor, read_activity};
+use super::{
+    CAPTURE_ACTIVE_WINDOW, CAPTURE_CHILD_TIMEOUT, CAPTURE_MIN_GAP, CAPTURE_NONCE_MAX_AGE,
+    DEFAULT_VAULT_MAX_BYTES, RETENTION_INTERVAL, TRIGGER_FRESHNESS, VAULT_RETENTION, grab,
+    retention, runner,
+};
 use crate::clock::now_ms;
 use crate::log;
-use crate::storage::{DB_FILE, FrameRecordWrite, WriteOp};
+use crate::storage::{FrameRecordWrite, WriteOp};
 use crate::writer::WriterSender;
 
 /// The window start of the capture child now running, if any.
@@ -66,11 +76,21 @@ pub struct CaptureSettings {
     /// The `traction-daemon` binary run as `capture-frame`. `None` uses
     /// this process's own executable.
     pub program: Option<PathBuf>,
-    /// Test-only fixed interval instead of local jitter (and no wait for the
-    /// first window boundary).
+    /// Test-only fixed interval instead of the nonce / local-jitter schedule
+    /// (and no wait for the first window boundary).
     pub interval_override: Option<Duration>,
     pub active_window: Duration,
     pub child_timeout: Duration,
+    /// The shared floor between capture attempts (`CAPTURE_MIN_GAP`).
+    pub min_gap: Duration,
+    /// How long after issue the last Capture Nonce still seeds the schedule.
+    pub nonce_max_age: Duration,
+    /// Frame pixels older than this expire (`VAULT_RETENTION`).
+    pub vault_retention: Duration,
+    /// The Vault size cap in bytes, enforced oldest-first.
+    pub vault_max_bytes: u64,
+    /// How often the retention pass runs.
+    pub retention_interval: Duration,
 }
 
 impl Default for CaptureSettings {
@@ -81,6 +101,11 @@ impl Default for CaptureSettings {
             interval_override: None,
             active_window: CAPTURE_ACTIVE_WINDOW,
             child_timeout: CAPTURE_CHILD_TIMEOUT,
+            min_gap: CAPTURE_MIN_GAP,
+            nonce_max_age: CAPTURE_NONCE_MAX_AGE,
+            vault_retention: VAULT_RETENTION,
+            vault_max_bytes: DEFAULT_VAULT_MAX_BYTES,
+            retention_interval: RETENTION_INTERVAL,
         }
     }
 }
@@ -112,69 +137,112 @@ pub fn spawn(
     let handle = thread::Builder::new()
         .name("traction-capture".to_owned())
         .spawn(move || {
+            let schedule = match settings.interval_override {
+                Some(fixed) => {
+                    Schedule::fixed(u64::try_from(fixed.as_millis()).unwrap_or(u64::MAX).max(1))
+                }
+                None => Schedule::new(),
+            };
+            let mut engine = Engine::new(schedule, RateFloor::new(settings.min_gap));
+            let mut events = EventTriggers::new(now_ms());
             let mut prev_dhash: Option<u64> = None;
-            let mut next_slot: Option<u64> = None;
+            let mut last_retention: Option<u64> = None;
+            let retention_every =
+                u64::try_from(settings.retention_interval.as_millis()).unwrap_or(u64::MAX);
             loop {
                 let now = now_ms();
-                let proof = VisualProof::load(&data_dir);
-                if !proof.enabled {
-                    // Off: no children. The schedule restarts at the first
-                    // window boundary after it is turned on again.
-                    next_slot = None;
-                }
-                // A slot missed by more than the longest interval (sleep, a
-                // stalled machine) restarts the schedule instead of firing a
-                // burst of stale slots.
-                if next_slot.is_some_and(|slot| {
-                    now.saturating_sub(slot) > super::SCHEDULE_BASE_MS + super::SCHEDULE_JITTER_MS
-                }) && settings.interval_override.is_none()
-                {
-                    next_slot = None;
-                }
-                let slot = *next_slot.get_or_insert_with(|| first_slot(now, &settings));
-                if proof.enabled && now >= slot {
-                    next_slot = Some(slot + interval_ms(&settings));
-                    if active(&data_dir, now, settings.active_window) {
-                        let report = capture_once(
-                            &program,
-                            &data_dir,
-                            &in_flight,
-                            &settings,
-                            slot,
-                            prev_dhash,
-                            proof.webp_quality,
-                        );
-                        match report {
-                            Some(ChildReport::Written { ref dhash, .. })
-                            | Some(ChildReport::Duplicate { ref dhash }) => {
-                                prev_dhash = u64::from_str_radix(dhash, 16).ok();
-                            }
-                            _ => {}
-                        }
-                        let sent = match frame_op(&data_dir, report.as_ref(), slot) {
-                            Some(op) => writer.send(op).is_ok(),
-                            None => true,
-                        };
-                        // Only now: the writer queue is FIFO, so the Frame is
-                        // recorded before any batch that seals its window.
-                        in_flight.set(None);
-                        if !sent {
-                            return;
-                        }
+                if last_retention.is_none_or(|last| now.saturating_sub(last) >= retention_every) {
+                    last_retention = Some(now);
+                    let expired = retention::run(
+                        &data_dir,
+                        &writer,
+                        now,
+                        settings.vault_retention,
+                        settings.vault_max_bytes,
+                    );
+                    if expired > 0 {
+                        log::warn_counted("vault retention expired Frame pixels", expired as u64);
                     }
                 }
-                let wait = match (proof.enabled, next_slot) {
-                    (true, Some(slot)) => Duration::from_millis(slot.saturating_sub(now_ms())),
-                    _ => Duration::from_secs(5),
+                let proof = VisualProof::load(&data_dir);
+                // Off, unsupported here or not permitted by the OS: no
+                // children. Everything restarts when it is usable again.
+                let usable = proof.enabled && grab::support().is_ok() && grab::permission_granted();
+                if !usable {
+                    engine.reset();
+                    events = EventTriggers::new(now);
+                    if !wait(&rx, Duration::from_secs(5)) {
+                        return;
+                    }
+                    continue;
                 }
-                .clamp(Duration::from_millis(10), Duration::from_secs(5));
-                match rx.recv_timeout(wait) {
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                let nonce = StoredNonce::load(&data_dir)
+                    .filter(|n| n.usable_at(now, settings.nonce_max_age));
+                let activity = read_activity(&data_dir, now, settings.active_window);
+                let readings = Readings {
+                    now_ms: now,
+                    nonce: nonce.as_ref(),
+                    event: events.poll(&data_dir, now, TRIGGER_FRESHNESS),
+                    activity,
+                    snapshot: if activity.project_active {
+                        grab::snapshot()
+                    } else {
+                        None
+                    },
+                };
+                if let Some(attempt) = engine.step(readings, &mut csprng) {
+                    let report = capture_once(
+                        &program,
+                        &data_dir,
+                        &in_flight,
+                        &settings,
+                        &attempt,
+                        prev_dhash,
+                        proof.webp_quality,
+                    );
+                    if let Some(
+                        ChildReport::Written { dhash, .. } | ChildReport::Duplicate { dhash },
+                    ) = &report
+                    {
+                        prev_dhash = u64::from_str_radix(dhash, 16).ok();
+                    }
+                    let sent = match frame_op(&data_dir, report.as_ref(), &attempt) {
+                        Some(op) => writer.send(op).is_ok(),
+                        None => true,
+                    };
+                    // Only now: the writer queue is FIFO, so the Frame is
+                    // recorded before any batch that seals its window.
+                    in_flight.set(None);
+                    if !sent {
+                        return;
+                    }
+                }
+                let to_slot = engine
+                    .next_due_ms()
+                    .map_or(u64::MAX, |slot| slot.saturating_sub(now_ms()));
+                let pause =
+                    Duration::from_millis(to_slot.min(1_000)).max(Duration::from_millis(10));
+                if !wait(&rx, pause) {
+                    return;
                 }
             }
         })?;
     Ok(CaptureThread { stop, handle })
+}
+
+/// Sleeps up to `pause`; `false` when the thread must stop.
+fn wait(rx: &mpsc::Receiver<()>, pause: Duration) -> bool {
+    matches!(rx.recv_timeout(pause), Err(RecvTimeoutError::Timeout))
+}
+
+/// 32 CSPRNG bytes for local jitter. With no randomness, all zeros: the
+/// shortest interval, never a guess at a secret.
+fn csprng() -> [u8; 32] {
+    let mut r = [0u8; 32];
+    if getrandom::fill(&mut r).is_err() {
+        r = [0u8; 32];
+    }
+    r
 }
 
 fn window_of(ms: u64) -> u64 {
@@ -182,63 +250,24 @@ fn window_of(ms: u64) -> u64 {
     ms / width * width
 }
 
-/// `t₀`: the first window boundary strictly after `now`.
-fn first_slot(now: u64, settings: &CaptureSettings) -> u64 {
-    match settings.interval_override {
-        Some(_) => now,
-        None => window_of(now) + TRACTION_RULES_1.activity_rollup_ms,
-    }
-}
-
-fn interval_ms(settings: &CaptureSettings) -> u64 {
-    if let Some(fixed) = settings.interval_override {
-        return u64::try_from(fixed.as_millis()).unwrap_or(u64::MAX).max(1);
-    }
-    let mut r = [0u8; 32];
-    if getrandom::fill(&mut r).is_err() {
-        // No randomness: skip ahead the longest interval rather than guess.
-        return super::SCHEDULE_BASE_MS + super::SCHEDULE_JITTER_MS - 1;
-    }
-    local_jitter_interval_ms(&r)
-}
-
-/// A Project is active: some Traction Event in the last `window`.
-fn active(data_dir: &Path, now: u64, window: Duration) -> bool {
-    let since = now.saturating_sub(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
-    let read = || -> rusqlite::Result<bool> {
-        let conn = Connection::open_with_flags(
-            data_dir.join(DB_FILE),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM traction_event WHERE timestamp_ms >= ?1)",
-            [i64::try_from(since).unwrap_or(i64::MAX)],
-            |row| row.get(0),
-        )
-    };
-    read().unwrap_or(false)
-}
-
 fn capture_once(
     program: &Path,
     data_dir: &Path,
     in_flight: &InFlight,
     settings: &CaptureSettings,
-    slot: u64,
+    attempt: &Attempt,
     prev_dhash: Option<u64>,
     quality: f32,
 ) -> Option<ChildReport> {
-    // No focus, no Frame (fail closed). The caller clears `in_flight`.
-    let focus = grab::focus()?;
+    // The caller clears `in_flight`.
     let args = ChildArgs {
         data_dir: data_dir.to_path_buf(),
-        display: focus.display,
+        display: attempt.focus.display.clone(),
         prev_dhash,
-        trigger: FrameTrigger::Scheduled,
-        scheduled_at_ms: Some(slot),
-        nonce_id: None,
-        expect_focus: focus.token,
+        trigger: attempt.trigger,
+        scheduled_at_ms: attempt.slot.as_ref().map(|s| s.t_ms),
+        nonce_id: attempt.slot.as_ref().and_then(|s| s.nonce_id.clone()),
+        expect_focus: attempt.focus.token.clone(),
         quality,
     };
     in_flight.set(Some(window_of(now_ms())));
@@ -250,7 +279,7 @@ fn capture_once(
 }
 
 /// The writer op for a `written` report.
-fn frame_op(data_dir: &Path, report: Option<&ChildReport>, slot: u64) -> Option<WriteOp> {
+fn frame_op(data_dir: &Path, report: Option<&ChildReport>, attempt: &Attempt) -> Option<WriteOp> {
     let Some(ChildReport::Written {
         frame_id,
         frame_hash,
@@ -266,9 +295,12 @@ fn frame_op(data_dir: &Path, report: Option<&ChildReport>, slot: u64) -> Option<
         frame_id: frame_id.clone(),
         frame_hash: frame_hash.clone(),
         captured_at_ms: *captured_at_ms,
-        trigger: FrameTrigger::Scheduled,
-        scheduled_at_ms: Some(slot),
-        nonce_id: None,
+        trigger: attempt.trigger,
+        scheduled_at_ms: attempt.slot.as_ref().map(|s| s.t_ms),
+        nonce_id: attempt
+            .slot
+            .as_ref()
+            .and_then(|s: &Slot| s.nonce_id.clone()),
     };
     let vault_file = super::vault::frame_path(data_dir, frame_id);
     if record.validate().is_err() {
@@ -296,16 +328,5 @@ mod tests {
         assert!(!f.allows_sealing_through(360_000));
         f.set(None);
         assert!(f.allows_sealing_through(360_000));
-    }
-
-    #[test]
-    fn the_first_slot_is_the_next_window_boundary() {
-        let s = CaptureSettings::default();
-        assert_eq!(first_slot(0, &s), 120_000);
-        assert_eq!(first_slot(119_999, &s), 120_000);
-        assert_eq!(first_slot(120_000, &s), 240_000);
-        for _ in 0..50 {
-            assert!((60_000..90_000).contains(&interval_ms(&s)));
-        }
     }
 }

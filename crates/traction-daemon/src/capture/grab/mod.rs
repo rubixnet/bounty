@@ -43,6 +43,33 @@ pub struct Focus {
     pub display: String,
 }
 
+/// Whether this host can capture at all, and why not: Wayland (the portal
+/// is never tried) or a macOS older than 14.
+pub fn support() -> Result<(), super::permission::Unsupported> {
+    #[cfg(target_os = "linux")]
+    return super::permission::linux_support(
+        std::env::var_os("DISPLAY").as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+    );
+    #[cfg(target_os = "macos")]
+    return if macos::supported() {
+        Ok(())
+    } else {
+        Err(super::permission::Unsupported::MacosVersion)
+    };
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// Whether the OS has granted screen capture. Never prompts (macOS asks
+/// only in `visual-proof enable`); other OSes have no such permission.
+pub fn permission_granted() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::permission_granted();
+    #[allow(unreachable_code)]
+    true
+}
+
 /// The current focus, or `None` when nothing is focused or this platform
 /// cannot tell (no capture then: fail closed).
 pub fn focus() -> Option<Focus> {
@@ -52,6 +79,20 @@ pub fn focus() -> Option<Focus> {
     return macos::focus();
     #[cfg(windows)]
     return windows::focus();
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The focused window as the policy reads it (identity, category, title),
+/// with the same opaque token [`focus`] would give. `None` when nothing is
+/// focused or this platform cannot tell: no capture then (fail closed).
+pub fn snapshot() -> Option<super::policy::FocusSnapshot> {
+    #[cfg(target_os = "linux")]
+    return linux::snapshot();
+    #[cfg(target_os = "macos")]
+    return macos::snapshot();
+    #[cfg(windows)]
+    return windows::snapshot();
     #[allow(unreachable_code)]
     None
 }

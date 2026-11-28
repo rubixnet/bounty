@@ -6,6 +6,7 @@ use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, ImageFormat, ImageO
 use x11rb::rust_connection::RustConnection;
 
 use super::{Bgra, Focus, GrabError};
+use crate::capture::policy::{FocusSnapshot, TitleRead};
 use crate::presence::platform::linux::{Session, choose};
 
 fn connect() -> Result<(RustConnection, usize), GrabError> {
@@ -17,20 +18,18 @@ fn connect() -> Result<(RustConnection, usize), GrabError> {
     }
 }
 
-pub fn focus() -> Option<Focus> {
-    let (conn, screen) = connect().ok()?;
-    let root = conn.setup().roots.get(screen)?.root;
-    let atom = xproto::intern_atom(&conn, true, b"_NET_ACTIVE_WINDOW")
+/// The focused window: `_NET_ACTIVE_WINDOW`, or the X input focus when
+/// there is no window manager.
+fn focused_window(conn: &RustConnection, root: u32) -> Option<u32> {
+    let atom = xproto::intern_atom(conn, true, b"_NET_ACTIVE_WINDOW")
         .ok()?
         .reply()
         .ok()?
         .atom;
-    // Without a window manager there is no active window property: the
-    // focus is then the X input focus.
     let window = if atom == 0 {
         None
     } else {
-        xproto::get_property(&conn, false, root, atom, AtomEnum::WINDOW, 0, 1)
+        xproto::get_property(conn, false, root, atom, AtomEnum::WINDOW, 0, 1)
             .ok()?
             .reply()
             .ok()?
@@ -38,14 +37,101 @@ pub fn focus() -> Option<Focus> {
             .and_then(|mut v| v.next())
             .filter(|w| *w != 0)
     };
-    let window = match window {
-        Some(window) => window,
-        None => conn.get_input_focus().ok()?.reply().ok()?.focus,
-    };
+    match window {
+        Some(window) => Some(window),
+        None => Some(conn.get_input_focus().ok()?.reply().ok()?.focus),
+    }
+}
+
+pub fn focus() -> Option<Focus> {
+    let (conn, screen) = connect().ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let window = focused_window(&conn, root)?;
     Some(Focus {
         token: format!("x11:{window:x}"),
         display: screen.to_string(),
     })
+}
+
+/// The longest title read, in bytes.
+const MAX_TITLE: u32 = 1024;
+
+fn window_title(conn: &RustConnection, window: u32) -> TitleRead {
+    let read = || -> Option<String> {
+        let net_wm_name = xproto::intern_atom(conn, false, b"_NET_WM_NAME")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let utf8 = xproto::intern_atom(conn, false, b"UTF8_STRING")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let modern = xproto::get_property(conn, false, window, net_wm_name, utf8, 0, MAX_TITLE / 4)
+            .ok()?
+            .reply()
+            .ok()?;
+        if !modern.value.is_empty() {
+            return Some(String::from_utf8_lossy(&modern.value).into_owned());
+        }
+        let legacy = xproto::get_property(
+            conn,
+            false,
+            window,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            0,
+            MAX_TITLE / 4,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+        (!legacy.value.is_empty()).then(|| {
+            legacy
+                .value
+                .iter()
+                .map(|b| char::from(*b))
+                .collect::<String>()
+        })
+    };
+    read().map_or(TitleRead::Unreadable, TitleRead::Text)
+}
+
+/// The focused window's identity, category and title, read in one pass so
+/// the opaque token names the very window that was checked.
+pub fn snapshot() -> Option<FocusSnapshot> {
+    let (conn, screen) = connect().ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let window = focused_window(&conn, root)?;
+    let focus = Focus {
+        token: format!("x11:{window:x}"),
+        display: screen.to_string(),
+    };
+    // "instance\0class\0", matched by the category tables and dropped.
+    let class = xproto::get_property(
+        &conn,
+        false,
+        window,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        0,
+        256,
+    )
+    .ok()
+    .and_then(|cookie| cookie.reply().ok());
+    let (instance, class) = match &class {
+        Some(reply) => {
+            let mut parts = reply.value.split(|b| *b == 0);
+            (
+                String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned(),
+                String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned(),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
+    let title = window_title(&conn, window);
+    Some(FocusSnapshot::x11(&instance, &class, focus, title))
 }
 
 pub fn grab(display: &str) -> Result<Bgra, GrabError> {

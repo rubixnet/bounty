@@ -708,6 +708,10 @@ pub enum WriteOp {
     /// window was already sealed is discarded: its Vault file is deleted and
     /// no record is written (it is never re-sealed).
     Frame(Box<FrameRecordWrite>),
+    /// Vault retention: sets `pixels_state = expired` on each listed Frame
+    /// that still has its pixels and, once that is committed, deletes its
+    /// Vault file. Frame Records are never deleted.
+    ExpireFrames(ExpireFrames),
 }
 
 /// One Frame Record plus its local context (see [`MIGRATION_13`]).
@@ -718,6 +722,13 @@ pub struct FrameRecordWrite {
     pub height: u32,
     /// The Frame's Vault file, deleted when the Frame is discarded.
     pub vault_file: std::path::PathBuf,
+}
+
+/// Frames whose pixels retention expires (see [`WriteOp::ExpireFrames`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpireFrames {
+    /// `(frame_id, Vault file)`.
+    pub files: Vec<(String, std::path::PathBuf)>,
 }
 
 /// The `sync_cursor` row. `terminal_rejections` is the running total.
@@ -769,7 +780,8 @@ impl WriteOp {
             | Self::Commit(_)
             | Self::Rollup(_)
             | Self::SyncCursor(_)
-            | Self::Frame(_) => 0,
+            | Self::Frame(_)
+            | Self::ExpireFrames(_) => 0,
         }
     }
 }
@@ -1088,6 +1100,8 @@ pub fn apply_batch_with(
     sealer: &mut Sealer,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    // Vault files to delete once their `expired` state is committed.
+    let mut expired_files: Vec<std::path::PathBuf> = Vec::new();
     for op in ops {
         match op {
             WriteOp::Event(row) => insert_event(&tx, row)?,
@@ -1148,6 +1162,19 @@ pub fn apply_batch_with(
             WriteOp::Frame(frame) => {
                 insert_frame(&tx, frame)?;
             }
+            WriteOp::ExpireFrames(expire) => {
+                for (frame_id, file) in &expire.files {
+                    let changed = tx
+                        .prepare_cached(
+                            "UPDATE frame SET pixels_state = 'expired'
+                             WHERE frame_id = ?1 AND pixels_state = 'present'",
+                        )?
+                        .execute([frame_id])?;
+                    if changed == 1 {
+                        expired_files.push(file.clone());
+                    }
+                }
+            }
             WriteOp::HookRun(hook) => {
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO session_hook_run
@@ -1169,7 +1196,11 @@ pub fn apply_batch_with(
          WHERE run_id = (SELECT max(run_id) FROM daemon_run)",
     )?
     .execute([now_ms()])?;
-    tx.commit()
+    tx.commit()?;
+    for file in expired_files {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(())
 }
 
 /// Records one `written` capture report for a stopped daemon, through the

@@ -25,6 +25,7 @@
 //! - `visual-proof enable|disable|status [--data-dir <path>]` turns Visual
 //!   Proof Mode (scheduled, encrypted screen Frames sealed into the chain)
 //!   on or off, or prints `on`/`off`. Off by default.
+//! - `vault pin|unpin|pins [<project_id>]` protects a Project's Frames from retention.
 //! - `capture-frame ...` is internal: the child the daemon runs for one Frame
 //!   (it prints one JSON status line).
 //! - `login --server <url> [--data-dir <path>] [--no-browser]` pairs this
@@ -85,6 +86,10 @@ fn run() -> Result<(), String> {
         Some("verify") => {
             args.next();
             return finish(traction_daemon::run_verify(args)?);
+        }
+        Some("vault") => {
+            args.next();
+            return finish(traction_daemon::run_vault(args)?);
         }
         Some("visual-proof") => {
             args.next();

@@ -1,8 +1,9 @@
 //! The Visual Proof Mode flag: `<data-dir>/visual_proof.json`, written by
 //! `traction-daemon visual-proof enable|disable` and read by the scheduler
 //! on every slot, so a running daemon follows it without a restart. Off by
-//! default (no file). Enabling creates `vault.key` (S2 adds the macOS
-//! permission request to `enable`).
+//! default (no file). Enabling creates `vault.key`; the `enable` *command*
+//! (not [`enable`]) also asks macOS for Screen Recording access, the only
+//! place anything does (see [`super::permission`]).
 
 use std::ffi::OsString;
 use std::io;
@@ -10,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::DEFAULT_WEBP_QUALITY;
 use super::vault::VaultKey;
+use super::{DEFAULT_WEBP_QUALITY, grab, permission};
 use crate::audit::Outcome;
 use crate::fsutil::write_atomically;
 
@@ -103,17 +104,27 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<Outcome, String> 
     let fail = |e: io::Error| format!("cannot update {VISUAL_PROOF_FILE}: {e}");
     let stdout = match action.as_str() {
         "enable" => {
+            // The one place that may ask the OS for screen capture access.
+            if let Err(why) = grab::support() {
+                return Ok(Outcome {
+                    stdout: format!("visual proof: unsupported({why}); left off\n"),
+                    code: 1,
+                });
+            }
             enable(&data_dir).map_err(fail)?;
-            "visual proof: on\n".to_owned()
+            if permission::request_access() {
+                "visual proof: on\n".to_owned()
+            } else {
+                "visual proof: enabled, but the OS has not granted screen capture yet \
+                 (permission_missing); no Frames are taken until it does\n"
+                    .to_owned()
+            }
         }
         "disable" => {
             disable(&data_dir).map_err(fail)?;
             "visual proof: off\n".to_owned()
         }
-        "status" => {
-            let on = VisualProof::load(&data_dir).enabled;
-            format!("visual proof: {}\n", if on { "on" } else { "off" })
-        }
+        "status" => format!("visual proof: {}\n", permission::status(&data_dir)),
         _ => return Err(USAGE.to_owned()),
     };
     Ok(Outcome { stdout, code: 0 })

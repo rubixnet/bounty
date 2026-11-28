@@ -436,6 +436,14 @@ impl Client {
                         log::warn("the server's heartbeat answer was not understood");
                         Retry::After(None)
                     })?;
+                // The Capture Nonce seeds the scheduled capture times (Step
+                // 3b S2). It goes to an owner-only data file, never a log.
+                if let Some(nonce) = &response.capture_nonce
+                    && let Err(error) =
+                        crate::capture::nonce::store(&self.data_dir, nonce, now_ms())
+                {
+                    log::error("cannot store the Capture Nonce", &error);
+                }
                 // Timeline Marks are unsigned context (`docs/adr/0005`): a
                 // refused mark never holds the cursor back or is retried.
                 let rejected: Vec<_> = response

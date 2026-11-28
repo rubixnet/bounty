@@ -27,6 +27,7 @@ use objc2_screen_capture_kit::{
 };
 
 use super::{Bgra, Focus, GrabError};
+use crate::capture::policy::{FocusSnapshot, TitleRead};
 
 /// `SCStreamErrorUserDeclined`.
 const SC_STREAM_ERROR_USER_DECLINED: isize = -3801;
@@ -41,6 +42,75 @@ pub fn focus() -> Option<Focus> {
         token: format!("pid:{pid}"),
         display: CGMainDisplayID().to_string(),
     })
+}
+
+/// The frontmost application's identity, category and (with Screen
+/// Recording granted) its front window's title, read in one pass. Without
+/// the permission macOS hides other apps' window names: the title is then
+/// unreadable and the policy fails closed for browser, IDE and terminal.
+pub fn snapshot() -> Option<FocusSnapshot> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = app.processIdentifier();
+    let focus = Focus {
+        token: format!("pid:{pid}"),
+        display: CGMainDisplayID().to_string(),
+    };
+    // The identifier lives only for this lookup.
+    let bundle_id = app
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let title = front_window_title(pid).map_or(TitleRead::Unreadable, TitleRead::Text);
+    Some(FocusSnapshot::macos(&bundle_id, focus, title))
+}
+
+/// The name of `pid`'s frontmost normal window (layer 0), from the window
+/// list (front to back).
+fn front_window_title(pid: i32) -> Option<String> {
+    use std::ffi::c_void;
+
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowName,
+        kCGWindowOwnerPID,
+    };
+
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    for index in 0..list.count() {
+        // SAFETY: the list holds CFDictionaries; the index is in range.
+        let dict = unsafe { list.value_at_index(index) }.cast::<CFDictionary>();
+        // SAFETY: the pointer is a live CFDictionary owned by `list`.
+        let dict = unsafe { dict.as_ref() }?;
+        let number = |key: &CFString| -> Option<i64> {
+            // SAFETY: the key is a CFString constant; values are CFNumbers.
+            let value = unsafe { dict.value(std::ptr::from_ref(key).cast::<c_void>()) };
+            // SAFETY: a non-null value is a live CFNumber owned by `dict`.
+            unsafe { value.cast::<CFNumber>().as_ref() }?.as_i64()
+        };
+        if number(unsafe { kCGWindowOwnerPID }) != Some(i64::from(pid))
+            || number(unsafe { kCGWindowLayer }) != Some(0)
+        {
+            continue;
+        }
+        // SAFETY: as above; the value is a CFString when present.
+        let name = unsafe { dict.value(std::ptr::from_ref(kCGWindowName).cast::<c_void>()) };
+        // SAFETY: a non-null value is a live CFString owned by `dict`.
+        return unsafe { name.cast::<CFString>().as_ref() }.map(|s| s.to_string());
+    }
+    None
+}
+
+/// Whether this macOS can capture at all (14+: `SCScreenshotManager`).
+pub fn supported() -> bool {
+    at_least_macos_14()
+}
+
+/// Whether Screen Recording is granted. Never prompts.
+pub fn permission_granted() -> bool {
+    CGPreflightScreenCaptureAccess()
 }
 
 fn at_least_macos_14() -> bool {

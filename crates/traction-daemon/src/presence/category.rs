@@ -128,6 +128,95 @@ const X11_WM_CLASSES: &[(&str, AppCategory)] = &[
     ("codex", AiDesktop),
 ];
 
+// ---- Password managers (Step 3b S2, denylist) ------------------------------
+//
+// Matched by application identity, never by title. A focused password
+// manager takes no Frame even if a future category table lists it as an
+// ordinary app. Prefix entries cover a vendor's whole family. The lists are
+// documented in `docs/protocol.md` section 4.
+
+/// macOS bundle-ID prefixes (case-insensitive).
+const MACOS_PASSWORD_MANAGER_PREFIXES: &[&str] = &[
+    "com.1password.",
+    "com.agilebits.",
+    "com.bitwarden.",
+    "org.keepassxc.",
+    "org.keepassx.",
+    "com.keepassium.",
+    "com.hicknhacksoftware.macpass",
+    "com.dashlane.",
+    "com.lastpass.",
+    "me.proton.pass",
+    "com.apple.passwords",
+    "com.callpod.",
+    "com.enpass.",
+    "com.nordsec.nordpass",
+    "com.roboform.",
+];
+
+const WINDOWS_PASSWORD_MANAGERS: &[&str] = &[
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "dashlane.exe",
+    "lastpass.exe",
+    "protonpass.exe",
+    "proton pass.exe",
+    "keeper.exe",
+    "enpass.exe",
+    "nordpass.exe",
+    "roboform.exe",
+];
+
+/// X11 `WM_CLASS` strings (either of the pair).
+const X11_PASSWORD_MANAGERS: &[&str] = &[
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "keepass2",
+    "keepassx",
+    "dashlane",
+    "enpass",
+    "proton-pass",
+    "protonpass",
+    "nordpass",
+    "keeper",
+    "seahorse",
+    "org.gnome.seahorse.application",
+    "kwalletmanager5",
+];
+
+/// Whether a macOS bundle identifier is a password manager.
+pub fn macos_is_password_manager(bundle_id: &str) -> bool {
+    MACOS_PASSWORD_MANAGER_PREFIXES.iter().any(|prefix| {
+        bundle_id
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Whether a Windows executable name or path is a password manager.
+pub fn windows_is_password_manager(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let has_exe = name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe");
+    let full = if has_exe {
+        name.to_owned()
+    } else {
+        format!("{name}.exe")
+    };
+    lookup_name(WINDOWS_PASSWORD_MANAGERS, &full)
+}
+
+/// Whether an X11 `WM_CLASS` pair is a password manager.
+pub fn x11_is_password_manager(instance: &str, class: &str) -> bool {
+    lookup_name(X11_PASSWORD_MANAGERS, class) || lookup_name(X11_PASSWORD_MANAGERS, instance)
+}
+
+fn lookup_name(table: &[&str], key: &str) -> bool {
+    table.iter().any(|name| name.eq_ignore_ascii_case(key))
+}
+
 fn lookup(table: &[(&str, AppCategory)], key: &str) -> Option<AppCategory> {
     table
         .iter()
@@ -214,6 +303,39 @@ mod tests {
         assert_eq!(x11_wm_class("unknown", "Claude"), AiDesktop);
         assert_eq!(x11_wm_class("mystery", "Mystery"), Other);
         assert_eq!(x11_wm_class("", ""), Other);
+    }
+
+    #[test]
+    fn password_managers_are_matched_by_identity_on_every_os() {
+        for id in [
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "COM.BITWARDEN.DESKTOP",
+            "org.keepassxc.keepassxc",
+            "com.apple.Passwords",
+        ] {
+            assert!(macos_is_password_manager(id), "{id}");
+        }
+        assert!(!macos_is_password_manager("com.microsoft.VSCode"));
+        assert!(
+            !macos_is_password_manager("com.1password"),
+            "prefix needs the dot"
+        );
+        assert!(!macos_is_password_manager(""));
+        for path in [
+            r"C:\Program Files\1Password\app\8\1Password.exe",
+            "Bitwarden.exe",
+            r"c:\x\KeePassXC.EXE",
+            "keepass",
+        ] {
+            assert!(windows_is_password_manager(path), "{path}");
+        }
+        assert!(!windows_is_password_manager("chrome.exe"));
+        assert!(!windows_is_password_manager(r"C:\x\1password.exe.bak"));
+        assert!(x11_is_password_manager("keepassxc", "KeePassXC"));
+        assert!(x11_is_password_manager("x", "1Password"));
+        assert!(!x11_is_password_manager("Navigator", "firefox"));
+        assert!(!x11_is_password_manager("", ""));
     }
 
     #[test]

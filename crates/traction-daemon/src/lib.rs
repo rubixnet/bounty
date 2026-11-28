@@ -52,22 +52,50 @@ pub use capture::child::{
     ChildArgs, ChildReport, dhash_hex, run as run_capture_frame, store as store_frame,
 };
 #[doc(hidden)]
+pub use capture::engine::{Attempt, Engine, Readings};
+#[doc(hidden)]
 pub use capture::grab::Bgra;
+#[doc(hidden)]
+pub use capture::grab::Focus;
 #[doc(hidden)]
 pub use capture::grab::focus as current_focus;
 #[doc(hidden)]
+pub use capture::grab::snapshot as current_focus_snapshot;
+#[doc(hidden)]
+pub use capture::nonce::{CAPTURE_NONCE_FILE, StoredNonce, store as store_capture_nonce};
+#[doc(hidden)]
+pub use capture::permission::{
+    Status as VisualProofStatus, Unsupported, compose as compose_status,
+};
+#[doc(hidden)]
+pub use capture::policy::{
+    Activity, Decision, DenyReason, FocusSnapshot, PRIVATE_WINDOW_PATTERNS, TitleRead, decide,
+    title_has_env_file, title_is_private_window,
+};
+#[doc(hidden)]
+pub use capture::retention::{
+    PENDING_DIR, PINS_FILE, PendingSubmission, pin as pin_project, pinned as pinned_projects,
+    run_vault, unpin as unpin_project,
+};
+#[doc(hidden)]
 pub use capture::runner::run_child as run_capture_child;
+#[doc(hidden)]
+pub use capture::schedule::{Schedule, Slot};
 pub use capture::scheduler::CaptureSettings;
 #[doc(hidden)]
 pub use capture::settings::run as run_visual_proof;
 pub use capture::settings::{
     VISUAL_PROOF_FILE, disable as disable_visual_proof, enable as enable_visual_proof,
 };
+#[doc(hidden)]
+pub use capture::triggers::{EventTriggers, RateFloor, read_activity};
 pub use capture::vault::{VAULT_DIR, VAULT_KEY_FILE};
 #[doc(hidden)]
 pub use capture::vault::{VaultKey, frame_path, read_frame};
 pub use capture::{
-    CAPTURE_ACTIVE_WINDOW, CAPTURE_CHILD_TIMEOUT, DEFAULT_WEBP_QUALITY, DHASH_SKIP_DISTANCE,
+    CAPTURE_ACTIVE_WINDOW, CAPTURE_CHILD_TIMEOUT, CAPTURE_MIN_GAP, CAPTURE_NONCE_MAX_AGE,
+    DEFAULT_VAULT_MAX_BYTES, DEFAULT_WEBP_QUALITY, DHASH_SKIP_DISTANCE, RETENTION_INTERVAL,
+    TRIGGER_FRESHNESS, VAULT_RETENTION,
 };
 pub use claude_code::config_dir::{CLAUDE_CONFIG_DIR_ENV, claude_config_dir};
 pub use claude_code::hook::{HOOK_PATH as CLAUDE_CODE_HOOK_PATH, MAX_HOOK_BODY_BYTES};

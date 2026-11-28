@@ -67,8 +67,48 @@ fn no_macos_permission_prompting_call_exists_anywhere_in_the_crate() {
         ["CGEventTap", "Create"].concat(),
         ["AXIsProcessTrusted", "WithOptions"].concat(),
         ["CGRequestListen", "EventAccess"].concat(),
-        ["CGRequestScreenCapture", "Access"].concat(),
     ]);
+}
+
+/// Step 3b S2 (Q6): `visual-proof enable` is the only path that asks macOS
+/// for Screen Recording access. The request is named in exactly one place
+/// (the `request_access` wrapper), and that wrapper is called from exactly
+/// one place (the `enable` command), so install, startup and every other
+/// command can only ever check.
+#[test]
+fn only_visual_proof_enable_requests_screen_recording_access() {
+    let request = ["CGRequestScreenCapture", "Access"].concat();
+    let mut named = Vec::new();
+    let mut calls = Vec::new();
+    for (path, text) in crate_sources() {
+        let unix = path.to_string_lossy().replace('\\', "/");
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap_or_default();
+            if code.contains(&request) {
+                named.push(unix.clone());
+            }
+            if code.contains("request_access()") && !code.contains("fn request_access") {
+                calls.push(unix.clone());
+            }
+        }
+    }
+    assert_eq!(named.len(), 1, "the request is named once: {named:?}");
+    assert!(named[0].ends_with("src/capture/permission.rs"), "{named:?}");
+    assert_eq!(calls.len(), 1, "one call site: {calls:?}");
+    assert!(calls[0].ends_with("src/capture/settings.rs"), "{calls:?}");
+    let settings = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/capture/settings.rs"),
+    )
+    .expect("read settings");
+    let enable_arm = settings
+        .split("\"enable\" =>")
+        .nth(1)
+        .and_then(|rest| rest.split("\"disable\" =>").next())
+        .expect("the enable arm");
+    assert!(
+        enable_arm.contains("request_access()"),
+        "the call is inside the `enable` command"
+    );
 }
 
 /// The Screen Recording preflight never prompts. Only the `capture-frame`
@@ -85,6 +125,18 @@ fn only_the_macos_grab_checks_screen_recording_access() {
     )
     .expect("read the macOS grab");
     assert!(grab.contains(&["CGPreflightScreenCapture", "Access"].concat()));
+}
+
+/// Wayland reports `unsupported` and never tries the desktop portal (S2, Q6):
+/// no portal name appears anywhere in the crate.
+#[test]
+fn no_code_path_tries_the_screencast_portal() {
+    assert_never_named(&[
+        ["org.freedesktop.", "portal"].concat(),
+        ["xdg-desktop-", "portal"].concat(),
+        ["Screen", "Cast"].concat(),
+        ["pipe", "wire"].concat(),
+    ]);
 }
 
 #[test]

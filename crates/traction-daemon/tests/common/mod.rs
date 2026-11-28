@@ -16,6 +16,7 @@
 
 pub mod chain;
 pub mod fixtures;
+pub mod focus_window;
 pub mod http_server;
 
 use std::io::{Read, Write};

@@ -55,6 +55,10 @@ pub fn submit_project(data_dir: &Path, project_id: &str) -> Result<String, Strin
     let token = read_trimmed(data_dir, SERVER_TOKEN_FILE, "the device token")?;
     let base = base.trim_end_matches('/');
 
+    // Frames of this Project are not expired while the submission runs.
+    let _pending =
+        crate::capture::retention::PendingSubmission::begin(data_dir, project_id, now_ms())
+            .map_err(|e| format!("cannot mark the submission pending: {e}"))?;
     let staging = data_dir.join(format!("submit-{}.tmp", std::process::id()));
     let exported = export_bundle(data_dir, project_id, &staging, now_ms());
     let bytes = exported

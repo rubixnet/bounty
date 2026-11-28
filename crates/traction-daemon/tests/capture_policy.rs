@@ -1,0 +1,521 @@
+//! Seam: Visual Proof Mode S2, capture policy (spec "Testing seams" row S2,
+//! Gate 3).
+//!
+//! - **Linux (Xvfb) and Windows, real windows**: a real daemon, with a real
+//!   focused window of each denied kind, takes zero Frames over a scheduled
+//!   run (and event triggers), then takes one when an allowed window
+//!   takes the focus (so the zeros are the policy, not a broken pipeline).
+//! - **Every OS (the macOS CI path, deviation 3)**: the same policy against
+//!   recorded focus snapshots (the real identity strings of each OS), plus
+//!   the `Engine` rules: `other` never, no activity no Frames, the 20 s floor.
+//! - `#[ignore] macos_real_focus_denylist` is for the human on macOS.
+
+mod common;
+
+use std::time::Duration;
+
+use traction_core::{AppCategory, FrameTrigger};
+use traction_daemon::{
+    Activity, Decision, DenyReason, FocusSnapshot, PRIVATE_WINDOW_PATTERNS, TitleRead, decide,
+};
+
+const GO: Activity = Activity {
+    project_active: true,
+    paused: false,
+};
+
+fn focus() -> traction_daemon::Focus {
+    traction_daemon::Focus {
+        token: "recorded:1".into(),
+        display: "0".into(),
+    }
+}
+
+fn text(t: &str) -> TitleRead {
+    TitleRead::Text(t.to_owned())
+}
+
+fn denied(snapshot: FocusSnapshot) -> DenyReason {
+    match decide(GO, Some(snapshot)) {
+        Decision::Deny(reason) => reason,
+        Decision::Allow(_) => panic!("a Frame was allowed"),
+    }
+}
+
+fn allowed(snapshot: FocusSnapshot) -> bool {
+    matches!(decide(GO, Some(snapshot)), Decision::Allow(_))
+}
+
+/// One recorded window per OS: `(label, snapshot builder)`. The identity
+/// strings are what each OS really reports (bundle id, executable path,
+/// `WM_CLASS`).
+type Recorded = (&'static str, fn(TitleRead) -> FocusSnapshot);
+
+fn browsers() -> Vec<Recorded> {
+    vec![
+        ("macOS Chrome", |t| {
+            FocusSnapshot::macos("com.google.Chrome", focus(), t)
+        }),
+        ("macOS Safari", |t| {
+            FocusSnapshot::macos("com.apple.Safari", focus(), t)
+        }),
+        ("macOS Firefox", |t| {
+            FocusSnapshot::macos("org.mozilla.firefox", focus(), t)
+        }),
+        ("Windows Edge", |t| {
+            FocusSnapshot::windows(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                focus(),
+                t,
+            )
+        }),
+        ("Windows Firefox", |t| {
+            FocusSnapshot::windows(r"C:\Program Files\Mozilla Firefox\firefox.exe", focus(), t)
+        }),
+        ("X11 Chromium", |t| {
+            FocusSnapshot::x11("chromium", "Chromium", focus(), t)
+        }),
+        ("X11 Firefox", |t| {
+            FocusSnapshot::x11("Navigator", "firefox", focus(), t)
+        }),
+    ]
+}
+
+fn editors() -> Vec<Recorded> {
+    vec![
+        ("macOS VS Code", |t| {
+            FocusSnapshot::macos("com.microsoft.VSCode", focus(), t)
+        }),
+        ("macOS RustRover", |t| {
+            FocusSnapshot::macos("com.jetbrains.rustrover", focus(), t)
+        }),
+        ("macOS Zed", |t| {
+            FocusSnapshot::macos("dev.zed.Zed", focus(), t)
+        }),
+        ("Windows VS Code", |t| {
+            FocusSnapshot::windows(
+                r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+                focus(),
+                t,
+            )
+        }),
+        ("X11 Sublime", |t| {
+            FocusSnapshot::x11("sublime_text", "Sublime_text", focus(), t)
+        }),
+        ("macOS iTerm", |t| {
+            FocusSnapshot::macos("com.googlecode.iterm2", focus(), t)
+        }),
+        ("Windows Terminal", |t| {
+            FocusSnapshot::windows(r"C:\Program Files\WindowsApps\wt.exe", focus(), t)
+        }),
+        ("X11 gnome-terminal", |t| {
+            FocusSnapshot::x11("gnome-terminal-server", "Gnome-terminal", focus(), t)
+        }),
+    ]
+}
+
+#[test]
+fn a_password_manager_is_refused_on_every_os_by_identity_alone() {
+    let titles = [text("Vault"), text("main.rs"), TitleRead::Unreadable];
+    for t in titles {
+        for snapshot in [
+            FocusSnapshot::macos("com.1password.1password", focus(), t.clone()),
+            FocusSnapshot::macos("com.agilebits.onepassword7", focus(), t.clone()),
+            FocusSnapshot::macos("com.bitwarden.desktop", focus(), t.clone()),
+            FocusSnapshot::macos("org.keepassxc.keepassxc", focus(), t.clone()),
+            FocusSnapshot::windows(
+                r"C:\Program Files\1Password\app\8\1Password.exe",
+                focus(),
+                t.clone(),
+            ),
+            FocusSnapshot::windows(
+                r"C:\Program Files\Bitwarden\Bitwarden.exe",
+                focus(),
+                t.clone(),
+            ),
+            FocusSnapshot::windows(
+                r"C:\Program Files\KeePassXC\KeePassXC.exe",
+                focus(),
+                t.clone(),
+            ),
+            FocusSnapshot::x11("1password", "1Password", focus(), t.clone()),
+            FocusSnapshot::x11("bitwarden", "Bitwarden", focus(), t.clone()),
+            FocusSnapshot::x11("keepassxc", "KeePassXC", focus(), t.clone()),
+        ] {
+            assert_eq!(denied(snapshot), DenyReason::PasswordManager);
+        }
+    }
+}
+
+#[test]
+fn every_private_mode_pattern_in_every_recorded_browser_takes_no_frame() {
+    for (label, browser) in browsers() {
+        for pattern in PRIVATE_WINDOW_PATTERNS {
+            let title = format!("Rust docs{pattern} - Browser");
+            assert_eq!(
+                denied(browser(text(&title))),
+                DenyReason::PrivateWindow,
+                "{label}: {title}"
+            );
+        }
+        // The same windows in normal mode are captured.
+        assert!(allowed(browser(text("Rust docs - Browser"))), "{label}");
+    }
+}
+
+#[test]
+fn a_focused_env_file_in_any_recorded_editor_or_terminal_takes_no_frame() {
+    for (label, app) in editors() {
+        for title in [
+            ".env - project - Visual Studio Code",
+            "\u{25cf} .env.local \u{2014} project",
+            "project \u{2013} .env",
+            "prod.env - project",
+            "nvim .env.production",
+        ] {
+            assert_eq!(
+                denied(app(text(title))),
+                DenyReason::EnvFile,
+                "{label}: {title}"
+            );
+        }
+        assert!(allowed(app(text("main.rs - project"))), "{label}");
+    }
+}
+
+#[test]
+fn an_unreadable_title_fails_closed_for_every_browser_editor_and_terminal() {
+    for (label, app) in browsers().into_iter().chain(editors()) {
+        assert_eq!(
+            denied(app(TitleRead::Unreadable)),
+            DenyReason::TitleUnreadable,
+            "{label}"
+        );
+        assert_eq!(
+            denied(app(text(""))),
+            DenyReason::TitleUnreadable,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn other_apps_are_never_captured_and_an_ai_desktop_app_is() {
+    for snapshot in [
+        FocusSnapshot::macos("com.spotify.client", focus(), text("Song")),
+        FocusSnapshot::windows(r"C:\Windows\notepad.exe", focus(), text("Untitled")),
+        FocusSnapshot::x11("mystery", "Mystery", focus(), text("main.rs")),
+        FocusSnapshot::x11("mystery", "Mystery", focus(), TitleRead::Unreadable),
+    ] {
+        assert_eq!(denied(snapshot), DenyReason::CategoryNotCaptured);
+    }
+    let chat = FocusSnapshot::macos("com.anthropic.claudefordesktop", focus(), text("Claude"));
+    assert_eq!(chat.category(), AppCategory::AiDesktop);
+    assert!(allowed(chat));
+}
+
+#[test]
+fn no_title_pattern_match_or_app_name_survives_the_decision() {
+    // The decision is a closed enum or an opaque token: nothing the user was
+    // looking at can be read back from it.
+    let canary = "CANARY-secret-incognito-project";
+    let snapshot = FocusSnapshot::macos(
+        "com.google.Chrome",
+        focus(),
+        text(&format!("{canary} (Incognito)")),
+    );
+    let decision = decide(GO, Some(snapshot));
+    let printed = format!("{decision:?}");
+    assert_eq!(printed, "Deny(PrivateWindow)");
+    assert!(!printed.contains(canary) && !printed.contains("Chrome"));
+    let allowed = decide(
+        GO,
+        Some(FocusSnapshot::macos(
+            "com.google.Chrome",
+            focus(),
+            text(&format!("{canary} - docs")),
+        )),
+    );
+    let printed = format!("{allowed:?}");
+    assert!(
+        !printed.contains(canary) && !printed.contains("Chrome"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn the_mixed_trigger_floor_holds_end_to_end() {
+    use traction_daemon::{Engine, RateFloor, Readings, Schedule};
+    let mut engine = Engine::new(
+        Schedule::fixed(60_000),
+        RateFloor::new(Duration::from_secs(20)),
+    );
+    let ide = || {
+        Some(FocusSnapshot::macos(
+            "com.microsoft.VSCode",
+            focus(),
+            text("main.rs"),
+        ))
+    };
+    let mut attempts = Vec::new();
+    // Every 2 s for 2 minutes, with a TURN_START and a TOOL_FAIL in each
+    // 10 s: attempts must stay at least 20 s apart.
+    for step in 0..60u64 {
+        let now = 1_000 + step * 2_000;
+        let event = match step % 5 {
+            1 => Some(FrameTrigger::TurnStart),
+            3 => Some(FrameTrigger::ToolFail),
+            _ => None,
+        };
+        let attempt = engine.step(
+            Readings {
+                now_ms: now,
+                nonce: None,
+                event,
+                activity: GO,
+                snapshot: ide(),
+            },
+            &mut || [0; 32],
+        );
+        if attempt.is_some() {
+            attempts.push(now);
+        }
+    }
+    assert!(attempts.len() >= 5, "{attempts:?}");
+    assert!(
+        attempts.windows(2).all(|w| w[1] - w[0] >= 20_000),
+        "{attempts:?}"
+    );
+}
+
+/// For the human on macOS (deviation 3): focus a window of the kind named by
+/// `TRACTION_EXPECT_DENY` (`password_manager`, `private`, `env`,
+/// `unreadable`) within 10 s of starting, with Screen Recording granted to the
+/// test runner, and the real macOS reading must refuse it.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs a human to focus a real window and Screen Recording"]
+fn macos_real_focus_denylist() {
+    let expect = std::env::var("TRACTION_EXPECT_DENY").expect("TRACTION_EXPECT_DENY");
+    eprintln!("focus the {expect} window now...");
+    std::thread::sleep(Duration::from_secs(10));
+    let snapshot = traction_daemon::current_focus_snapshot();
+    let reason = match decide(GO, snapshot) {
+        Decision::Deny(reason) => reason,
+        Decision::Allow(_) => panic!("the real {expect} window was allowed"),
+    };
+    let want = match expect.as_str() {
+        "password_manager" => DenyReason::PasswordManager,
+        "private" => DenyReason::PrivateWindow,
+        "env" => DenyReason::EnvFile,
+        "unreadable" => DenyReason::TitleUnreadable,
+        other => panic!("unknown expectation {other}"),
+    };
+    assert_eq!(reason, want);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+mod gate3 {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use rusqlite::Connection;
+    use traction_daemon::{DB_FILE, enable_visual_proof};
+
+    use super::common::focus_window::{
+        App, BROWSER, EDITOR, FocusedWindow, OTHER, PASSWORD_MANAGER, TERMINAL,
+    };
+    use super::common::{self, TestDaemon};
+    use super::*;
+
+    const BIN: &str = env!("CARGO_BIN_EXE_traction-daemon");
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn frames(dir: &Path) -> i64 {
+        Connection::open(dir.join(DB_FILE))
+            .and_then(|db| db.query_row("SELECT count(*) FROM frame", [], |r| r.get(0)))
+            .unwrap_or(0)
+    }
+
+    /// A turn start (`PROMPT_SUBMIT`) Harness event, as if a turn had just begun.
+    fn turn_start(dir: &Path, n: u64) {
+        let db = Connection::open(dir.join(DB_FILE)).unwrap();
+        db.execute(
+            "INSERT INTO traction_event
+                 (event_id, schema_version, timestamp_ms, harness_id, session_id,
+                  parent_orchestrator_id, event_type, end_reason, cwd, project_id, model_id,
+                  network_class, attribution_source, prompt_char_len, repo_symbol_hits,
+                  has_stacktrace, tool_name, exit_code, diff_lines_delta, mutation_kind)
+             VALUES (?1, 1, ?2, 'claude-code', 's1', NULL, 'PROMPT_SUBMIT', NULL, '/code/alpha',
+                     'dir:alpha', NULL, 'cloud_api', 'harness_hook', 10, 0, NULL, NULL, NULL, NULL, NULL)",
+            rusqlite::params![
+                format!("019a7c2e-8b4d-7000-9000-{n:012x}"),
+                i64::try_from(now_ms()).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn denied_case(dir: &Path, app: &App, title: Option<&str>, n: u64) {
+        let _window = FocusedWindow::open(app, title);
+        // Both the scheduled slots (every 300 ms) and a turn trigger fire.
+        turn_start(dir, n);
+        std::thread::sleep(Duration::from_millis(1_800));
+        assert_eq!(
+            frames(dir),
+            0,
+            "a Frame was taken while {} had focus (title {title:?})",
+            app.class
+        );
+    }
+
+    #[test]
+    fn gate_3_real_denied_windows_take_zero_frames_and_an_allowed_one_takes_some() {
+        if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none() {
+            assert!(std::env::var_os("CI").is_none(), "CI runs under Xvfb");
+            eprintln!("SKIPPED (no X display)");
+            return;
+        }
+        let mut daemon = TestDaemon::start_with(|c| {
+            c.capture.program = Some(BIN.into());
+            c.capture.interval_override = Some(Duration::from_millis(300));
+            c.capture.min_gap = Duration::from_millis(1);
+            c.capture.active_window = Duration::from_secs(100 * 365 * 86_400);
+        });
+        let dir = daemon.data_dir().to_path_buf();
+        enable_visual_proof(&dir).unwrap();
+        {
+            let db = Connection::open(dir.join(DB_FILE)).unwrap();
+            common::chain::event(&db, 1, common::chain::ALPHA, now_ms());
+        }
+        let mut n = 100;
+        let mut next = || {
+            n += 1;
+            n
+        };
+
+        // A password manager's identity, whatever its title.
+        denied_case(&dir, &PASSWORD_MANAGER, Some("Vault"), next());
+        denied_case(&dir, &PASSWORD_MANAGER, Some("main.rs - project"), next());
+        // A browser window titled with each private-mode pattern.
+        for pattern in PRIVATE_WINDOW_PATTERNS {
+            let title = format!("Rust docs{pattern} - Browser");
+            denied_case(&dir, &BROWSER, Some(&title), next());
+        }
+        // An editor (and a terminal) whose title holds `.env`.
+        denied_case(
+            &dir,
+            &EDITOR,
+            Some(".env - project - Visual Studio Code"),
+            next(),
+        );
+        denied_case(&dir, &TERMINAL, Some("nvim .env.local"), next());
+        // A browser, editor and terminal window whose title cannot be read.
+        denied_case(&dir, &BROWSER, None, next());
+        denied_case(&dir, &EDITOR, None, next());
+        denied_case(&dir, &TERMINAL, None, next());
+        // An app that is not a dev tool.
+        denied_case(&dir, &OTHER, Some("main.rs - project"), next());
+        assert_eq!(frames(&dir), 0);
+
+        // The control: an ordinary editor window is captured in this very run.
+        let _editor = FocusedWindow::open(&EDITOR, Some("main.rs - project - Visual Studio Code"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while frames(&dir) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the allowed window took no Frame"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        daemon.shutdown();
+        // No title, pattern or app name reached SQLite.
+        let db = Connection::open(dir.join(DB_FILE)).unwrap();
+        let mut stmt = db.prepare("SELECT * FROM frame").unwrap();
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..columns {
+                let value: rusqlite::types::Value = row.get(i).unwrap();
+                let text = format!("{value:?}").to_lowercase();
+                for banned in [
+                    "incognito",
+                    "private",
+                    "env",
+                    "keepass",
+                    "vault",
+                    "visual studio",
+                ] {
+                    assert!(!text.contains(banned), "{banned} in a frame row: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// The copied test binary runs this as the Windows helper window (see
+/// `common::focus_window`); in a normal run it returns at once.
+#[cfg(windows)]
+#[test]
+fn focus_window_helper() {
+    common::focus_window::helper_main();
+}
+
+/// `visual-proof status|enable` on a host that cannot capture (a Wayland
+/// session): `enable` reports `unsupported(wayland)`, stores nothing and
+/// never tries the portal.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_wayland_enable_is_refused_without_trying_the_portal() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |action: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_traction-daemon"))
+            .args(["visual-proof", action, "--data-dir"])
+            .arg(dir.path())
+            .env_remove("DISPLAY")
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .output()
+            .unwrap()
+    };
+    let enable = run("enable");
+    assert_eq!(enable.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&enable.stdout).contains("unsupported(wayland)"));
+    assert!(!dir.path().join("visual_proof.json").exists());
+    assert!(!dir.path().join("vault").exists(), "no Vault key either");
+    let status = run("status");
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        "visual proof: unsupported(wayland)\n"
+    );
+}
+
+/// `status` is `off` for a fresh data folder, and `on` once the flag is set
+/// (through the library, which never prompts for any permission).
+#[test]
+fn status_reports_off_then_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_traction-daemon"))
+            .args(["visual-proof", "status", "--data-dir"])
+            .arg(dir.path())
+            .env("DISPLAY", ":0")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(status(), "visual proof: off\n");
+    traction_daemon::enable_visual_proof(dir.path()).unwrap();
+    let after = status();
+    // On macOS without Screen Recording granted the honest answer is
+    // `permission_missing`; elsewhere (and on a granted Mac) it is `on`.
+    assert!(
+        after == "visual proof: on\n" || after == "visual proof: permission_missing\n",
+        "{after}"
+    );
+}

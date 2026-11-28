@@ -410,11 +410,16 @@ fn a_real_scheduled_capture_is_sealed_with_a_matching_frame_digest() {
         eprintln!("SKIPPED (no X display)");
         return;
     }
-    #[cfg(windows)]
-    let _window = foreground::KnownWindow::show();
+    // S2: only `ide`, `terminal`, `browser` and `ai_desktop` windows are
+    // captured, so the real run focuses a real editor window.
+    let _window = common::focus_window::FocusedWindow::open(
+        &common::focus_window::EDITOR,
+        Some("main.rs - project - Visual Studio Code"),
+    );
     let mut daemon = TestDaemon::start_with(|c| {
         c.capture.program = Some(BIN.into());
         c.capture.interval_override = Some(Duration::from_millis(300));
+        c.capture.min_gap = Duration::from_millis(1);
         c.capture.active_window = Duration::from_secs(100 * 365 * 86_400);
     });
     let dir = daemon.data_dir().to_path_buf();
@@ -445,89 +450,10 @@ fn a_real_scheduled_capture_is_sealed_with_a_matching_frame_digest() {
     eprintln!("real capture: {} WebP bytes", webp.len());
 }
 
+/// The copied test binary runs this as the Windows helper window (see
+/// `common::focus_window`); in a normal run it returns at once.
 #[cfg(windows)]
-mod foreground {
-    //! A topmost, foreground window on a pumping thread, so the runner's
-    //! session has a focused window to capture.
-
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
-    use std::thread::JoinHandle;
-    use std::time::Duration;
-
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage, WNDCLASSW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
-    };
-
-    unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        unsafe { DefWindowProcW(h, m, w, l) }
-    }
-
-    pub struct KnownWindow {
-        stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl KnownWindow {
-        pub fn show() -> Self {
-            let stop = Arc::new(AtomicBool::new(false));
-            let flag = stop.clone();
-            let (ready, wait) = mpsc::channel();
-            let thread = std::thread::spawn(move || unsafe {
-                let class: Vec<u16> = "TractionVisualProof\0".encode_utf16().collect();
-                let instance = GetModuleHandleW(std::ptr::null());
-                let mut wc: WNDCLASSW = std::mem::zeroed();
-                wc.lpfnWndProc = Some(proc_);
-                wc.hInstance = instance;
-                wc.lpszClassName = class.as_ptr();
-                wc.hbrBackground = CreateSolidBrush(0x0033_99FF);
-                RegisterClassW(&wc);
-                let hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST,
-                    class.as_ptr(),
-                    class.as_ptr(),
-                    WS_POPUP | WS_VISIBLE,
-                    50,
-                    50,
-                    600,
-                    400,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    instance,
-                    std::ptr::null(),
-                );
-                SetForegroundWindow(hwnd);
-                let _ = ready.send(());
-                while !flag.load(Ordering::SeqCst) {
-                    let mut msg: MSG = std::mem::zeroed();
-                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                DestroyWindow(hwnd);
-            });
-            wait.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(500));
-            Self {
-                stop,
-                thread: Some(thread),
-            }
-        }
-    }
-
-    impl Drop for KnownWindow {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(t) = self.thread.take() {
-                let _ = t.join();
-            }
-        }
-    }
+#[test]
+fn focus_window_helper() {
+    common::focus_window::helper_main();
 }
