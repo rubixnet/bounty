@@ -123,6 +123,7 @@ pub async fn delete_me(
         "DELETE FROM triage_decisions WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
         "DELETE FROM bundles WHERE user_id = $1",
         "DELETE FROM anchors WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",
+        "DELETE FROM capture_nonces WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",
         "DELETE FROM work_buckets WHERE user_id = $1",
         "DELETE FROM activity_rollups WHERE user_id = $1",
         "DELETE FROM timeline_marks WHERE user_id = $1",

@@ -109,6 +109,9 @@ pub struct AnchorPolicy {
     pub rate_limit_burst: u32,
     /// Per-device token bucket: one token back every this many ms.
     pub rate_limit_refill_ms: u64,
+    /// A device's Capture Nonce is replaced this long after it was issued
+    /// (Step 3b S2; one day).
+    pub capture_nonce_rotation_ms: u64,
 }
 
 impl Default for AnchorPolicy {
@@ -121,6 +124,7 @@ impl Default for AnchorPolicy {
             max_body_bytes: 2 * 1024 * 1024,
             rate_limit_burst: 20,
             rate_limit_refill_ms: 2_000,
+            capture_nonce_rotation_ms: 24 * 60 * 60 * 1000,
         }
     }
 }

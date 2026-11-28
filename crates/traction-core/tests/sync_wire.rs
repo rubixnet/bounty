@@ -167,8 +167,25 @@ fn the_heartbeat_response_round_trips_and_refuses_unknown_fields() {
             },
             code: "window_too_old".into(),
         }],
+        capture_nonce: Some(traction_core::CaptureNonce {
+            id: "cn-1".into(),
+            nonce: "ab".repeat(32),
+            issued_at_ms: 1_800_000_000_000,
+        }),
     };
     round_trips(&response);
+    // A server that predates Visual Proof Mode sends no nonce; a response
+    // without one serializes without the key.
+    let bare = HeartbeatResponse {
+        capture_nonce: None,
+        ..response.clone()
+    };
+    round_trips(&bare);
+    assert!(
+        !serde_json::to_string(&bare)
+            .unwrap()
+            .contains("capture_nonce")
+    );
     rejects_extra_at(
         &response,
         &[

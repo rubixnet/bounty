@@ -4,6 +4,7 @@
 //! This crate must stay free of OS, I/O and async dependencies.
 
 mod canonical;
+mod capture_schedule;
 mod chain;
 mod event;
 mod presence;
@@ -16,6 +17,11 @@ mod url_policy;
 mod validate;
 
 pub use canonical::{CanonicalJsonError, canonical_json};
+pub use capture_schedule::{
+    CAPTURE_NONCE_LEN, CaptureNonce, CaptureNonceError, SCHEDULE_BASE_MS, SCHEDULE_JITTER_MS,
+    SCHEDULE_WINDOW_MS, first_slot_after, jitter_interval_ms, next_slot, schedule_interval_ms,
+    slot_on_schedule, slots_between,
+};
 pub use chain::{
     AuditBundle, BUNDLE_SCHEMA, BuildError, BundleBuildError, BundleChain, BundleError,
     BundleInput, BundlePolicy, ChainError, ChainLink, ChainReport, ChainSummary, DeviceRowsSection,

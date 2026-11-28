@@ -448,6 +448,13 @@ pub async fn post_anchors(
             upsert_project(&mut tx, &device.user_id, meta, now_ms).await?;
         }
     }
+    let capture_nonce = crate::capture_nonce::current_or_issue(
+        &mut tx,
+        &device.id,
+        received_us / 1000,
+        policy.capture_nonce_rotation_ms,
+    )
+    .await?;
     tx.commit().await?;
 
     if !classified.buckets.is_empty() {
@@ -461,6 +468,7 @@ pub async fn post_anchors(
         server_received_at_ms: received_us / 1000,
         accepted,
         rejected: classified.rejected,
+        capture_nonce: Some(capture_nonce),
     }))
 }
 

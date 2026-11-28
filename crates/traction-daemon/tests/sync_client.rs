@@ -45,6 +45,7 @@ fn ok(request: &HeartbeatRequest) -> Response {
             server_received_at_ms: 1,
             accepted: accepted_items(request),
             rejected: vec![],
+            capture_nonce: None,
         },
     )
 }
@@ -63,6 +64,7 @@ fn reject_all(request: &HeartbeatRequest, code: &str) -> Response {
                     code: code.into(),
                 })
                 .collect(),
+            capture_nonce: None,
         },
     )
 }

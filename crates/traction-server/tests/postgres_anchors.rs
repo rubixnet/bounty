@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use traction_core::CaptureNonce;
 use traction_core::sync::{AnchorStatus, ErrorBody, HeartbeatResponse};
 use traction_server::config::Config;
 use traction_server::fanout::{LiveEvent, Totals};
@@ -770,4 +771,81 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
             Ok(())
         })
         .unwrap();
+}
+
+fn nonce_of(reply: &Reply) -> traction_core::CaptureNonce {
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    serde_json::from_str::<HeartbeatResponse>(&reply.body)
+        .unwrap()
+        .capture_nonce
+        .expect("every heartbeat reply carries the device's Capture Nonce")
+}
+
+/// Step 3b S2: the Capture Nonce is stable within a rotation period, rotates
+/// after it, every issued nonce is kept, and `DELETE /v1/me` removes them.
+#[tokio::test]
+async fn the_heartbeat_reply_carries_a_capture_nonce_that_rotates_and_goes_with_the_account() {
+    let Some(url) = database_url() else { return };
+    let mut config = Config::default();
+    config.anchor_policy.capture_nonce_rotation_ms = 400;
+    let server = start(&url, config, None).await;
+    let key = device_key(9);
+    let (token, _) = pair(&server, &key, None).await;
+    let window = recent_window();
+
+    let first = nonce_of(
+        &send_heartbeat(&server, &token, &heartbeat(&key, 0, 'a', window, now_ms())).await,
+    );
+    let again = nonce_of(
+        &send_heartbeat(
+            &server,
+            &token,
+            &heartbeat(&key, 1, 'b', window + 120_000, now_ms()),
+        )
+        .await,
+    );
+    assert_eq!(first, again, "stable inside the rotation period");
+    first
+        .key()
+        .expect("a well-formed nonce: 32 bytes of lowercase hex");
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let rotated = nonce_of(
+        &send_heartbeat(
+            &server,
+            &token,
+            &heartbeat(&key, 2, 'c', window + 240_000, now_ms()),
+        )
+        .await,
+    );
+    assert_ne!(rotated.id, first.id);
+    assert_ne!(rotated.nonce, first.nonce);
+    assert!(rotated.issued_at_ms > first.issued_at_ms);
+
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM capture_nonces")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2, "every issued nonce is kept");
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT nonce FROM capture_nonces WHERE id = $1")
+        .bind(&first.id)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(CaptureNonce::hex(&stored.try_into().unwrap()), first.nonce);
+
+    let gone = http(
+        "DELETE",
+        format!("{}/v1/me", server.base),
+        Some(token.clone()),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, 204);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM capture_nonces")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "DELETE /v1/me removes the nonces");
 }
