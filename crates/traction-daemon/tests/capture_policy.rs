@@ -375,24 +375,50 @@ mod gate3 {
         }
     }
 
-    /// One real capture child on the current focus, with no previous dHash:
-    /// its status line, for the control's failure message (it tells a
-    /// duplicate screen from a refused focus or a failed grab).
-    fn direct_capture(dir: &Path) -> String {
+    /// One real capture child on the current focus, chained like the
+    /// daemon's own children: its status line and its dHash, if it reported
+    /// one.
+    fn direct_capture(dir: &Path, prev_dhash: Option<&str>) -> (String, Option<String>) {
         let Some(focus) = traction_daemon::current_focus() else {
-            return "no focus".to_owned();
+            return ("no focus".to_owned(), None);
         };
         let out = std::process::Command::new(BIN)
             .args(["capture-frame", "--data-dir"])
             .arg(dir)
-            .args(["--display", &focus.display, "--prev-dhash", "none"])
+            .args(["--display", &focus.display])
+            .args(["--prev-dhash", prev_dhash.unwrap_or("none")])
             .args(["--trigger", "scheduled", "--scheduled-at-ms", "none"])
             .args(["--nonce-id", "none", "--expect-focus", &focus.token])
             .output();
         match out {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-            Err(e) => format!("not run: {e}"),
+            Ok(out) => {
+                let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                let dhash = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("dhash")?.as_str().map(str::to_owned));
+                (line, dhash)
+            }
+            Err(e) => (format!("not run: {e}"), None),
         }
+    }
+
+    /// Why the running daemon took no Frame of the control window, for its
+    /// failure message: what the daemon itself reads (activity and pause from
+    /// SQLite, failing closed when unreadable), what the policy decides on
+    /// that, and two real children one capture interval apart, the second
+    /// chained on the first's dHash as the daemon chains them (a static
+    /// screen reports `duplicate`).
+    fn control_diagnosis(dir: &Path, active_window: Duration) -> String {
+        let activity = traction_daemon::read_activity(dir, now_ms(), active_window);
+        let decision = decide(activity, traction_daemon::current_focus_snapshot());
+        let (first, dhash) = direct_capture(dir, None);
+        std::thread::sleep(Duration::from_millis(350));
+        let (second, _) = direct_capture(dir, dhash.as_deref());
+        format!(
+            "the daemon reads {activity:?} and the policy decides {decision:?}; \
+             a direct capture child now reports {first}, \
+             and one 350 ms later chained on its dHash reports {second}"
+        )
     }
 
     /// A turn start (`PROMPT_SUBMIT`) Harness event, as if a turn had just begun.
@@ -459,11 +485,12 @@ mod gate3 {
             eprintln!("SKIPPED (no X display)");
             return;
         }
+        let active_window = Duration::from_secs(100 * 365 * 86_400);
         let mut daemon = TestDaemon::start_with(|c| {
             c.capture.program = Some(BIN.into());
             c.capture.interval_override = Some(Duration::from_millis(300));
             c.capture.min_gap = Duration::from_millis(1);
-            c.capture.active_window = Duration::from_secs(100 * 365 * 86_400);
+            c.capture.active_window = active_window;
         });
         let dir = daemon.data_dir().to_path_buf();
         enable_visual_proof(&dir).unwrap();
@@ -571,9 +598,9 @@ mod gate3 {
         while frames_between(&dir, control_from, u64::MAX >> 1) == 0 {
             assert!(
                 Instant::now() < deadline,
-                "the allowed window took no Frame; {}; a direct capture child now reports {}",
+                "the allowed window took no Frame; {}; {}",
                 last_frame(&dir, control_from),
-                direct_capture(&dir)
+                control_diagnosis(&dir, active_window)
             );
             std::thread::sleep(Duration::from_millis(200));
         }
