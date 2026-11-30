@@ -65,6 +65,8 @@ pub use capture::grab::focus as current_focus;
 #[doc(hidden)]
 pub use capture::grab::snapshot as current_focus_snapshot;
 #[doc(hidden)]
+pub use capture::grab::{main_display, permission_granted as screen_capture_granted};
+#[doc(hidden)]
 pub use capture::nonce::{CAPTURE_NONCE_FILE, StoredNonce, store as store_capture_nonce};
 #[doc(hidden)]
 pub use capture::permission::{

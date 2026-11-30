@@ -109,6 +109,10 @@ pub fn supported() -> bool {
 }
 
 /// Whether Screen Recording is granted. Never prompts.
+pub fn main_display() -> String {
+    CGMainDisplayID().to_string()
+}
+
 pub fn permission_granted() -> bool {
     CGPreflightScreenCaptureAccess()
 }

@@ -356,12 +356,12 @@ fn the_child_prints_one_closed_status_line_and_never_opens_sqlite() {
     );
     assert!(out.stderr.is_empty());
     enable_visual_proof(dir.path()).unwrap();
+    let display = traction_daemon::main_display();
     let out = std::process::Command::new(BIN)
         .args(["capture-frame", "--data-dir"])
         .arg(dir.path())
+        .args(["--display", &display])
         .args([
-            "--display",
-            "0",
             "--prev-dhash",
             "none",
             "--trigger",
@@ -387,14 +387,21 @@ fn the_child_prints_one_closed_status_line_and_never_opens_sqlite() {
         ),
         "{report:?}"
     );
+    // macOS: the real ScreenCaptureKit path on the real main display. With
+    // Screen Recording granted (GitHub's macos-latest image grants it) the
+    // grab runs and the focus re-check discards the Frame; without it, a
+    // clean `permission_denied`. Never `error`.
     #[cfg(target_os = "macos")]
-    if std::env::var_os("CI").is_some() {
-        assert_eq!(
-            report,
-            ChildReport::PermissionDenied,
-            "macOS CI has no Screen Recording"
-        );
-    }
+    assert_eq!(
+        report,
+        if traction_daemon::screen_capture_granted() {
+            ChildReport::FocusChanged
+        } else {
+            ChildReport::PermissionDenied
+        },
+        "screen capture granted: {}",
+        traction_daemon::screen_capture_granted()
+    );
     assert!(
         !dir.path().join(DB_FILE).exists(),
         "the child never opens SQLite"

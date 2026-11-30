@@ -70,6 +70,16 @@ pub fn permission_granted() -> bool {
     true
 }
 
+/// The main display's backend id (`--display`): what `focus()` names on
+/// macOS, and `"0"` on the backends that grab the focused screen whatever
+/// the id.
+pub fn main_display() -> String {
+    #[cfg(target_os = "macos")]
+    return macos::main_display();
+    #[allow(unreachable_code)]
+    "0".to_owned()
+}
+
 /// The current focus, or `None` when nothing is focused or this platform
 /// cannot tell (no capture then: fail closed).
 pub fn focus() -> Option<Focus> {
