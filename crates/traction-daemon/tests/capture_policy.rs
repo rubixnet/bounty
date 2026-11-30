@@ -337,9 +337,24 @@ mod gate3 {
             .as_millis() as u64
     }
 
-    fn frames(dir: &Path) -> i64 {
+    /// Frames captured in `[from_ms, to_ms]`. The child re-checks focus
+    /// right after its grab and stamps `captured_at_ms` before that check,
+    /// so a Frame stamped inside a case's interval passed its re-check while
+    /// that case's denied window had focus: a real escape. A Frame of the
+    /// unrelated window that briefly holds focus between two cases is
+    /// stamped before the next case's interval starts and does not count.
+    fn frames_between(dir: &Path, from_ms: u64, to_ms: u64) -> i64 {
         Connection::open(dir.join(DB_FILE))
-            .and_then(|db| db.query_row("SELECT count(*) FROM frame", [], |r| r.get(0)))
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT count(*) FROM frame WHERE captured_at_ms BETWEEN ?1 AND ?2",
+                    rusqlite::params![
+                        i64::try_from(from_ms).unwrap(),
+                        i64::try_from(to_ms).unwrap()
+                    ],
+                    |r| r.get(0),
+                )
+            })
             .unwrap_or(0)
     }
 
@@ -365,8 +380,17 @@ mod gate3 {
     /// Focuses a real window of `app` titled `title`, checks that the policy
     /// refuses it for exactly `reason` (read from the real focused window),
     /// and that the running daemon takes no Frame while it has focus.
-    fn denied_case(dir: &Path, app: &App, title: Option<&str>, reason: DenyReason, n: u64) {
+    /// Returns the case's focus interval, rechecked once the run settles.
+    fn denied_case(
+        dir: &Path,
+        app: &App,
+        title: Option<&str>,
+        reason: DenyReason,
+        n: u64,
+    ) -> (u64, u64, String) {
         let _window = FocusedWindow::open(app, title);
+        // From here the helper's own window holds focus (`open` waits for it).
+        let from = now_ms();
         match decide(GO, traction_daemon::current_focus_snapshot()) {
             Decision::Deny(got) => assert_eq!(
                 got, reason,
@@ -381,12 +405,14 @@ mod gate3 {
         // Both the scheduled slots (every 300 ms) and a turn trigger fire.
         turn_start(dir, n);
         std::thread::sleep(Duration::from_millis(1_800));
+        let to = now_ms();
+        let what = format!("{} (title {title:?})", app.class);
         assert_eq!(
-            frames(dir),
+            frames_between(dir, from, to),
             0,
-            "a Frame was taken while {} had focus (title {title:?})",
-            app.class
+            "a Frame was taken while {what} had focus"
         );
+        (from, to, what)
     }
 
     #[test]
@@ -414,37 +440,50 @@ mod gate3 {
             n
         };
 
+        let mut cases = Vec::new();
         // A password manager's identity, whatever its title.
         let pm = DenyReason::PasswordManager;
-        denied_case(&dir, &PASSWORD_MANAGER, Some("Vault"), pm, next());
-        denied_case(
+        cases.push(denied_case(
+            &dir,
+            &PASSWORD_MANAGER,
+            Some("Vault"),
+            pm,
+            next(),
+        ));
+        cases.push(denied_case(
             &dir,
             &PASSWORD_MANAGER,
             Some("main.rs - project"),
             pm,
             next(),
-        );
+        ));
         // A browser window titled with each private-mode pattern, and an
         // editor window too.
         for pattern in PRIVATE_WINDOW_PATTERNS {
             let title = format!("Rust docs{pattern} - Browser");
             let private = DenyReason::PrivateWindow;
-            denied_case(&dir, &BROWSER, Some(&title), private, next());
+            cases.push(denied_case(&dir, &BROWSER, Some(&title), private, next()));
             let title = format!("main.rs{pattern} - Editor");
-            denied_case(&dir, &EDITOR, Some(&title), private, next());
+            cases.push(denied_case(&dir, &EDITOR, Some(&title), private, next()));
         }
         // An editor (and a terminal) whose title holds `.env`.
         let env = DenyReason::EnvFile;
         let editor_env = ".env - project - Visual Studio Code";
-        denied_case(&dir, &EDITOR, Some(editor_env), env, next());
-        denied_case(
+        cases.push(denied_case(&dir, &EDITOR, Some(editor_env), env, next()));
+        cases.push(denied_case(
             &dir,
             &EDITOR,
             Some("config.env.production - project"),
             env,
             next(),
-        );
-        denied_case(&dir, &TERMINAL, Some("nvim .env.local"), env, next());
+        ));
+        cases.push(denied_case(
+            &dir,
+            &TERMINAL,
+            Some("nvim .env.local"),
+            env,
+            next(),
+        ));
         // A title longer than the X11 read, with `.env` past the cut: X11
         // cannot see the end, so it refuses the title as unreadable; Windows
         // reads the whole title and finds the `.env`.
@@ -454,21 +493,37 @@ mod gate3 {
         } else {
             DenyReason::EnvFile
         };
-        denied_case(&dir, &EDITOR, Some(&long), long_reason, next());
+        cases.push(denied_case(&dir, &EDITOR, Some(&long), long_reason, next()));
         // A browser, editor and terminal window whose title cannot be read.
         let unreadable = DenyReason::TitleUnreadable;
-        denied_case(&dir, &BROWSER, None, unreadable, next());
-        denied_case(&dir, &EDITOR, None, unreadable, next());
-        denied_case(&dir, &TERMINAL, None, unreadable, next());
+        cases.push(denied_case(&dir, &BROWSER, None, unreadable, next()));
+        cases.push(denied_case(&dir, &EDITOR, None, unreadable, next()));
+        cases.push(denied_case(&dir, &TERMINAL, None, unreadable, next()));
         // An app that is not a dev tool.
         let other = DenyReason::CategoryNotCaptured;
-        denied_case(&dir, &OTHER, Some("main.rs - project"), other, next());
-        assert_eq!(frames(&dir), 0);
+        cases.push(denied_case(
+            &dir,
+            &OTHER,
+            Some("main.rs - project"),
+            other,
+            next(),
+        ));
+        // Once every capture child has settled, recheck each interval: a
+        // Frame recorded after its case returned is still caught.
+        std::thread::sleep(Duration::from_secs(2));
+        for (from, to, what) in &cases {
+            assert_eq!(
+                frames_between(&dir, *from, *to),
+                0,
+                "a Frame was taken while {what} had focus"
+            );
+        }
 
         // The control: an ordinary editor window is captured in this very run.
         let _editor = FocusedWindow::open(&EDITOR, Some("main.rs - project - Visual Studio Code"));
+        let control_from = now_ms();
         let deadline = Instant::now() + Duration::from_secs(60);
-        while frames(&dir) == 0 {
+        while frames_between(&dir, control_from, u64::MAX >> 1) == 0 {
             assert!(
                 Instant::now() < deadline,
                 "the allowed window took no Frame"

@@ -142,8 +142,9 @@ mod windows {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-        GetWindowTextLengthW, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-        SetForegroundWindow, TranslateMessage, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage, WNDCLASSW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     use super::App;
@@ -172,10 +173,15 @@ mod windows {
                 .env(TITLE_ENV, title.unwrap_or(NO_TITLE))
                 .spawn()
                 .expect("run the copied test binary");
-            // Wait until that window really is the foreground window.
+            // Wait until the helper's own window is the foreground window
+            // with the requested title. The process check matters for
+            // `title: None`: any other window with an empty title (the
+            // taskbar, a helper that is closing) would match the title alone.
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                if foreground_title().as_deref() == title.or(Some("")) {
+                if foreground_pid() == Some(child.id())
+                    && foreground_title().as_deref() == title.or(Some(""))
+                {
                     break;
                 }
                 assert!(
@@ -192,6 +198,19 @@ mod windows {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+    }
+
+    fn foreground_pid() -> Option<u32> {
+        // SAFETY: plain queries; a null window is none.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            (pid != 0).then_some(pid)
         }
     }
 
