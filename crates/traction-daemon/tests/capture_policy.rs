@@ -358,6 +358,26 @@ mod gate3 {
             .unwrap_or(0)
     }
 
+    /// One real capture child on the current focus, with no previous dHash:
+    /// its status line, for the control's failure message (it tells a
+    /// duplicate screen from a refused focus or a failed grab).
+    fn direct_capture(dir: &Path) -> String {
+        let Some(focus) = traction_daemon::current_focus() else {
+            return "no focus".to_owned();
+        };
+        let out = std::process::Command::new(BIN)
+            .args(["capture-frame", "--data-dir"])
+            .arg(dir)
+            .args(["--display", &focus.display, "--prev-dhash", "none"])
+            .args(["--trigger", "scheduled", "--scheduled-at-ms", "none"])
+            .args(["--nonce-id", "none", "--expect-focus", &focus.token])
+            .output();
+        match out {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            Err(e) => format!("not run: {e}"),
+        }
+    }
+
     /// A turn start (`PROMPT_SUBMIT`) Harness event, as if a turn had just begun.
     fn turn_start(dir: &Path, n: u64) {
         let db = Connection::open(dir.join(DB_FILE)).unwrap();
@@ -522,11 +542,20 @@ mod gate3 {
         // The control: an ordinary editor window is captured in this very run.
         let _editor = FocusedWindow::open(&EDITOR, Some("main.rs - project - Visual Studio Code"));
         let control_from = now_ms();
+        // The policy itself allows it (read from the real focused window).
+        assert!(
+            matches!(
+                decide(GO, traction_daemon::current_focus_snapshot()),
+                Decision::Allow(_)
+            ),
+            "the policy refused the control editor window"
+        );
         let deadline = Instant::now() + Duration::from_secs(60);
         while frames_between(&dir, control_from, u64::MAX >> 1) == 0 {
             assert!(
                 Instant::now() < deadline,
-                "the allowed window took no Frame"
+                "the allowed window took no Frame; a direct capture child now reports {}",
+                direct_capture(&dir)
             );
             std::thread::sleep(Duration::from_millis(200));
         }

@@ -138,13 +138,18 @@ mod windows {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, PAINTSTRUCT, WHITE_BRUSH,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage, WNDCLASSW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetForegroundWindow,
+        GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, MSG,
+        PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow,
+        TranslateMessage, WM_PAINT, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     use super::App;
@@ -229,8 +234,59 @@ mod windows {
         }
     }
 
+    /// The helper window's pattern seed (one window per helper process).
+    static PATTERN: AtomicU64 = AtomicU64::new(0);
+
+    /// FNV-1a: a stable 64-bit seed per title.
+    fn seed(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// Whether cell `i` of the 9 × 8 grid is white (splitmix64 of the seed).
+    fn white(seed: u64, i: u64) -> bool {
+        let mut z = seed.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) & 1 == 1
+    }
+
+    /// Paints a full-screen 9 × 8 black-and-white grid chosen by the title,
+    /// like a real app showing its own content. The capture child's dHash
+    /// is a 9 × 8 grid of the screen, so two titles give screens about 24
+    /// of 64 bits apart: the control window is never a `duplicate` of a
+    /// Frame taken earlier in the run (all unpainted helpers looked alike).
     unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        unsafe { DefWindowProcW(h, m, w, l) }
+        if m != WM_PAINT {
+            return unsafe { DefWindowProcW(h, m, w, l) };
+        }
+        // SAFETY: the standard BeginPaint/EndPaint pair on this window.
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut client);
+            let seed = PATTERN.load(Ordering::Relaxed);
+            for row in 0..8i32 {
+                for col in 0..9i32 {
+                    let cell = RECT {
+                        left: client.right * col / 9,
+                        top: client.bottom * row / 8,
+                        right: client.right * (col + 1) / 9,
+                        bottom: client.bottom * (row + 1) / 8,
+                    };
+                    let brush = if white(seed, (row * 9 + col) as u64) {
+                        WHITE_BRUSH
+                    } else {
+                        BLACK_BRUSH
+                    };
+                    FillRect(dc, &cell, GetStockObject(brush));
+                }
+            }
+            EndPaint(h, &ps);
+        }
+        0
     }
 
     /// Runs inside the copied binary: a real topmost foreground window with
@@ -239,6 +295,7 @@ mod windows {
         let Ok(title) = std::env::var(TITLE_ENV) else {
             return;
         };
+        PATTERN.store(seed(&title), Ordering::Relaxed);
         let title = if title == NO_TITLE {
             String::new()
         } else {
@@ -259,10 +316,10 @@ mod windows {
                 class.as_ptr(),
                 name.as_ptr(),
                 WS_POPUP | WS_VISIBLE,
-                60,
-                60,
-                500,
-                300,
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 instance,
