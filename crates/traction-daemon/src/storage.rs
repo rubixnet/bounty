@@ -728,12 +728,19 @@ pub enum WriteOp {
     /// that still has its pixels and, once that is committed, deletes its
     /// Vault file. Frame Records are never deleted.
     ExpireFrames(ExpireFrames),
+    /// User Redaction in a running daemon (S3, choice A; the S4 `/submit`
+    /// page): see [`RedactFrames`]. A Vault file whose delete fails here is
+    /// removed by the startup sweep ([`remove_vault_orphans`]); export never
+    /// ships pixels of a Frame that is not `present`.
+    RedactFrames(RedactFrames),
 }
 
 /// Frames the user redacts (S3, choice A): each is recorded in
 /// `frame_redaction`, gets `pixels_state = redacted` if it still had its
 /// pixels and, once that commits, its Vault file is **permanently
-/// deleted**. The Frame Record stays. See [`redact_frames_stopped`].
+/// deleted**. The Frame Record stays. A running daemon applies it on its
+/// single writer ([`WriteOp::RedactFrames`]); a stopped one through
+/// [`redact_frames_stopped`]. Both share one transaction body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedactFrames {
     /// `(frame_id, Vault file)`.
@@ -808,7 +815,8 @@ impl WriteOp {
             | Self::Rollup(_)
             | Self::SyncCursor(_)
             | Self::Frame(_)
-            | Self::ExpireFrames(_) => 0,
+            | Self::ExpireFrames(_)
+            | Self::RedactFrames(_) => 0,
         }
     }
 }
@@ -1127,7 +1135,7 @@ pub fn apply_batch_with(
     sealer: &mut Sealer,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    // Vault files to delete once their `expired` state is committed.
+    // Vault files to delete once their `expired`/`redacted` state commits.
     let mut expired_files: Vec<std::path::PathBuf> = Vec::new();
     for op in ops {
         match op {
@@ -1201,6 +1209,9 @@ pub fn apply_batch_with(
                         expired_files.push(file.clone());
                     }
                 }
+            }
+            WriteOp::RedactFrames(redact) => {
+                expired_files.extend(redact_in(&tx, redact)?);
             }
             WriteOp::HookRun(hook) => {
                 tx.prepare_cached(
@@ -1291,11 +1302,12 @@ pub fn redact_frames_stopped(data_dir: &Path, redact: &RedactFrames) -> std::io:
     Ok(())
 }
 
-/// Removes Vault files that no Frame Record names (see
-/// [`crate::capture::vault::remove_orphans`]).
+/// Removes Vault files that no Frame Record with its pixels `present` names
+/// (see [`crate::capture::vault::remove_orphans`]): a killed child's file,
+/// and the file of a redacted or expired Frame whose delete failed.
 pub fn remove_vault_orphans(conn: &Connection, data_dir: &Path) -> std::io::Result<usize> {
     let mut stmt = conn
-        .prepare("SELECT 1 FROM frame WHERE frame_id = ?1")
+        .prepare("SELECT 1 FROM frame WHERE frame_id = ?1 AND pixels_state = 'present'")
         .map_err(std::io::Error::other)?;
     crate::capture::vault::remove_orphans(data_dir, |id| stmt.exists([id]).unwrap_or(true))
 }

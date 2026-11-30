@@ -184,3 +184,85 @@ impl Writer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::vault::frame_path;
+    use crate::storage::FrameRecordWrite;
+    use traction_core::{FrameRecord, FrameTrigger, frame_id};
+
+    /// One recorded Frame with a Vault file on disk; returns its id.
+    fn recorded_frame(dir: &std::path::Path, captured_at_ms: u64) -> String {
+        let id = frame_id(captured_at_ms, 0).unwrap();
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        std::fs::write(frame_path(dir, &id), b"sealed pixels").unwrap();
+        let record = FrameRecord {
+            frame_id: id.clone(),
+            frame_hash: "ab".repeat(32),
+            captured_at_ms,
+            trigger: FrameTrigger::ToolFail,
+            scheduled_at_ms: None,
+            nonce_id: None,
+        };
+        assert!(
+            storage::record_frame(
+                dir,
+                FrameRecordWrite {
+                    record,
+                    width: 1280,
+                    height: 720,
+                    vault_file: frame_path(dir, &id),
+                },
+            )
+            .unwrap()
+        );
+        id
+    }
+
+    fn pixels_state(conn: &Connection, id: &str) -> String {
+        conn.query_row(
+            "SELECT pixels_state FROM frame WHERE frame_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_running_daemons_redaction_goes_through_the_single_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let conn = storage::open(dir).unwrap();
+        let redacted = recorded_frame(dir, 1_800_000_010_000);
+        let kept = recorded_frame(dir, 1_800_000_030_000);
+        let key =
+            traction_core::DeviceSigningKey::from_seed(zeroize::Zeroizing::new([5u8; 32])).unwrap();
+        let sealer = Sealer::open(&conn, key).unwrap();
+        let (sender, thread) = spawn(conn, WriterSettings::default(), sealer).unwrap();
+        crate::audit::queue_redaction(&sender, dir, std::slice::from_ref(&redacted), 7).unwrap();
+        drop(sender);
+        thread.join().unwrap();
+
+        let conn = storage::open(dir).unwrap();
+        assert!(!frame_path(dir, &redacted).exists(), "deleted for good");
+        assert_eq!(pixels_state(&conn, &redacted), "redacted");
+        let at: i64 = conn
+            .query_row(
+                "SELECT redacted_at_ms FROM frame_redaction WHERE frame_id = ?1",
+                [&redacted],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, 7);
+        assert!(frame_path(dir, &kept).exists(), "only the named Frame");
+        assert_eq!(pixels_state(&conn, &kept), "present");
+
+        // A file whose delete failed after its state committed is removed by
+        // the startup sweep; a present Frame's file is kept.
+        std::fs::write(frame_path(dir, &redacted), b"left behind").unwrap();
+        assert_eq!(storage::remove_vault_orphans(&conn, dir).unwrap(), 1);
+        assert!(!frame_path(dir, &redacted).exists());
+        assert!(frame_path(dir, &kept).exists());
+    }
+}

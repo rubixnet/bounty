@@ -294,6 +294,30 @@ fn decode_hash(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Redaction in a **running** daemon (the S4 `/submit` page): queues one
+/// [`storage::RedactFrames`] on the single writer, which records it and then
+/// permanently deletes each Vault file.
+pub fn queue_redaction(
+    writer: &crate::writer::WriterSender,
+    data_dir: &Path,
+    frame_ids: &[String],
+    at_ms: u64,
+) -> Result<(), crate::writer::WriterGone> {
+    writer.send(storage::WriteOp::RedactFrames(redaction(
+        data_dir, frame_ids, at_ms,
+    )))
+}
+
+fn redaction(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> storage::RedactFrames {
+    storage::RedactFrames {
+        files: frame_ids
+            .iter()
+            .map(|id| (id.clone(), vault::frame_path(data_dir, id)))
+            .collect(),
+        redacted_at_ms: at_ms,
+    }
+}
+
 /// `--redact`: permanently deletes each Frame's Vault file and records the
 /// Redaction. Needs the daemon stopped (it takes the single-instance lock).
 pub fn redact_frames(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> Result<(), ExportError> {
@@ -315,14 +339,8 @@ pub fn redact_frames(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> Resul
             }
         }
     }
-    let redact = storage::RedactFrames {
-        files: frame_ids
-            .iter()
-            .map(|id| (id.clone(), vault::frame_path(data_dir, id)))
-            .collect(),
-        redacted_at_ms: at_ms,
-    };
-    storage::redact_frames_stopped(data_dir, &redact).map_err(ExportError::Redact)
+    storage::redact_frames_stopped(data_dir, &redaction(data_dir, frame_ids, at_ms))
+        .map_err(ExportError::Redact)
 }
 
 /// What a CLI run prints and exits with.

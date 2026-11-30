@@ -25,7 +25,7 @@ Acceptance:
 - [x] The JSON-only `.traction-bundle.json` export stays. `verify` reads `bundle_schema` 1 and 2, in either container.
 
 **Redaction (choices A and B)**
-- [ ] `--redact`, and the S4 API, record the choice in a new `frame_redaction` table. Through the writer, they **permanently delete the Vault `.bin`** and set `pixels_state = redacted`. The Frame Record stays. The CLI flag's help text says the deletion is permanent.
+- [x] `--redact`, and the S4 API, record the choice in a new `frame_redaction` table. Through the writer, they **permanently delete the Vault `.bin`** and set `pixels_state = redacted`. The Frame Record stays. The CLI flag's help text says the deletion is permanent.
 - [x] **Before export, the daemon decides:** a Frame whose Vault file is gone or unreadable is exported as `redacted: true` with no files. The reason is `expired` if `pixels_state = expired`, and `user` otherwise (a user Redaction, a hand-deleted file, an undecryptable file).
 - [x] **After export, the archive is fixed:** stripping or changing an unredacted entry's files fails, and so does flipping an entry's `redacted`/`reason` (`frames_digest` covers it).
 
@@ -111,7 +111,7 @@ Acceptance:
 - Removed a leftover `Option` wrap.
 
 **Open, for the human:**
-- **Single writer (box left unticked).** `--redact` writes through `storage::redact_frames_stopped`, on its own connection, while it holds the single-instance lock. That is not the daemon's writer thread. AGENTS.md says "funnel all local SQLite WAL writes through a single dedicated writer". Two ways to close it: (a) record an ADR that accepts lock-held offline writes, or (b) have S4 add a bus route plus a `WriteOp::RedactFrames` and route the CLI through the running daemon.
+- **Single writer, resolved 2026-11-30.** Ticket 04's live `/submit` page calls "the 03 Redaction path" inside the running daemon. So Redaction now has `WriteOp::RedactFrames` on the single writer thread, entered through `audit::queue_redaction(&WriterSender, …)`, which is the call S4 should use. Its test is `writer::tests::a_running_daemons_redaction_goes_through_the_single_writer`. The writer thread cannot report a failed Vault delete to its caller. So the startup sweep (`remove_vault_orphans`) now also deletes the file of any Frame that is no longer `present`, and export never ships pixels for such a Frame. `export-bundle --redact` stays CLI-only for a stopped daemon: it holds the single-instance lock, so no other writer exists, and it shares the same transaction body (`redact_in`).
 - **Check order.** `manifest_frames_mismatch` is checked before the chain checks; see the notes above. This needs sign-off.
 - **Peak memory.** `read_archive` copies each entry out of the decompressed tar, so a `complete` can use up to about 2 × 256 MiB at the caps.
 - **Already-expired frames.** `--redact` on a Frame that already expired keeps `pixels_state = expired`, so it exports as `expired`.
