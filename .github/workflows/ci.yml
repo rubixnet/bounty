@@ -35,16 +35,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y xvfb xdotool
       - name: Test
         if: runner.os != 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Test (under Xvfb)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --workspace
+        run: xvfb-run -a cargo test --workspace --no-fail-fast
       # macOS has no prompt-free injection signal: the injection test skips
       # loudly. Surface that in the job summary so it is never silent.
       - name: Report skipped macOS injection test
         if: runner.os == 'macOS'
         run: |
-          cargo test -p traction-daemon --test presence -- --nocapture macos_injection | tee presence-skip.log
+          cargo test -p traction-daemon --test presence --no-fail-fast -- --nocapture macos_injection | tee presence-skip.log
           grep 'SKIPPED (macOS injection)' presence-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Step 4 deviation 1 (docs/adr/0006): the Postgres-backed `traction-server`
@@ -110,7 +110,7 @@ jobs:
             && curl -sf "${sig[@]}" -X DELETE "$probe" \
             || { docker logs s3; exit 1; }
       - name: Test traction-server (Postgres + S3)
-        run: cargo test -p traction-server -- --nocapture
+        run: cargo test -p traction-server --no-fail-fast -- --nocapture
 
   # Step 4 Gate 1, reduced scale: the same `load` binary against the real
   # server and Postgres 17, at 1/15 of the enrolled devices and ~1/33 of the

@@ -358,6 +358,23 @@ mod gate3 {
             .unwrap_or(0)
     }
 
+    /// When the run's latest Frame was stamped, relative to `from_ms`, for
+    /// the control's failure message (a Frame stamped just before the
+    /// control took focus tells a stuck `duplicate` from a capture that
+    /// never ran).
+    fn last_frame(dir: &Path, from_ms: u64) -> String {
+        let latest: Option<i64> = Connection::open(dir.join(DB_FILE))
+            .and_then(|db| db.query_row("SELECT max(captured_at_ms) FROM frame", [], |r| r.get(0)))
+            .unwrap_or(None);
+        match latest {
+            None => "no Frame in the run".to_owned(),
+            Some(at) => format!(
+                "the latest Frame was stamped {} ms before the control took focus",
+                i64::try_from(from_ms).unwrap() - at
+            ),
+        }
+    }
+
     /// One real capture child on the current focus, with no previous dHash:
     /// its status line, for the control's failure message (it tells a
     /// duplicate screen from a refused focus or a failed grab).
@@ -554,7 +571,8 @@ mod gate3 {
         while frames_between(&dir, control_from, u64::MAX >> 1) == 0 {
             assert!(
                 Instant::now() < deadline,
-                "the allowed window took no Frame; a direct capture child now reports {}",
+                "the allowed window took no Frame; {}; a direct capture child now reports {}",
+                last_frame(&dir, control_from),
                 direct_capture(&dir)
             );
             std::thread::sleep(Duration::from_millis(200));

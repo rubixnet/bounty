@@ -142,7 +142,8 @@ mod windows {
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, PAINTSTRUCT, WHITE_BRUSH,
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, PAINTSTRUCT,
+        WHITE_BRUSH,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -237,6 +238,11 @@ mod windows {
     /// The helper window's pattern seed (one window per helper process).
     static PATTERN: AtomicU64 = AtomicU64::new(0);
 
+    /// The helper paints a new grid this often: shorter than the tests'
+    /// 300 ms capture interval, so two scheduled captures never see the
+    /// same grid.
+    const REPAINT_EVERY: Duration = Duration::from_millis(250);
+
     /// FNV-1a: a stable 64-bit seed per title.
     fn seed(text: &str) -> u64 {
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
@@ -252,11 +258,16 @@ mod windows {
         (z ^ (z >> 31)) & 1 == 1
     }
 
-    /// Paints a full-screen 9 × 8 black-and-white grid chosen by the title,
-    /// like a real app showing its own content. The capture child's dHash
-    /// is a 9 × 8 grid of the screen, so two titles give screens about 24
-    /// of 64 bits apart: the control window is never a `duplicate` of a
-    /// Frame taken earlier in the run (all unpainted helpers looked alike).
+    /// Paints a full-screen 9 × 8 black-and-white grid chosen by the title
+    /// and the current [`REPAINT_EVERY`] phase, like a live app redrawing
+    /// its own content. The capture child's dHash is a 9 × 8 grid of the
+    /// screen, so two grids sit far past the 3-bit skip distance. A screen
+    /// that never changed would stay a `duplicate` of the daemon's first
+    /// Frame of it for good, and that first Frame can be stamped before the
+    /// test sees the window take focus (it polls every 100 ms): the control
+    /// would then wait in vain for a Frame stamped after that. A fresh grid
+    /// in every phase keeps each focused helper capturable for as long as
+    /// it holds focus.
     unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if m != WM_PAINT {
             return unsafe { DefWindowProcW(h, m, w, l) };
@@ -295,7 +306,8 @@ mod windows {
         let Ok(title) = std::env::var(TITLE_ENV) else {
             return;
         };
-        PATTERN.store(seed(&title), Ordering::Relaxed);
+        let base = seed(&title);
+        PATTERN.store(base, Ordering::Relaxed);
         let title = if title == NO_TITLE {
             String::new()
         } else {
@@ -325,7 +337,15 @@ mod windows {
                 instance,
                 std::ptr::null(),
             );
+            let start = Instant::now();
+            let mut phase = 0u128;
             loop {
+                let now_phase = start.elapsed().as_millis() / REPAINT_EVERY.as_millis();
+                if now_phase != phase {
+                    phase = now_phase;
+                    PATTERN.store(seed(&format!("{base:x}/{phase}")), Ordering::Relaxed);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 SetForegroundWindow(hwnd);
                 let mut msg: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
