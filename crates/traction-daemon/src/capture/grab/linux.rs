@@ -6,7 +6,7 @@ use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, ImageFormat, ImageO
 use x11rb::rust_connection::RustConnection;
 
 use super::{Bgra, Focus, GrabError};
-use crate::capture::policy::{FocusSnapshot, TitleRead};
+use crate::capture::policy::{FocusSnapshot, TitleRead, X11TitleEncoding};
 use crate::presence::platform::linux::{Session, choose};
 
 fn connect() -> Result<(RustConnection, usize), GrabError> {
@@ -53,11 +53,13 @@ pub fn focus() -> Option<Focus> {
     })
 }
 
-/// The longest title read, in bytes.
+/// The longest title read, in bytes. A longer title is cut short by the
+/// server (`bytes_after > 0`) and so is unreadable: the policy never sees a
+/// prefix that might hide a `.env` or `(Incognito)` past the cut.
 const MAX_TITLE: u32 = 1024;
 
 fn window_title(conn: &RustConnection, window: u32) -> TitleRead {
-    let read = || -> Option<String> {
+    let read = || -> Option<TitleRead> {
         let net_wm_name = xproto::intern_atom(conn, false, b"_NET_WM_NAME")
             .ok()?
             .reply()
@@ -72,8 +74,14 @@ fn window_title(conn: &RustConnection, window: u32) -> TitleRead {
             .ok()?
             .reply()
             .ok()?;
-        if !modern.value.is_empty() {
-            return Some(String::from_utf8_lossy(&modern.value).into_owned());
+        // Present at all (even cut short or of another type): it is the title,
+        // and a bad one fails closed rather than falling back to `WM_NAME`.
+        if modern.type_ != u32::from(AtomEnum::NONE) {
+            return Some(TitleRead::from_x11_property(
+                &modern.value,
+                modern.bytes_after,
+                X11TitleEncoding::Utf8,
+            ));
         }
         let legacy = xproto::get_property(
             conn,
@@ -87,15 +95,13 @@ fn window_title(conn: &RustConnection, window: u32) -> TitleRead {
         .ok()?
         .reply()
         .ok()?;
-        (!legacy.value.is_empty()).then(|| {
-            legacy
-                .value
-                .iter()
-                .map(|b| char::from(*b))
-                .collect::<String>()
-        })
+        Some(TitleRead::from_x11_property(
+            &legacy.value,
+            legacy.bytes_after,
+            X11TitleEncoding::Latin1,
+        ))
     };
-    read().map_or(TitleRead::Unreadable, TitleRead::Text)
+    read().unwrap_or(TitleRead::Unreadable)
 }
 
 /// The focused window's identity, category and title, read in one pass so

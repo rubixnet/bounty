@@ -35,10 +35,10 @@ fn ms(value: u64) -> i64 {
 ///
 /// - **Active**: a `FILE_MUTATION` or Harness event for a Project within
 ///   `window`.
-/// - **Paused**: a session that is paused right now (`/stop-track`, an open
-///   `session_pause` span) either began its pause within `window` or had
-///   events within `window`. Stored events stop while a session is paused,
-///   so its earlier activity is what identifies it.
+/// - **Paused**: any session has an open `session_pause` span
+///   (`/stop-track` without a `/resume-track`), however old. Stored events
+///   stop while a session is paused, so its age says nothing about whether
+///   it is still paused; only a resume ends the pause.
 pub fn read_activity(data_dir: &Path, now_ms: u64, window: Duration) -> Activity {
     let since = ms(now_ms.saturating_sub(u64::try_from(window.as_millis()).unwrap_or(u64::MAX)));
     let read = || -> rusqlite::Result<Activity> {
@@ -52,15 +52,8 @@ pub fn read_activity(data_dir: &Path, now_ms: u64, window: Duration) -> Activity
             |row| row.get(0),
         )?;
         let paused = conn.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM session_pause p
-                 WHERE p.to_ms IS NULL AND (
-                     p.from_ms >= ?1
-                     OR EXISTS (
-                         SELECT 1 FROM traction_event e
-                         WHERE e.harness_id = p.harness_id AND e.session_id = p.session_id
-                           AND e.timestamp_ms >= ?1)))",
-            [since],
+            "SELECT EXISTS (SELECT 1 FROM session_pause WHERE to_ms IS NULL)",
+            [],
             |row| row.get(0),
         )?;
         Ok(Activity {

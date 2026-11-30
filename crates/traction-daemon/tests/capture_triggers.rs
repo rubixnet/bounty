@@ -143,15 +143,55 @@ fn a_session_paused_with_recent_activity_pauses_capture() {
     )
     .unwrap();
     assert!(!read_activity(&dir, NOW, window).paused);
-    // A pause of another session with no activity in the window does not
-    // pause this one.
+}
+
+#[test]
+fn an_open_pause_blocks_capture_however_old_until_it_is_resumed() {
+    let (_daemon, dir) = data_dir();
+    let window = CAPTURE_ACTIVE_WINDOW;
+    // Both the pause and the session's last event are far outside the
+    // 5 minute window.
+    insert(
+        &dir,
+        1,
+        NOW - 3_700_000,
+        "TOOL_POST",
+        Some("claude-code"),
+        Some("s1"),
+        Some("dir:alpha"),
+    );
+    let db = Connection::open(dir.join(DB_FILE)).unwrap();
     db.execute(
         "INSERT INTO session_pause (harness_id, session_id, from_ms, to_ms)
-         VALUES ('codex-cli', 'old', ?1, NULL)",
+         VALUES ('claude-code', 's1', ?1, NULL)",
         [i64::try_from(NOW - 3_600_000).unwrap()],
     )
     .unwrap();
-    assert!(!read_activity(&dir, NOW, window).paused);
+    assert!(read_activity(&dir, NOW, window).paused, "an hour in");
+    assert!(
+        read_activity(&dir, NOW + 86_400_000, window).paused,
+        "a day in"
+    );
+    // A pause with no events at all blocks too.
+    db.execute(
+        "INSERT INTO session_pause (harness_id, session_id, from_ms, to_ms)
+         VALUES ('codex-cli', 'quiet', ?1, NULL)",
+        [i64::try_from(NOW - 7_200_000).unwrap()],
+    )
+    .unwrap();
+    // /resume-track closes one; the other still blocks.
+    db.execute(
+        "UPDATE session_pause SET to_ms = ?1 WHERE harness_id = 'claude-code'",
+        [i64::try_from(NOW - 1_000).unwrap()],
+    )
+    .unwrap();
+    assert!(read_activity(&dir, NOW, window).paused);
+    db.execute(
+        "UPDATE session_pause SET to_ms = ?1 WHERE to_ms IS NULL",
+        [i64::try_from(NOW - 500).unwrap()],
+    )
+    .unwrap();
+    assert!(!read_activity(&dir, NOW, window).paused, "all resumed");
 }
 
 #[test]

@@ -362,8 +362,22 @@ mod gate3 {
         .unwrap();
     }
 
-    fn denied_case(dir: &Path, app: &App, title: Option<&str>, n: u64) {
+    /// Focuses a real window of `app` titled `title`, checks that the policy
+    /// refuses it for exactly `reason` (read from the real focused window),
+    /// and that the running daemon takes no Frame while it has focus.
+    fn denied_case(dir: &Path, app: &App, title: Option<&str>, reason: DenyReason, n: u64) {
         let _window = FocusedWindow::open(app, title);
+        match decide(GO, traction_daemon::current_focus_snapshot()) {
+            Decision::Deny(got) => assert_eq!(
+                got, reason,
+                "wrong refusal while {} had focus (title {title:?})",
+                app.class
+            ),
+            Decision::Allow(_) => panic!(
+                "the policy allowed {} (title {title:?}), expected {reason:?}",
+                app.class
+            ),
+        }
         // Both the scheduled slots (every 300 ms) and a turn trigger fire.
         turn_start(dir, n);
         std::thread::sleep(Duration::from_millis(1_800));
@@ -401,27 +415,54 @@ mod gate3 {
         };
 
         // A password manager's identity, whatever its title.
-        denied_case(&dir, &PASSWORD_MANAGER, Some("Vault"), next());
-        denied_case(&dir, &PASSWORD_MANAGER, Some("main.rs - project"), next());
-        // A browser window titled with each private-mode pattern.
+        let pm = DenyReason::PasswordManager;
+        denied_case(&dir, &PASSWORD_MANAGER, Some("Vault"), pm, next());
+        denied_case(
+            &dir,
+            &PASSWORD_MANAGER,
+            Some("main.rs - project"),
+            pm,
+            next(),
+        );
+        // A browser window titled with each private-mode pattern, and an
+        // editor window too.
         for pattern in PRIVATE_WINDOW_PATTERNS {
             let title = format!("Rust docs{pattern} - Browser");
-            denied_case(&dir, &BROWSER, Some(&title), next());
+            let private = DenyReason::PrivateWindow;
+            denied_case(&dir, &BROWSER, Some(&title), private, next());
+            let title = format!("main.rs{pattern} - Editor");
+            denied_case(&dir, &EDITOR, Some(&title), private, next());
         }
         // An editor (and a terminal) whose title holds `.env`.
+        let env = DenyReason::EnvFile;
+        let editor_env = ".env - project - Visual Studio Code";
+        denied_case(&dir, &EDITOR, Some(editor_env), env, next());
         denied_case(
             &dir,
             &EDITOR,
-            Some(".env - project - Visual Studio Code"),
+            Some("config.env.production - project"),
+            env,
             next(),
         );
-        denied_case(&dir, &TERMINAL, Some("nvim .env.local"), next());
+        denied_case(&dir, &TERMINAL, Some("nvim .env.local"), env, next());
+        // A title longer than the X11 read, with `.env` past the cut: X11
+        // cannot see the end, so it refuses the title as unreadable; Windows
+        // reads the whole title and finds the `.env`.
+        let long = format!("{} .env", "a".repeat(1_100));
+        let long_reason = if cfg!(target_os = "linux") {
+            DenyReason::TitleUnreadable
+        } else {
+            DenyReason::EnvFile
+        };
+        denied_case(&dir, &EDITOR, Some(&long), long_reason, next());
         // A browser, editor and terminal window whose title cannot be read.
-        denied_case(&dir, &BROWSER, None, next());
-        denied_case(&dir, &EDITOR, None, next());
-        denied_case(&dir, &TERMINAL, None, next());
+        let unreadable = DenyReason::TitleUnreadable;
+        denied_case(&dir, &BROWSER, None, unreadable, next());
+        denied_case(&dir, &EDITOR, None, unreadable, next());
+        denied_case(&dir, &TERMINAL, None, unreadable, next());
         // An app that is not a dev tool.
-        denied_case(&dir, &OTHER, Some("main.rs - project"), next());
+        let other = DenyReason::CategoryNotCaptured;
+        denied_case(&dir, &OTHER, Some("main.rs - project"), other, next());
         assert_eq!(frames(&dir), 0);
 
         // The control: an ordinary editor window is captured in this very run.

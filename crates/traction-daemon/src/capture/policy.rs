@@ -10,7 +10,8 @@
 //! **Denylist, fail closed.**
 //! - Password managers are matched by app identity (the lists in
 //!   `presence::category`).
-//! - Private/incognito browser windows and focused `.env` files are matched
+//! - Private/incognito windows (browsers and editors/IDEs) and focused
+//!   `.env` files are matched
 //!   on the window title, in memory, against the fixed pattern sets below.
 //!   The title is dropped as soon as [`decide`] returns: [`Decision`] holds
 //!   only the opaque focus identity or a closed reason, and nothing is
@@ -28,6 +29,33 @@ use crate::presence::category;
 pub enum TitleRead {
     Text(String),
     Unreadable,
+}
+
+/// How an X11 title property is encoded: `_NET_WM_NAME` is `UTF8_STRING`,
+/// the legacy `WM_NAME` asked for as `STRING` is Latin-1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum X11TitleEncoding {
+    Utf8,
+    Latin1,
+}
+
+impl TitleRead {
+    /// A title from an X11 `GetProperty` reply, failing closed: an empty
+    /// value, a value the server cut short (`bytes_after > 0`, so the part
+    /// that might hold `.env` or `(Incognito)` was never read) or bytes that
+    /// are not valid UTF-8 are all [`TitleRead::Unreadable`].
+    pub fn from_x11_property(value: &[u8], bytes_after: u32, encoding: X11TitleEncoding) -> Self {
+        if value.is_empty() || bytes_after > 0 {
+            return TitleRead::Unreadable;
+        }
+        match encoding {
+            X11TitleEncoding::Utf8 => std::str::from_utf8(value)
+                .map_or(TitleRead::Unreadable, |s| TitleRead::Text(s.to_owned())),
+            X11TitleEncoding::Latin1 => {
+                TitleRead::Text(value.iter().map(|b| char::from(*b)).collect())
+            }
+        }
+    }
 }
 
 /// The focused window as the daemon reads it: opaque focus identity, the
@@ -125,7 +153,7 @@ pub enum Decision {
 
 /// Titles that mark a private browsing window, lowercase, matched as
 /// substrings of the lowercased title. Every browser's patterns apply to
-/// every `browser` window (the union errs toward not capturing).
+/// every `browser` and `ide` window (the union errs toward not capturing).
 ///
 /// | Browser | Title marker |
 /// |---|---|
@@ -146,45 +174,35 @@ pub const PRIVATE_WINDOW_PATTERNS: &[&str] = &[
     "tor browser",
 ];
 
-/// A token of a window title that names a secrets file: `.env`, `.env.*`
-/// (`.env.local`, `.env.production`), `.envrc`, `.env-*` or `*.env`
-/// (`prod.env`). Matched per token, so `environment.ts` or `convention.md`
-/// do not match.
+/// Whether a title names a dotenv file. The title is split into tokens at
+/// every character that cannot be part of a file name (anything but letters,
+/// digits, `.`, `-` and `_`: spaces, `/`, `\`, quotes, brackets, bullets,
+/// dashes), so paths and editor decorations fall away. A token matches when
+/// it holds `.env` that is
+/// - at its start (`.env`, `.env.local`, `.env.production`, `.env-sample`,
+///   `.envrc`), or
+/// - after at least one character (`config.env`, `prod.env`,
+///   `config.env.local`),
+///
+/// and the `.env` is followed by the end, `.`, `-` or `_` (or is `.envrc`).
+/// `.envelope`, `.environment.ts` and `envoy.yaml` do not match. Where it is
+/// ambiguous this errs toward blocking: a missed `.env` is worse than a
+/// refused Frame.
 pub fn title_has_env_file(title: &str) -> bool {
     title
         .to_lowercase()
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '"' | '\''
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | '<'
-                        | '>'
-                        | ','
-                        | ';'
-                        | ':'
-                        | '|'
-                        | '*'
-                        | '/'
-                        | '\\'
-                        | '\u{2014}'
-                        | '\u{2013}'
-                        | '\u{25cf}'
-                        | '\u{2022}'
-                        | '`'
-                )
-        })
-        .any(|token| {
-            let token = token.trim_matches(|c| c == '~' || c == '#');
-            token.starts_with(".env") && !token.starts_with(".environment")
-                || (token.ends_with(".env") && token.len() > ".env".len())
-        })
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .any(token_names_env_file)
+}
+
+fn token_names_env_file(token: &str) -> bool {
+    // A sentence's full stop after the name.
+    let token = token.trim_end_matches('.');
+    token.match_indices(".env").any(|(at, _)| {
+        let after = &token[at + ".env".len()..];
+        let boundary = after.is_empty() || after.starts_with(['.', '-', '_']);
+        boundary || (at == 0 && after == "rc")
+    })
 }
 
 /// Whether a title marks a private browsing window.
@@ -220,7 +238,9 @@ pub fn decide(activity: Activity, snapshot: Option<FocusSnapshot>) -> Decision {
     }
     match &snapshot.title {
         TitleRead::Text(title) if !title.trim().is_empty() => {
-            if snapshot.category == AppCategory::Browser && title_is_private_window(title) {
+            if matches!(snapshot.category, AppCategory::Browser | AppCategory::Ide)
+                && title_is_private_window(title)
+            {
                 return Decision::Deny(DenyReason::PrivateWindow);
             }
             if title_has_env_file(title) {
@@ -399,6 +419,114 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    #[test]
+    fn env_file_titles_are_caught_and_lookalikes_are_not() {
+        let blocked = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.development.local",
+            "config.env",
+            "config.env.local",
+            "prod.env",
+            ".envrc",
+            ".env-sample",
+            "\u{25cf} .env.local \u{2014} proj",
+            "src/.env.production - VS Code",
+            "C:\\work\\app\\config.env.local - Notepad",
+            "vim ./deploy/prod.env",
+            "[.env] - proj",
+            "\"config.env\" (proj)",
+            "Editing .ENV.Local",
+            "open .env.",
+        ];
+        for title in blocked {
+            assert!(title_has_env_file(title), "should block {title:?}");
+            assert_eq!(
+                deny(decide(GO, snap(AppCategory::Ide, text(title)))),
+                DenyReason::EnvFile,
+                "{title}"
+            );
+        }
+        let allowed = [
+            ".envelope",
+            ".envelope.txt - proj",
+            ".environment.ts",
+            "src/.environment.ts - proj",
+            "envoy.yaml",
+            "envoy.yaml - proj",
+            "environment.ts",
+            "env.rs - project",
+            "main.rs - dev environment",
+            "convention.md",
+            "myenv.rs",
+            "dotenv.rs - proj",
+        ];
+        for title in allowed {
+            assert!(!title_has_env_file(title), "should not block {title:?}");
+        }
+    }
+
+    #[test]
+    fn private_window_patterns_apply_to_editors_too_and_fail_closed() {
+        for pattern in PRIVATE_WINDOW_PATTERNS {
+            let title = format!("notes.md{pattern} - Editor");
+            for category in [AppCategory::Browser, AppCategory::Ide] {
+                assert_eq!(
+                    deny(decide(GO, snap(category, text(&title)))),
+                    DenyReason::PrivateWindow,
+                    "{category:?}: {title}"
+                );
+            }
+        }
+        assert_eq!(
+            deny(decide(
+                GO,
+                snap(AppCategory::Ide, text("main.rs - proj (Incognito)"))
+            )),
+            DenyReason::PrivateWindow
+        );
+        // An unreadable editor title is still refused, and an ordinary one
+        // still captured.
+        assert_eq!(
+            deny(decide(GO, snap(AppCategory::Ide, TitleRead::Unreadable))),
+            DenyReason::TitleUnreadable
+        );
+        assert!(matches!(
+            decide(GO, snap(AppCategory::Ide, text("main.rs - proj"))),
+            Decision::Allow(_)
+        ));
+    }
+
+    #[test]
+    fn an_x11_title_that_was_cut_short_or_is_not_valid_text_is_unreadable() {
+        use super::X11TitleEncoding::{Latin1, Utf8};
+        let full = TitleRead::from_x11_property(b"main.rs - proj", 0, Utf8);
+        assert!(full == text("main.rs - proj"));
+        // The server had more bytes than were asked for: whatever follows
+        // (a `.env`, an `(Incognito)`) was never seen.
+        let cut = TitleRead::from_x11_property(&[b'a'; 1024], 7, Utf8);
+        assert!(cut == TitleRead::Unreadable);
+        let cut_legacy = TitleRead::from_x11_property(&[b'a'; 1024], 1, Latin1);
+        assert!(cut_legacy == TitleRead::Unreadable);
+        // Not UTF-8 although typed UTF8_STRING.
+        assert!(TitleRead::from_x11_property(b"a\xff.env", 0, Utf8) == TitleRead::Unreadable);
+        // Absent.
+        assert!(TitleRead::from_x11_property(b"", 0, Utf8) == TitleRead::Unreadable);
+        // Latin-1 maps byte for byte.
+        assert!(TitleRead::from_x11_property(b"caf\xe9 .env", 0, Latin1) == text("caf\u{e9} .env"));
+        assert_eq!(
+            deny(decide(
+                GO,
+                snap(
+                    AppCategory::Ide,
+                    TitleRead::from_x11_property(&[b'a'; 1024], 9, Utf8)
+                )
+            )),
+            DenyReason::TitleUnreadable
+        );
     }
 
     #[test]
