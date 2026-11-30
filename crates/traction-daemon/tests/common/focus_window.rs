@@ -141,9 +141,9 @@ mod windows {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetWindowTextW,
-        MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage,
-        WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
+        GetWindowTextLengthW, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SetForegroundWindow, TranslateMessage, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     use super::App;
@@ -202,7 +202,9 @@ mod windows {
             if hwnd.is_null() {
                 return None;
             }
-            let mut buf = [0u16; 512];
+            // Sized to the whole title, so a long one compares in full.
+            let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+            let mut buf = vec![0u16; len + 1];
             let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             Some(String::from_utf16_lossy(&buf[..n.max(0) as usize]))
         }
