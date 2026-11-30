@@ -24,6 +24,9 @@ pub const SCHEDULE_BASE_MS: u64 = 60_000;
 pub const SCHEDULE_JITTER_MS: u64 = 30_000;
 /// The window length `t₀` is aligned to (the Chain Link window).
 pub const SCHEDULE_WINDOW_MS: u64 = 120_000;
+/// The daemon keeps seeding its schedule from a nonce this long after
+/// `issued_at_ms` (7 days); the server's schedule check uses the same bound.
+pub const CAPTURE_NONCE_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// A Capture Nonce is 32 random bytes.
 pub const CAPTURE_NONCE_LEN: usize = 32;
 

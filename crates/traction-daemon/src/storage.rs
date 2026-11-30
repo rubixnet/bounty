@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_11,
     MIGRATION_12,
     MIGRATION_13,
+    MIGRATION_14,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -463,6 +464,21 @@ const MIGRATION_12: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+/// Step 3c (S3): user Redactions (spec choice A). One row per Frame the user
+/// redacted, kept forever; the Frame's Vault file is deleted for good once
+/// the row (and `pixels_state = redacted`) commits. Ids and times only.
+const MIGRATION_14: &str = "
+    CREATE TABLE frame_redaction (
+        frame_id        TEXT PRIMARY KEY NOT NULL REFERENCES frame (frame_id),
+        redacted_at_ms  INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TRIGGER frame_redaction_no_delete BEFORE DELETE ON frame_redaction
+    BEGIN SELECT RAISE(ABORT, 'frame_redaction is append-only'); END;
+    CREATE TRIGGER frame_redaction_no_update BEFORE UPDATE ON frame_redaction
+    BEGIN SELECT RAISE(ABORT, 'frame_redaction is append-only'); END;
+";
+
 /// Step 3b (S1): Frame Records (spec Q8). One row per Frame the
 /// `capture-frame` child wrote to the Vault, inserted by the single writer.
 /// The signed part (`FrameRecord`: id, hash, capture time, trigger, schedule
@@ -712,6 +728,17 @@ pub enum WriteOp {
     /// that still has its pixels and, once that is committed, deletes its
     /// Vault file. Frame Records are never deleted.
     ExpireFrames(ExpireFrames),
+}
+
+/// Frames the user redacts (S3, choice A): each is recorded in
+/// `frame_redaction`, gets `pixels_state = redacted` if it still had its
+/// pixels and, once that commits, its Vault file is **permanently
+/// deleted**. The Frame Record stays. See [`redact_frames_stopped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactFrames {
+    /// `(frame_id, Vault file)`.
+    pub files: Vec<(String, std::path::PathBuf)>,
+    pub redacted_at_ms: u64,
 }
 
 /// One Frame Record plus its local context (see [`MIGRATION_13`]).
@@ -1212,6 +1239,56 @@ pub fn record_frame(data_dir: &Path, frame: FrameRecordWrite) -> rusqlite::Resul
     let inserted = insert_frame(&tx, &frame)?;
     tx.commit()?;
     Ok(inserted)
+}
+
+/// Records the Redactions and returns the Vault files to delete once the
+/// transaction commits. An unknown `frame_id` is skipped.
+fn redact_in(
+    conn: &Connection,
+    redact: &RedactFrames,
+) -> rusqlite::Result<Vec<std::path::PathBuf>> {
+    let mut doomed = Vec::new();
+    for (frame_id, file) in &redact.files {
+        let known = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO frame_redaction (frame_id, redacted_at_ms)
+                 SELECT frame_id, ?2 FROM frame WHERE frame_id = ?1",
+            )?
+            .execute(params![frame_id, to_i64(redact.redacted_at_ms)])?
+            == 1
+            || conn
+                .prepare_cached("SELECT 1 FROM frame_redaction WHERE frame_id = ?1")?
+                .exists([frame_id])?;
+        if known {
+            conn.prepare_cached(
+                "UPDATE frame SET pixels_state = 'redacted'
+                 WHERE frame_id = ?1 AND pixels_state = 'present'",
+            )?
+            .execute([frame_id])?;
+            doomed.push(file.clone());
+        }
+    }
+    Ok(doomed)
+}
+
+/// Applies one [`RedactFrames`] for a **stopped** daemon: the
+/// caller must hold the [`crate::lock::InstanceLock`], which makes it the
+/// only writer. Deletes the Vault files after the commit; a file that cannot
+/// be deleted is an error (the Redaction is recorded, so a retry deletes it,
+/// and export already treats the Frame as redacted).
+pub fn redact_frames_stopped(data_dir: &Path, redact: &RedactFrames) -> std::io::Result<()> {
+    let mut conn = open(data_dir).map_err(std::io::Error::other)?;
+    let tx = conn.transaction().map_err(std::io::Error::other)?;
+    let doomed = redact_in(&tx, redact).map_err(std::io::Error::other)?;
+    tx.commit().map_err(std::io::Error::other)?;
+    for file in doomed {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Removes Vault files that no Frame Record names (see

@@ -45,7 +45,10 @@ mod watcher;
 mod writer;
 
 #[doc(hidden)]
-pub use audit::{ExportError, Outcome, export_bundle, run_export, run_verify};
+pub use audit::{
+    Container, ExportError, ExportSummary, Outcome, export_bundle, export_bundle_bytes,
+    redact_frames, run_export, run_verify,
+};
 pub use bus::{EVENT_PATH, MAX_BODY_BYTES, PROJECT_PATH};
 #[doc(hidden)]
 pub use capture::child::{

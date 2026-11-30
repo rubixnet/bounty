@@ -1,7 +1,9 @@
 //! `traction-daemon submit --project <id>`: sends one Project's Audit Bundle
 //! to the server (Step 4, S3a, `docs/protocol.md` section 5).
 //!
-//! 1. Exports the bundle with the same read-only export as `export-bundle`.
+//! 1. Exports the `.traction-bundle` archive (spec choice D: the server
+//!    accepts only the archive) with the same read-only export as
+//!    `export-bundle`, in memory.
 //! 2. `POST /v1/bundles` (device token) returns `{bundle_id, put_url}`.
 //! 3. `PUT`s the bytes to `put_url`: the presigned URL carries its own
 //!    authority, so the device token is **never** sent to the blob store.
@@ -16,7 +18,7 @@ use std::time::Duration;
 
 use traction_core::sync::{BundleCompleteResponse, BundleStartRequest, BundleStartResponse};
 
-use crate::audit::{Outcome, export_bundle};
+use crate::audit::{Container, Outcome, export_bundle_bytes};
 use crate::clock::now_ms;
 use crate::sync::{SERVER_TOKEN_FILE, SERVER_URL_FILE, post_json};
 
@@ -43,7 +45,7 @@ fn put_bytes(url: &str, bytes: &[u8]) -> Result<u16, String> {
         .into();
     let response = agent
         .put(url)
-        .header("content-type", "application/json")
+        .header("content-type", "application/zstd")
         .send(bytes)
         .map_err(|e| e.to_string())?;
     Ok(response.status().as_u16())
@@ -59,13 +61,8 @@ pub fn submit_project(data_dir: &Path, project_id: &str) -> Result<String, Strin
     let _pending =
         crate::capture::retention::PendingSubmission::begin(data_dir, project_id, now_ms())
             .map_err(|e| format!("cannot mark the submission pending: {e}"))?;
-    let staging = data_dir.join(format!("submit-{}.tmp", std::process::id()));
-    let exported = export_bundle(data_dir, project_id, &staging, now_ms());
-    let bytes = exported
-        .map_err(|e| e.to_string())
-        .and_then(|()| std::fs::read(&staging).map_err(|e| format!("cannot read the bundle: {e}")));
-    let _ = std::fs::remove_file(&staging);
-    let bytes = bytes?;
+    let (bytes, _) = export_bundle_bytes(data_dir, project_id, Container::Archive, now_ms())
+        .map_err(|e| e.to_string())?;
 
     let request = serde_json::to_vec(&BundleStartRequest {
         project_id: project_id.to_owned(),

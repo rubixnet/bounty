@@ -70,6 +70,11 @@ webp = { version = "0.3.1", default-features = false }
 # The Vault: one XChaCha20-Poly1305 file per Frame (nonces drawn with
 # `getrandom` by the caller, so the crate's own RNG feature stays off).
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+# Step 3c (S3): the `.traction-bundle` archive is zstd-compressed tar. Pure-Rust
+# zstd (decoder and encoder), so `traction-core` reads archives on all 3 OSes
+# with no C toolchain; the tar layer is a strict hand-rolled ustar subset in
+# `traction-core` (regular files with allowlisted names only).
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash", "std"] }
 # The S2 Capture Nonce schedule (HMAC-SHA256), shared by daemon and server.
 hmac = { version = "0.13.0", default-features = false }
 # macOS-only: ScreenCaptureKit single-shot `SCScreenshotManager` (macOS 14+).

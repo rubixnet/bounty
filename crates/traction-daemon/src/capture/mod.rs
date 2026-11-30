@@ -38,7 +38,8 @@ pub const CAPTURE_MIN_GAP: Duration = Duration::from_secs(20);
 /// The last Capture Nonce keeps seeding the schedule this long after the
 /// server issued it (the server keeps it that long); after that, offline
 /// devices fall back to local jitter until a fresh nonce arrives.
-pub const CAPTURE_NONCE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub const CAPTURE_NONCE_MAX_AGE: Duration =
+    Duration::from_millis(traction_core::CAPTURE_NONCE_MAX_AGE_MS);
 
 /// A `TURN_START` or `TOOL_FAIL` event older than this when the scheduler
 /// sees it (a backfilled transcript) no longer describes the screen and
@@ -47,7 +48,7 @@ pub const TRIGGER_FRESHNESS: Duration = Duration::from_secs(10);
 
 /// Frames' pixels are deleted this long after capture (S2, Q11), unless the
 /// Project is pinned or has a pending submission. Frame Records stay.
-pub const VAULT_RETENTION: Duration = Duration::from_secs(45 * 24 * 60 * 60);
+pub const VAULT_RETENTION: Duration = Duration::from_millis(traction_core::VAULT_RETENTION_MS);
 
 /// The Vault's default size cap in bytes (2 GB); `[capture] vault_max_bytes`.
 pub const DEFAULT_VAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;

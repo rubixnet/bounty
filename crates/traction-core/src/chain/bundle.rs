@@ -1,23 +1,61 @@
-//! The frame-less Audit Bundle (`docs/protocol.md` section 5): one Project's
-//! rows, every chain the device holds and a manifest signed with the current
-//! Device Signing Key. Pure: the daemon loads rows and links from SQLite and
-//! calls [`build_bundle`]; the `verify` CLI and the Step 4 server call
-//! [`verify_bundle`].
+//! The Audit Bundle (`docs/protocol.md` section 5): one Project's rows, every
+//! chain the device holds, the Frame entries of the exported windows
+//! (`bundle_schema: 2`) and a manifest signed with the current Device Signing
+//! Key. Pure: the daemon loads rows, links and Frames from SQLite and the
+//! Vault and calls [`build_bundle`]; the `verify` CLI and the server call
+//! [`verify_bundle`] (or [`open_bundle`] then [`verify_opened`]) on either
+//! container, bare JSON or the `.traction-bundle` archive.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::archive::{ArchiveLimits, FrameFiles, is_archive, read_archive};
 use super::{
-    ChainError, ChainLink, DeviceSigningKey, KeyId, KeyedChain, RowScope, RowSet, TAG_MANIFEST,
-    VerifyPolicy, VerifyingKeyHex, canon, digest_hex, sign_manifest, verify_chains,
+    ChainError, ChainLink, DeviceSigningKey, FrameRecord, KeyId, KeyedChain, RowScope, RowSet,
+    TAG_MANIFEST, VerifyPolicy, VerifyingKeyHex, canon, digest_hex, sign_manifest, verify_chains,
     verify_manifest,
 };
 use crate::{ActivityRollup, CommitObservation, TRACTION_RULES_1, WorkBucket};
 
-/// The only `bundle_schema` this build writes and reads.
-pub const BUNDLE_SCHEMA: u32 = 1;
+/// The `bundle_schema` this build writes (Frames filled; Step 3c).
+pub const BUNDLE_SCHEMA: u32 = 2;
+/// The frame-less Step 3a schema, still read.
+pub const BUNDLE_SCHEMA_V1: u32 = 1;
+
+/// Vault retention (S2, Q11): Frames' pixels expire 45 days after capture.
+/// The daemon's `VAULT_RETENTION` is this value; the verifier believes a
+/// `reason: "expired"` claim only for Frames captured at least this long
+/// before `exported_at_ms` (a younger claim counts as a user redaction).
+pub const VAULT_RETENTION_MS: u64 = 45 * 24 * 60 * 60 * 1000;
+
+/// Why an exported Frame carries no pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionReason {
+    /// A user Redaction, a hand-deleted or an undecryptable Vault file.
+    User,
+    /// Vault retention deleted the pixels (`pixels_state = expired`).
+    Expired,
+}
+
+/// One Frame of the exported windows: its signed record and whether its
+/// files ship. `redacted: false` has `reason: null` and both files;
+/// `redacted: true` has a reason and no files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameEntry {
+    pub record: FrameRecord,
+    pub redacted: bool,
+    pub reason: Option<RedactionReason>,
+}
+
+impl FrameEntry {
+    fn consistent(&self) -> bool {
+        self.redacted == self.reason.is_some()
+    }
+}
 
 /// One key's chain: its self-asserted public key and every link, genesis to
 /// tip.
@@ -58,6 +96,19 @@ pub struct ManifestBody {
     pub exported_at_ms: u64,
     /// `SHA-256(TAG_MANIFEST || canonical_json(chains))`, in hex.
     pub chains_digest: String,
+    /// Schema 2: `SHA-256(TAG_MANIFEST || canonical_json(frames))`, in hex.
+    /// Absent (not `null`) in schema 1, so 3a signatures are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_digest: Option<String>,
+    /// Schema 2: Frame entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<usize>,
+    /// Schema 2: entries with `reason: "user"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_count: Option<usize>,
+    /// Schema 2: entries with `reason: "expired"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_count: Option<usize>,
 }
 
 /// A manifest body plus its signature (`"signature"` sits beside the body
@@ -116,7 +167,7 @@ pub struct DeviceRowsSection {
     pub activity_rollups: Vec<ActivityRollup>,
 }
 
-/// The frame-less Audit Bundle.
+/// The Audit Bundle (`bundle.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditBundle {
@@ -124,8 +175,9 @@ pub struct AuditBundle {
     pub chains: Vec<BundleChain>,
     pub project_rows: ProjectRowsSection,
     pub device_rows: DeviceRowsSection,
-    /// Reserved for Step 3c; empty until then.
-    pub frames: Vec<Value>,
+    /// Schema 2: every Frame of the exported windows, sorted by `frame_id`
+    /// (empty in schema 1).
+    pub frames: Vec<FrameEntry>,
 }
 
 impl AuditBundle {
@@ -170,7 +222,20 @@ pub struct BundleInput {
     pub work_buckets: Vec<WorkBucket>,
     pub commits: Vec<CommitObservation>,
     pub rollups: Vec<ActivityRollup>,
+    /// Every Frame of the chains' windows, as the daemon decided before
+    /// export (any order).
+    pub frames: Vec<FrameEntry>,
     pub exported_at_ms: u64,
+}
+
+/// The manifest's `frames_digest`: `SHA-256(TAG_MANIFEST ||
+/// canonical_json(frames))`, in hex, over the entries as listed.
+pub fn frames_digest(frames: &[FrameEntry]) -> String {
+    digest_hex(TAG_MANIFEST, &frames)
+}
+
+fn count_reason(frames: &[FrameEntry], reason: RedactionReason) -> usize {
+    frames.iter().filter(|f| f.reason == Some(reason)).count()
 }
 
 /// Build and sign a bundle. `key` must be the newest chain's key.
@@ -223,6 +288,8 @@ pub fn build_bundle(
         .collect();
     ruleset_ids.sort();
     ruleset_ids.dedup();
+    let mut frames = input.frames;
+    frames.sort_by(|a, b| a.record.frame_id.cmp(&b.record.frame_id));
 
     let body = ManifestBody {
         bundle_schema: BUNDLE_SCHEMA,
@@ -248,6 +315,10 @@ pub fn build_bundle(
         ruleset_ids,
         exported_at_ms: input.exported_at_ms,
         chains_digest: digest_hex(TAG_MANIFEST, &input.chains),
+        frames_digest: Some(frames_digest(&frames)),
+        frame_count: Some(frames.len()),
+        redacted_count: Some(count_reason(&frames, RedactionReason::User)),
+        expired_count: Some(count_reason(&frames, RedactionReason::Expired)),
     };
     let body_value = serde_json::to_value(&body).expect("manifest body serializes");
     let signature = sign_manifest(key, &body_value).expect("manifest body has no floats");
@@ -259,7 +330,7 @@ pub fn build_bundle(
             commit_oids,
         },
         device_rows: DeviceRowsSection { activity_rollups },
-        frames: Vec::new(),
+        frames,
     })
 }
 
@@ -267,10 +338,19 @@ pub fn build_bundle(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BundleError {
-    /// The bytes are not a well-formed bundle of this schema.
+    /// The bytes are not a well-formed bundle or archive of a known schema,
+    /// or the archive broke a cap or the name allowlist.
     Malformed,
     /// The bundle parsed but failed a manifest or chain check.
     Chain(ChainError),
+    /// `frames_digest` or a Frame count does not match the entries.
+    ManifestFramesMismatch,
+    /// An unredacted entry lacks its WebP or salt file.
+    FrameMissing { frame_id: String },
+    /// An unredacted entry's files do not hash to its `frame_hash`.
+    FrameHashMismatch { frame_id: String },
+    /// A Frame file has no unredacted entry.
+    FrameUnexpected { frame_id: String },
 }
 
 impl BundleError {
@@ -279,6 +359,20 @@ impl BundleError {
         match self {
             BundleError::Malformed => "malformed_bundle",
             BundleError::Chain(error) => error.code(),
+            BundleError::ManifestFramesMismatch => "manifest_frames_mismatch",
+            BundleError::FrameMissing { .. } => "frame_missing",
+            BundleError::FrameHashMismatch { .. } => "frame_hash_mismatch",
+            BundleError::FrameUnexpected { .. } => "frame_unexpected",
+        }
+    }
+
+    /// The Frame the error names, when it names one.
+    pub fn frame_id(&self) -> Option<&str> {
+        match self {
+            BundleError::FrameMissing { frame_id }
+            | BundleError::FrameHashMismatch { frame_id }
+            | BundleError::FrameUnexpected { frame_id } => Some(frame_id),
+            _ => None,
         }
     }
 }
@@ -304,20 +398,149 @@ pub struct BundlePolicy {
     pub trusted_keys: Option<Vec<VerifyingKeyHex>>,
     /// A tip learned out of band: `(key_id, seq, entry_hash)`.
     pub expected_tip: Option<(KeyId, u64, String)>,
+    /// Caps applied while opening an archive.
+    pub limits: ArchiveLimits,
 }
 
-/// Verify bundle bytes: manifest signature, manifest against the chains,
-/// then [`verify_chains`] over this Project's rows with the manifest tip,
-/// and finally every manifest count and digest.
-pub fn verify_bundle(
-    bytes: &[u8],
-    policy: &BundlePolicy,
-) -> Result<super::ChainReport, BundleError> {
-    let bundle: AuditBundle = serde_json::from_slice(bytes).map_err(|_| BundleError::Malformed)?;
+/// Which container the bundle came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleContainer {
+    /// Bare canonical JSON (`.traction-bundle.json`): Frame records and
+    /// entries only, so the Frame file checks cannot run.
+    Json,
+    /// The `.traction-bundle` archive (`tar.zst`).
+    Archive,
+}
+
+/// A parsed, not yet verified, bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedBundle {
+    pub bundle: AuditBundle,
+    pub container: BundleContainer,
+    /// `frame_id` -> files found in the archive (empty for JSON).
+    pub files: BTreeMap<String, FrameFiles>,
+}
+
+impl OpenedBundle {
+    /// The verified files of an unredacted Frame: `(webp, salt)`. Only
+    /// meaningful after [`verify_opened`] succeeded.
+    pub fn frame_files(&self, frame_id: &str) -> Option<(&[u8], &[u8])> {
+        let files = self.files.get(frame_id)?;
+        Some((files.webp.as_deref()?, files.salt.as_deref()?))
+    }
+}
+
+/// Frame figures computed from the entries, never from the manifest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameSummary {
+    pub frame_count: usize,
+    /// `reason: "user"` entries, plus `"expired"` claims that are too young.
+    pub redacted_user: usize,
+    /// `reason: "expired"` entries old enough to have expired.
+    pub expired: usize,
+    /// Advisory `expired_claim_too_young`: `"expired"` entries captured less
+    /// than [`VAULT_RETENTION_MS`] before `exported_at_ms`.
+    pub expired_claims_too_young: usize,
+}
+
+impl FrameSummary {
+    fn pct(part: usize, whole: usize) -> f64 {
+        if whole == 0 {
+            0.0
+        } else {
+            part as f64 * 100.0 / whole as f64
+        }
+    }
+
+    /// User redactions as a percentage (0–100) of all Frames.
+    pub fn redacted_user_pct(&self) -> f64 {
+        Self::pct(self.redacted_user, self.frame_count)
+    }
+
+    /// Expired Frames as a percentage (0–100) of all Frames.
+    pub fn expired_pct(&self) -> f64 {
+        Self::pct(self.expired, self.frame_count)
+    }
+}
+
+/// What a successful bundle verification found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BundleReport {
+    pub bundle_schema: u32,
+    pub chain: super::ChainReport,
+    pub frames: FrameSummary,
+    /// Whether each unredacted Frame's files were checked (archive only).
+    pub frame_files_checked: bool,
+}
+
+/// Parse bundle bytes in either container (zstd archive or bare JSON)
+/// under `limits`. Structural checks only; nothing is verified yet.
+pub fn open_bundle(bytes: &[u8], limits: &ArchiveLimits) -> Result<OpenedBundle, BundleError> {
+    let (json, files, container) = if is_archive(bytes) {
+        let contents = read_archive(bytes, limits).map_err(|_| BundleError::Malformed)?;
+        (
+            contents.bundle_json,
+            contents.frames,
+            BundleContainer::Archive,
+        )
+    } else {
+        (bytes.to_vec(), BTreeMap::new(), BundleContainer::Json)
+    };
+    let bundle: AuditBundle = serde_json::from_slice(&json).map_err(|_| BundleError::Malformed)?;
     let body = &bundle.manifest.body;
-    if body.bundle_schema != BUNDLE_SCHEMA || !bundle.frames.is_empty() {
+    let schema_2_fields = [
+        body.frames_digest.is_some(),
+        body.frame_count.is_some(),
+        body.redacted_count.is_some(),
+        body.expired_count.is_some(),
+    ];
+    let well_formed = match body.bundle_schema {
+        BUNDLE_SCHEMA_V1 => bundle.frames.is_empty() && schema_2_fields.iter().all(|f| !f),
+        BUNDLE_SCHEMA => {
+            schema_2_fields.iter().all(|f| *f)
+                && bundle.frames.iter().all(FrameEntry::consistent)
+                && bundle
+                    .frames
+                    .windows(2)
+                    .all(|w| w[0].record.frame_id < w[1].record.frame_id)
+        }
+        _ => false,
+    };
+    if !well_formed || (body.bundle_schema == BUNDLE_SCHEMA_V1 && !files.is_empty()) {
         return Err(BundleError::Malformed);
     }
+    Ok(OpenedBundle {
+        bundle,
+        container,
+        files,
+    })
+}
+
+/// [`open_bundle`] then [`verify_opened`].
+pub fn verify_bundle(bytes: &[u8], policy: &BundlePolicy) -> Result<BundleReport, BundleError> {
+    verify_opened(&open_bundle(bytes, &policy.limits)?, policy)
+}
+
+/// Verify an opened bundle, in this order (first failure wins):
+///
+/// 1. the manifest signature under its own key (`manifest_signature_invalid`);
+/// 2. the manifest names what it ships: `chain_count`/`key_ids`
+///    (`manifest_chains_mismatch`), then `frames_digest` and the three Frame
+///    counts against the entries (`manifest_frames_mismatch`);
+/// 3. [`verify_chains`] over this Project's rows and, for schema 2, every
+///    entry's record per window (`payload_hash_mismatch part=frames`),
+///    pinned to the manifest tip;
+/// 4. the manifest's other counts and digests (`manifest_chains_mismatch`),
+///    the signer pin and an expected tip;
+/// 5. archive only: every unredacted entry has both files hashing to its
+///    `frame_hash` (`frame_missing`, `frame_hash_mismatch`), and no file
+///    lacks an unredacted entry (`frame_unexpected`).
+pub fn verify_opened(
+    opened: &OpenedBundle,
+    policy: &BundlePolicy,
+) -> Result<BundleReport, BundleError> {
+    let bundle = &opened.bundle;
+    let body = &bundle.manifest.body;
 
     // 1. The manifest signature, under the manifest's own (self-asserted) key.
     let manifest_key = VerifyingKeyHex::parse(&body.public_key)?;
@@ -327,7 +550,7 @@ pub fn verify_bundle(
     }
     verify_manifest(&manifest_key, &body_value, &bundle.manifest.signature)?;
 
-    // 2. The manifest names the chains it ships.
+    // 2. The manifest names the chains and the Frame entries it ships.
     let keys = bundle
         .chains
         .iter()
@@ -336,6 +559,15 @@ pub fn verify_bundle(
     let key_ids: Vec<KeyId> = keys.iter().map(VerifyingKeyHex::key_id).collect();
     if body.chain_count != bundle.chains.len() || body.key_ids != key_ids {
         return Err(ChainError::ManifestChainsMismatch.into());
+    }
+    let schema_2 = body.bundle_schema == BUNDLE_SCHEMA;
+    if schema_2
+        && (body.frames_digest.as_deref() != Some(&frames_digest(&bundle.frames))
+            || body.frame_count != Some(bundle.frames.len())
+            || body.redacted_count != Some(count_reason(&bundle.frames, RedactionReason::User))
+            || body.expired_count != Some(count_reason(&bundle.frames, RedactionReason::Expired)))
+    {
+        return Err(BundleError::ManifestFramesMismatch);
     }
 
     // 3. The rows: this Project's only; the bundle is complete for it.
@@ -366,8 +598,8 @@ pub fn verify_bundle(
         work_buckets: bundle.project_rows.work_buckets.clone(),
         commits,
         rollups: bundle.device_rows.activity_rollups.clone(),
-        // Schema 1 bundles carry no Frames (S3 adds them).
-        frames: None,
+        // Schema 1 carries no Frames: every `frame_digest` stays unchecked.
+        frames: schema_2.then(|| bundle.frames.iter().map(|f| f.record.clone()).collect()),
     };
 
     // 4. The chains against the rows, pinned to the manifest tip.
@@ -421,5 +653,69 @@ pub fn verify_bundle(
         .into());
     }
 
-    Ok(report)
+    // 8. The Frame files (archive only).
+    let frame_files_checked = opened.container == BundleContainer::Archive;
+    if frame_files_checked {
+        for entry in bundle.frames.iter().filter(|f| !f.redacted) {
+            let id = &entry.record.frame_id;
+            let Some((webp, salt)) = opened.frame_files(id) else {
+                return Err(BundleError::FrameMissing {
+                    frame_id: id.clone(),
+                });
+            };
+            if super::frame_hash_hex(webp, salt) != entry.record.frame_hash {
+                return Err(BundleError::FrameHashMismatch {
+                    frame_id: id.clone(),
+                });
+            }
+        }
+        let unredacted: std::collections::BTreeSet<&str> = bundle
+            .frames
+            .iter()
+            .filter(|f| !f.redacted)
+            .map(|f| f.record.frame_id.as_str())
+            .collect();
+        if let Some(id) = opened
+            .files
+            .keys()
+            .find(|id| !unredacted.contains(id.as_str()))
+        {
+            return Err(BundleError::FrameUnexpected {
+                frame_id: id.clone(),
+            });
+        }
+    }
+
+    Ok(BundleReport {
+        bundle_schema: body.bundle_schema,
+        chain: report,
+        frames: summarize_frames(&bundle.frames, body.exported_at_ms),
+        frame_files_checked,
+    })
+}
+
+/// Frame figures from the entries (spec S3): an `"expired"` claim on a
+/// Frame captured less than [`VAULT_RETENTION_MS`] before the export
+/// counts as a user redaction.
+fn summarize_frames(frames: &[FrameEntry], exported_at_ms: u64) -> FrameSummary {
+    let mut summary = FrameSummary {
+        frame_count: frames.len(),
+        ..FrameSummary::default()
+    };
+    for entry in frames {
+        match entry.reason {
+            Some(RedactionReason::User) => summary.redacted_user += 1,
+            Some(RedactionReason::Expired) => {
+                let age = exported_at_ms.saturating_sub(entry.record.captured_at_ms);
+                if age < VAULT_RETENTION_MS {
+                    summary.redacted_user += 1;
+                    summary.expired_claims_too_young += 1;
+                } else {
+                    summary.expired += 1;
+                }
+            }
+            None => {}
+        }
+    }
+    summary
 }

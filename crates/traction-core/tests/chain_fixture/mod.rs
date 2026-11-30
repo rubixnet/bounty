@@ -6,7 +6,9 @@ use traction_core::{
     ActivityRollup, CategoryShareMilli, ChainLink, CommitObservation, DeviceSigningKey,
     LinkPayload, ProjectWindowRows, RowSet, StruggleAxes, Supersedes, TelemetryTier, WorkBucket,
 };
-use traction_core::{TRACTION_RULES_1, VerifyingKeyHex};
+use traction_core::{
+    FrameRecord, FrameTrigger, TRACTION_RULES_1, VerifyingKeyHex, frame_hash_hex, frame_id,
+};
 use zeroize::Zeroizing;
 
 pub const WINDOW: u64 = 120_000;
@@ -115,14 +117,45 @@ pub struct Fixture {
     pub chains: Vec<Vec<ChainLink>>,
     pub keys: Vec<VerifyingKeyHex>,
     pub rows: RowSet,
+    /// `(frame_id, webp, salt)` of every Frame (see [`build_framed`]).
+    pub frame_files: Vec<(String, Vec<u8>, Vec<u8>)>,
+}
+
+/// The `k`-th Frame of window `n`: its record and files (bytes are
+/// deterministic, distinct per Frame).
+pub fn frame_of_window(n: u64, k: u8) -> (FrameRecord, Vec<u8>, Vec<u8>) {
+    let captured = T0 + n * WINDOW + 10_000 + u64::from(k) * 20_000;
+    let id = frame_id(captured, k).unwrap();
+    let webp = format!("RIFF....WEBPVP8 frame {id}").into_bytes();
+    let salt = [n as u8 ^ k.wrapping_mul(31); 16].to_vec();
+    let record = FrameRecord {
+        frame_id: id,
+        frame_hash: frame_hash_hex(&webp, &salt),
+        captured_at_ms: captured,
+        trigger: FrameTrigger::Scheduled,
+        scheduled_at_ms: Some(captured - 500),
+        nonce_id: None,
+    };
+    (record, webp, salt)
+}
+
+/// [`build`] with no Frames.
+pub fn build(specs: &[(u8, u64)]) -> Fixture {
+    build_framed(specs, 0)
 }
 
 /// One chain per `(seed, link count)`, windows contiguous across chains; each
-/// later chain's genesis names the previous chain's tip.
-pub fn build(specs: &[(u8, u64)]) -> Fixture {
+/// later chain's genesis names the previous chain's tip. Each window holds
+/// `frames_per_window` Frames, sealed into its `frame_digest`; with any,
+/// `rows.frames` is `Some`.
+pub fn build_framed(specs: &[(u8, u64)], frames_per_window: u8) -> Fixture {
     let mut chains = Vec::new();
     let mut keys = Vec::new();
     let mut rows = RowSet::empty();
+    let mut frame_files = Vec::new();
+    if frames_per_window > 0 {
+        rows.frames = Some(Vec::new());
+    }
     let mut n = 0u64;
     for (c, (seed, count)) in specs.iter().enumerate() {
         let signer = key(*seed);
@@ -141,7 +174,16 @@ pub fn build(specs: &[(u8, u64)]) -> Fixture {
             } else {
                 None
             };
-            let payload = window_payload(n, supersedes);
+            let mut records = Vec::new();
+            for k in 0..frames_per_window {
+                let (record, webp, salt) = frame_of_window(n, k);
+                frame_files.push((record.frame_id.clone(), webp, salt));
+                records.push(record);
+            }
+            let payload = window_payload(n, supersedes).with_frames(&records);
+            if let Some(frames) = rows.frames.as_mut() {
+                frames.extend(records);
+            }
             let link = signer
                 .seal(
                     links.last().map(|l| &l.header),
@@ -159,5 +201,10 @@ pub fn build(specs: &[(u8, u64)]) -> Fixture {
         chains.push(links);
         keys.push(signer.verifying_key().clone());
     }
-    Fixture { chains, keys, rows }
+    Fixture {
+        chains,
+        keys,
+        rows,
+        frame_files,
+    }
 }

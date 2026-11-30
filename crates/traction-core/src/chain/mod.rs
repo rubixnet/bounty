@@ -7,6 +7,7 @@
 //! every signature input starts with its own tag, so no byte string is valid
 //! in two domains.
 
+pub mod archive;
 mod bundle;
 mod error;
 mod frames;
@@ -17,10 +18,16 @@ mod rows;
 mod types;
 mod verify;
 
+pub use archive::{
+    ARCHIVE_DECOMPRESSION_FACTOR, ARCHIVE_MAX_ENTRIES, ArchiveLimits, FrameFiles, MAX_BUNDLE_BYTES,
+    write_archive,
+};
 pub use bundle::{
-    AuditBundle, BUNDLE_SCHEMA, BundleBuildError, BundleChain, BundleError, BundleInput,
-    BundlePolicy, DeviceRowsSection, Manifest, ManifestBody, ManifestTip, ProjectRowsSection,
-    build_bundle, verify_bundle,
+    AuditBundle, BUNDLE_SCHEMA, BUNDLE_SCHEMA_V1, BundleBuildError, BundleChain, BundleContainer,
+    BundleError, BundleInput, BundlePolicy, BundleReport, DeviceRowsSection, FrameEntry,
+    FrameSummary, Manifest, ManifestBody, ManifestTip, OpenedBundle, ProjectRowsSection,
+    RedactionReason, VAULT_RETENTION_MS, build_bundle, frames_digest, open_bundle, verify_bundle,
+    verify_opened,
 };
 pub use error::{ChainError, PayloadPart, SealError};
 pub use frames::{

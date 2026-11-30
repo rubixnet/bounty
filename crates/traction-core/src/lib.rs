@@ -18,21 +18,25 @@ mod validate;
 
 pub use canonical::{CanonicalJsonError, canonical_json};
 pub use capture_schedule::{
-    CAPTURE_NONCE_LEN, CaptureNonce, CaptureNonceError, SCHEDULE_BASE_MS, SCHEDULE_JITTER_MS,
-    SCHEDULE_WINDOW_MS, first_slot_after, jitter_interval_ms, next_slot, schedule_interval_ms,
-    slot_on_schedule, slots_between,
+    CAPTURE_NONCE_LEN, CAPTURE_NONCE_MAX_AGE_MS, CaptureNonce, CaptureNonceError, SCHEDULE_BASE_MS,
+    SCHEDULE_JITTER_MS, SCHEDULE_WINDOW_MS, first_slot_after, jitter_interval_ms, next_slot,
+    schedule_interval_ms, slot_on_schedule, slots_between,
 };
+pub use chain::archive;
 pub use chain::{
-    AuditBundle, BUNDLE_SCHEMA, BuildError, BundleBuildError, BundleChain, BundleError,
-    BundleInput, BundlePolicy, ChainError, ChainLink, ChainReport, ChainSummary, DeviceRowsSection,
-    DeviceSigningKey, FRAME_DIGEST_NONE, FRAME_SALT_LEN, FrameRecord, FrameRecordError,
-    FrameTrigger, GENESIS_PREV_HASH, KeyDiscontinuity, KeyId, KeyedChain, LinkHeader, LinkPayload,
-    Manifest, ManifestBody, ManifestTip, PayloadPart, ProjectDigest, ProjectRowsSection,
-    ProjectWindowRows, RowScope, RowSet, RowsError, SealError, Supersedes, TAG_DEVICE_ROWS,
+    ARCHIVE_DECOMPRESSION_FACTOR, ARCHIVE_MAX_ENTRIES, ArchiveLimits, AuditBundle, BUNDLE_SCHEMA,
+    BUNDLE_SCHEMA_V1, BuildError, BundleBuildError, BundleChain, BundleContainer, BundleError,
+    BundleInput, BundlePolicy, BundleReport, ChainError, ChainLink, ChainReport, ChainSummary,
+    DeviceRowsSection, DeviceSigningKey, FRAME_DIGEST_NONE, FRAME_SALT_LEN, FrameEntry, FrameFiles,
+    FrameRecord, FrameRecordError, FrameSummary, FrameTrigger, GENESIS_PREV_HASH, KeyDiscontinuity,
+    KeyId, KeyedChain, LinkHeader, LinkPayload, MAX_BUNDLE_BYTES, Manifest, ManifestBody,
+    ManifestTip, OpenedBundle, PayloadPart, ProjectDigest, ProjectRowsSection, ProjectWindowRows,
+    RedactionReason, RowScope, RowSet, RowsError, SealError, Supersedes, TAG_DEVICE_ROWS,
     TAG_FRAME, TAG_FRAMES, TAG_KEY_ID, TAG_LINK, TAG_MANIFEST, TAG_PAYLOAD, TAG_ROWS, TAG_SIG_LINK,
-    TAG_SIG_MANIFEST, VerifyPolicy, VerifyingKeyHex, build_bundle, device_rows_digest,
-    frame_digest, frame_hash, frame_hash_hex, frame_id, manifest_digest, parse_frame_id,
-    sign_manifest, verify_bundle, verify_chain, verify_chains, verify_manifest,
+    TAG_SIG_MANIFEST, VAULT_RETENTION_MS, VerifyPolicy, VerifyingKeyHex, build_bundle,
+    device_rows_digest, frame_digest, frame_hash, frame_hash_hex, frame_id, frames_digest,
+    manifest_digest, open_bundle, parse_frame_id, sign_manifest, verify_bundle, verify_chain,
+    verify_chains, verify_manifest, verify_opened, write_archive,
 };
 pub use event::{
     AttributionSource, EndReason, EventType, HarnessId, MetricsOnly, MutationKind, NetworkClass,

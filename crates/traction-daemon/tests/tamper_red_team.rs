@@ -53,7 +53,7 @@ fn public_key_of(bundle: &AuditBundle) -> String {
 fn policy(pinned: Option<&str>) -> BundlePolicy {
     BundlePolicy {
         trusted_keys: pinned.map(|k| vec![VerifyingKeyHex::parse(k).unwrap()]),
-        expected_tip: None,
+        ..BundlePolicy::default()
     }
 }
 
@@ -169,6 +169,11 @@ fn forge(mut bundle: AuditBundle, signer: &DeviceSigningKey) -> AuditBundle {
     body.link_count = bundle.chains.iter().map(|c| c.links.len()).sum();
     body.bucket_count = bundle.project_rows.work_buckets.len();
     body.chains_digest = sha256_hex(TAG_MANIFEST, &chains_json);
+    body.frames_digest = Some(traction_core::frames_digest(&bundle.frames));
+    body.frame_count = Some(bundle.frames.len());
+    let count = |r| bundle.frames.iter().filter(|f| f.reason == Some(r)).count();
+    body.redacted_count = Some(count(traction_core::RedactionReason::User));
+    body.expired_count = Some(count(traction_core::RedactionReason::Expired));
     let value = serde_json::to_value(&bundle.manifest.body).unwrap();
     bundle.manifest.signature = sign_manifest(signer, &value).unwrap();
     bundle
@@ -599,8 +604,8 @@ fn row13_a_whole_chain_rebuilt_with_a_rogue_key_passes_unpinned_and_fails_pinned
     // the device, so an unpinned verify passes, with a different key id.
     let bytes = bundle.to_canonical_bytes();
     let report = verify_bundle(&bytes, &policy(None)).expect("passes unpinned");
-    assert!(!report.key_pinned);
-    assert_ne!(report.chains[0].key_id, device_id);
+    assert!(!report.chain.key_pinned);
+    assert_ne!(report.chain.chains[0].key_id, device_id);
     let path = device.dir().join("rebuilt.traction-bundle.json");
     std::fs::write(&path, &bytes).unwrap();
     let out = cli(&[path.into_os_string()]);
@@ -967,6 +972,7 @@ fn row23_dropping_the_old_chain_from_a_bundle_never_passes() {
         .device_rows
         .activity_rollups
         .retain(|r| r.window_start_ms >= cut);
+    scrubbed.frames.retain(|f| f.record.captured_at_ms >= cut);
     let scrubbed = forge(scrubbed, &signer);
     assert_bundle_fails(
         &device,

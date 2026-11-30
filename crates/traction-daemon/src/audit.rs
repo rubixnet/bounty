@@ -1,19 +1,32 @@
-//! The offline half of Step 3a: `export-bundle` writes one Project's
-//! frame-less Audit Bundle and `verify` checks a bundle or a local data
-//! folder with the same `traction-core` verifier the server will use. Neither
-//! needs the daemon to run or a network.
+//! The offline half of Steps 3a/3c: `export-bundle` writes one Project's
+//! Audit Bundle (the `.traction-bundle` archive, or bare JSON for a `.json`
+//! path) and `verify` checks a bundle or a local data folder with the same
+//! `traction-core` verifier the server uses. Neither needs the daemon to run
+//! or a network.
 //!
-//! Both open SQLite `mode=ro` with `PRAGMA query_only = ON` and never write
-//! to the data folder.
+//! Both open SQLite `mode=ro` with `PRAGMA query_only = ON`. The only write
+//! is `export-bundle --redact`, which needs the daemon stopped: it takes the
+//! single-instance lock, so it is the only writer (see
+//! [`storage::redact_frames_stopped`]).
+//!
+//! **Before export, the daemon decides** (spec choice B): a Frame of an
+//! exported window whose Vault file is gone, unreadable or does not hash to
+//! its record ships as `redacted: true` with no files, `reason: "expired"`
+//! when retention deleted it and `"user"` otherwise.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use traction_core::{
-    AuditBundle, BundleChain, BundleError, BundleInput, BundlePolicy, ChainError, ChainReport,
-    KeyId, PayloadPart, VerifyPolicy, VerifyingKeyHex, build_bundle, verify_bundle,
+    ArchiveLimits, BundleChain, BundleError, BundleInput, BundlePolicy, BundleReport, ChainError,
+    ChainReport, FrameEntry, FrameRecord, KeyId, PayloadPart, RedactionReason, TRACTION_RULES_1,
+    VerifyPolicy, VerifyingKeyHex, build_bundle, frame_hash_hex, open_bundle, verify_opened,
+    write_archive,
 };
+
+use crate::capture::vault::{self, VaultKey};
 
 use crate::clock::now_ms;
 use crate::storage::{self, VerifyDatabaseError};
@@ -28,6 +41,15 @@ pub enum ExportError {
     KeyIsNotCurrent,
     Database(rusqlite::Error),
     Write(io::Error),
+    /// `--redact` named a Frame the data folder does not hold.
+    UnknownFrame(String),
+    /// `--redact` while the daemon runs (it is the only writer then).
+    DaemonRunning,
+    /// The single-instance lock could not be checked.
+    Lock(io::Error),
+    /// A redacted Frame's Vault file could not be deleted.
+    Redact(io::Error),
+    Vault(io::Error),
 }
 
 impl std::fmt::Display for ExportError {
@@ -44,19 +66,81 @@ impl std::fmt::Display for ExportError {
             ),
             ExportError::Database(e) => write!(f, "cannot read the database: {e}"),
             ExportError::Write(e) => write!(f, "cannot write the bundle: {e}"),
+            ExportError::UnknownFrame(id) => write!(f, "unknown frame id {id}"),
+            ExportError::DaemonRunning => f.write_str(
+                "the daemon is running; stop it before `--redact` (it is the only writer \
+                 while it runs)",
+            ),
+            ExportError::Vault(e) => write!(f, "cannot read the Vault: {e}"),
+            ExportError::Lock(e) => write!(f, "cannot check the daemon lock: {e}"),
+            ExportError::Redact(e) => write!(
+                f,
+                "the redaction is recorded but a Vault file could not be deleted ({e}); \
+                 run the same command again"
+            ),
         }
     }
 }
 
 impl std::error::Error for ExportError {}
 
-/// Writes `project_id`'s bundle to `out`, stamped `exported_at_ms`.
+/// Which container `export-bundle` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    /// The `.traction-bundle` archive (`tar.zst`), with Frame files.
+    Archive,
+    /// Bare canonical JSON (`.traction-bundle.json`): Frame entries, no
+    /// files.
+    Json,
+}
+
+impl Container {
+    /// JSON for a path ending in `.json`, the archive otherwise.
+    pub fn for_path(out: &Path) -> Self {
+        if out
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            Container::Json
+        } else {
+            Container::Archive
+        }
+    }
+}
+
+/// What an export contained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportSummary {
+    pub frame_count: usize,
+    pub redacted_user: usize,
+    pub expired: usize,
+}
+
+/// Writes `project_id`'s bundle to `out` (container from the extension),
+/// stamped `exported_at_ms`.
 pub fn export_bundle(
     data_dir: &Path,
     project_id: &str,
     out: &Path,
     exported_at_ms: u64,
-) -> Result<(), ExportError> {
+) -> Result<ExportSummary, ExportError> {
+    let (bytes, summary) = export_bundle_bytes(
+        data_dir,
+        project_id,
+        Container::for_path(out),
+        exported_at_ms,
+    )?;
+    fsutil::replace_file(out, &bytes).map_err(ExportError::Write)?;
+    Ok(summary)
+}
+
+/// The bundle's bytes in `container`.
+pub fn export_bundle_bytes(
+    data_dir: &Path,
+    project_id: &str,
+    container: Container,
+    exported_at_ms: u64,
+) -> Result<(Vec<u8>, ExportSummary), ExportError> {
     let conn = storage::open_read_only(data_dir).map_err(ExportError::Database)?;
     let known: bool = conn
         .query_row(
@@ -79,6 +163,32 @@ pub fn export_bundle(
     let rows = storage::load_sealed_rows(&conn, first_window, u64::try_from(i64::MAX).unwrap_or(0))
         .map_err(ExportError::Database)?;
     let key = signing_key::load_existing(data_dir).map_err(ExportError::SigningKey)?;
+    // The Frames of every sealed window: each link's `frame_digest` needs
+    // all of its window's records.
+    let link_windows: BTreeSet<u64> = stored
+        .chains
+        .iter()
+        .flat_map(|c| c.links.iter().map(|l| l.header.window_start_ms))
+        .collect();
+    let width = TRACTION_RULES_1.activity_rollup_ms;
+    let records: Vec<FrameRecord> = rows
+        .frames
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| link_windows.contains(&(f.captured_at_ms / width * width)))
+        .collect();
+    let (frames, files) = decide_frames(&conn, data_dir, records)?;
+    let summary = ExportSummary {
+        frame_count: frames.len(),
+        redacted_user: frames
+            .iter()
+            .filter(|f| f.reason == Some(RedactionReason::User))
+            .count(),
+        expired: frames
+            .iter()
+            .filter(|f| f.reason == Some(RedactionReason::Expired))
+            .count(),
+    };
     let chains = stored
         .chains
         .into_iter()
@@ -95,6 +205,7 @@ pub fn export_bundle(
             work_buckets: rows.work_buckets,
             commits: rows.commits,
             rollups: rows.rollups,
+            frames,
             exported_at_ms,
         },
     )
@@ -102,7 +213,116 @@ pub fn export_bundle(
         traction_core::BundleBuildError::NoChains => ExportError::NoChains,
         _ => ExportError::KeyIsNotCurrent,
     })?;
-    fsutil::replace_file(out, &bundle.to_canonical_bytes()).map_err(ExportError::Write)
+    let json = bundle.to_canonical_bytes();
+    let bytes = match container {
+        Container::Json => json,
+        Container::Archive => {
+            let files: Vec<(String, Vec<u8>, Vec<u8>)> = files
+                .into_iter()
+                .map(|(id, (webp, salt))| (id, webp, salt))
+                .collect();
+            write_archive(&json, &files)
+        }
+    };
+    Ok((bytes, summary))
+}
+
+/// Decrypted `(webp, salt)` per unredacted `frame_id`.
+type FrameBytes = BTreeMap<String, (Vec<u8>, Vec<u8>)>;
+
+/// Spec choice B, before export: a Frame ships unredacted only when its
+/// Vault file decrypts and hashes to its record.
+fn decide_frames(
+    conn: &rusqlite::Connection,
+    data_dir: &Path,
+    records: Vec<FrameRecord>,
+) -> Result<(Vec<FrameEntry>, FrameBytes), ExportError> {
+    let vault_key = if records.is_empty() {
+        None
+    } else {
+        VaultKey::load(data_dir).map_err(ExportError::Vault)?
+    };
+    let mut state = conn
+        .prepare("SELECT pixels_state FROM frame WHERE frame_id = ?1")
+        .map_err(ExportError::Database)?;
+    let mut entries = Vec::with_capacity(records.len());
+    let mut files = FrameBytes::new();
+    for record in records {
+        let pixels: String = state
+            .query_row([&record.frame_id], |row| row.get(0))
+            .map_err(ExportError::Database)?;
+        let readable = match (&vault_key, pixels.as_str()) {
+            (Some(key), "present") => read_verified(data_dir, key, &record),
+            _ => None,
+        };
+        let reason = match (&readable, pixels.as_str()) {
+            (Some(_), _) => None,
+            (None, "expired") => Some(RedactionReason::Expired),
+            (None, _) => Some(RedactionReason::User),
+        };
+        if let Some(bytes) = readable {
+            files.insert(record.frame_id.clone(), bytes);
+        }
+        entries.push(FrameEntry {
+            record,
+            redacted: reason.is_some(),
+            reason,
+        });
+    }
+    Ok((entries, files))
+}
+
+/// `(webp, salt)` when the Vault file decrypts and hashes to the record.
+fn read_verified(
+    data_dir: &Path,
+    key: &VaultKey,
+    record: &FrameRecord,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let hash = decode_hash(&record.frame_hash)?;
+    let (salt, webp) = vault::read_frame(data_dir, key, &record.frame_id, &hash).ok()?;
+    (frame_hash_hex(&webp, &salt) == record.frame_hash).then(|| (webp, salt.to_vec()))
+}
+
+fn decode_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `--redact`: permanently deletes each Frame's Vault file and records the
+/// Redaction. Needs the daemon stopped (it takes the single-instance lock).
+pub fn redact_frames(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> Result<(), ExportError> {
+    if frame_ids.is_empty() {
+        return Ok(());
+    }
+    let _lock = crate::lock::InstanceLock::acquire(data_dir).map_err(|e| match e {
+        crate::lock::LockError::AlreadyRunning => ExportError::DaemonRunning,
+        crate::lock::LockError::Io(e) => ExportError::Lock(e),
+    })?;
+    {
+        let conn = storage::open_read_only(data_dir).map_err(ExportError::Database)?;
+        let mut known = conn
+            .prepare("SELECT 1 FROM frame WHERE frame_id = ?1")
+            .map_err(ExportError::Database)?;
+        for id in frame_ids {
+            if !known.exists([id]).map_err(ExportError::Database)? {
+                return Err(ExportError::UnknownFrame(id.clone()));
+            }
+        }
+    }
+    let redact = storage::RedactFrames {
+        files: frame_ids
+            .iter()
+            .map(|id| (id.clone(), vault::frame_path(data_dir, id)))
+            .collect(),
+        redacted_at_ms: at_ms,
+    };
+    storage::redact_frames_stopped(data_dir, &redact).map_err(ExportError::Redact)
 }
 
 /// What a CLI run prints and exits with.
@@ -112,8 +332,11 @@ pub struct Outcome {
     pub code: u8,
 }
 
-const EXPORT_USAGE: &str =
-    "usage: traction-daemon export-bundle --project <project_id> --out <file> [--data-dir <path>]";
+const EXPORT_USAGE: &str = "usage: traction-daemon export-bundle --project <project_id> \
+    --out <file.traction-bundle | file.traction-bundle.json> [--redact <frame_id>]... \
+    [--data-dir <path>]\n  --redact <frame_id>  PERMANENTLY deletes that Frame's pixels and salt from \
+    the Vault before exporting (it cannot be undone; the Frame Record stays). Needs the daemon \
+    stopped.";
 const VERIFY_USAGE: &str = "usage: traction-daemon verify <bundle> [--trusted-key <hex>]... \
     [--expect-tip <key_id>:<seq>:<entry_hash>]\n       traction-daemon verify --data-dir <path> \
     [--trusted-key <hex>]... [--expect-tip <key_id>:<seq>:<entry_hash>]";
@@ -123,12 +346,21 @@ fn text(arg: Option<OsString>, usage: &'static str) -> Result<String, String> {
         .ok_or_else(|| usage.to_owned())
 }
 
-/// `export-bundle --project <id> --out <file> [--data-dir <path>]`.
+/// `export-bundle --project <id> --out <file> [--redact <frame_id>]...
+/// [--data-dir <path>]`.
 pub fn run_export(mut args: impl Iterator<Item = OsString>) -> Result<Outcome, String> {
     let (mut project, mut out, mut data_dir) = (None, None, None);
+    let mut redact: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--project") => project = Some(text(args.next(), EXPORT_USAGE)?),
+            Some("--redact") => {
+                let id = text(args.next(), EXPORT_USAGE)?;
+                if traction_core::parse_frame_id(&id).is_none() {
+                    return Err(format!("--redact {id} is not a frame id"));
+                }
+                redact.push(id);
+            }
             Some("--out") => out = Some(PathBuf::from(args.next().ok_or(EXPORT_USAGE)?)),
             Some("--data-dir") => data_dir = Some(PathBuf::from(args.next().ok_or(EXPORT_USAGE)?)),
             _ => return Err(EXPORT_USAGE.to_owned()),
@@ -138,11 +370,20 @@ pub fn run_export(mut args: impl Iterator<Item = OsString>) -> Result<Outcome, S
         return Err(EXPORT_USAGE.to_owned());
     };
     let data_dir = resolve_data_dir(data_dir)?;
-    export_bundle(&data_dir, &project, &out, now_ms()).map_err(|e| e.to_string())?;
-    Ok(Outcome {
-        stdout: format!("exported {project} to {}\n", out.display()),
-        code: 0,
-    })
+    redact_frames(&data_dir, &redact, now_ms()).map_err(|e| e.to_string())?;
+    let summary = export_bundle(&data_dir, &project, &out, now_ms()).map_err(|e| e.to_string())?;
+    let mut stdout = String::new();
+    if !redact.is_empty() {
+        stdout.push_str(&format!("redacted {} frame(s) permanently\n", redact.len()));
+    }
+    stdout.push_str(&format!(
+        "exported {project} to {} (frames={} redacted_user={} expired={})\n",
+        out.display(),
+        summary.frame_count,
+        summary.redacted_user,
+        summary.expired
+    ));
+    Ok(Outcome { stdout, code: 0 })
 }
 
 fn resolve_data_dir(data_dir: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -208,25 +449,34 @@ fn verify_bundle_bytes(
     let policy = BundlePolicy {
         trusted_keys,
         expected_tip: expect_tip,
+        limits: ArchiveLimits::default(),
     };
-    match verify_bundle(bytes, &policy) {
-        Ok(report) => render_report(&report),
+    let opened = match open_bundle(bytes, &policy.limits) {
+        Ok(opened) => opened,
+        Err(error) => return failure_line(error.code(), "-", None, ""),
+    };
+    match verify_opened(&opened, &policy) {
+        Ok(report) => render_bundle_report(&report),
         Err(error) => {
-            let links: Vec<(KeyId, u64)> = serde_json::from_slice::<AuditBundle>(bytes)
-                .map(|b| {
-                    b.chains
+            let links: Vec<(KeyId, u64)> = opened
+                .bundle
+                .chains
+                .iter()
+                .flat_map(|c| {
+                    c.links
                         .iter()
-                        .flat_map(|c| {
-                            c.links
-                                .iter()
-                                .map(|l| (l.header.key_id.clone(), l.header.seq))
-                        })
-                        .collect()
+                        .map(|l| (l.header.key_id.clone(), l.header.seq))
                 })
-                .unwrap_or_default();
-            match error {
-                BundleError::Chain(error) => render_failure(&error, &links),
-                _ => failure_line(error.code(), "-", None, ""),
+                .collect();
+            match &error {
+                BundleError::Chain(error) => render_failure(error, &links),
+                _ => {
+                    let extra = error
+                        .frame_id()
+                        .map(|id| format!(" frame={id}"))
+                        .unwrap_or_default();
+                    failure_line(error.code(), "-", None, &extra)
+                }
             }
         }
     }
@@ -305,6 +555,40 @@ fn render_report(report: &ChainReport) -> Outcome {
         stdout: out,
         code: if report.chains.len() > 1 { 2 } else { 0 },
     }
+}
+
+/// [`render_report`] plus the Frame figures, computed from the entries.
+fn render_bundle_report(report: &BundleReport) -> Outcome {
+    let mut outcome = render_report(&report.chain);
+    let f = &report.frames;
+    outcome.stdout.push_str(&format!(
+        "FRAMES schema={} count={} redacted_user={} redacted_user_pct={:.2} expired={} \
+         expired_pct={:.2} files={}\n",
+        report.bundle_schema,
+        f.frame_count,
+        f.redacted_user,
+        f.redacted_user_pct(),
+        f.expired,
+        f.expired_pct(),
+        if report.frame_files_checked {
+            "checked"
+        } else {
+            "not_checked"
+        },
+    ));
+    if f.expired_claims_too_young > 0 {
+        outcome.stdout.push_str(&format!(
+            "WARN expired_claim_too_young count={} (counted as user redactions)\n",
+            f.expired_claims_too_young
+        ));
+    }
+    if !report.frame_files_checked {
+        outcome.stdout.push_str(
+            "NOTE a bare JSON bundle carries no Frame files; verify the .traction-bundle \
+             archive to check them\n",
+        );
+    }
+    outcome
 }
 
 fn render_failure(error: &ChainError, links: &[(KeyId, u64)]) -> Outcome {
