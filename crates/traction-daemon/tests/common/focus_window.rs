@@ -13,7 +13,7 @@
 //!
 //! On macOS neither exists: the policy runs there against recorded focus
 //! snapshots and an `#[ignore]`d real-focus test (spec deviation 3).
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 /// The identities the tests use. `(Linux WM_CLASS instance, class, Windows
 /// executable name)`.
