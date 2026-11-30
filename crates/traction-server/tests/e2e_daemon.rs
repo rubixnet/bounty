@@ -219,9 +219,72 @@ async fn a_real_daemon_pairs_syncs_and_the_live_total_goes_up() {
     daemon.shutdown().unwrap();
 }
 
+/// One real Frame per window (Visual Proof Mode, Step 3c): a recorded real
+/// screen encoded, salted and encrypted by the daemon's post-grab path and
+/// recorded by the writer's own insert, before the windows are sealed.
+fn seed_frames(dir: &Path, t0: u64, windows: u64) {
+    traction_daemon::enable_visual_proof(dir).unwrap();
+    let key = traction_daemon::VaultKey::load(dir).unwrap().unwrap();
+    let fixture: &[u8] = include_bytes!("data/frames/normal_1280x800.webp");
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(fixture)).unwrap();
+    let (width, height) = decoder.dimensions();
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let mut rgb = vec![0u8; decoder.output_buffer_size().unwrap()];
+    decoder.read_image(&mut rgb).unwrap();
+    for w in 0..windows {
+        let at = t0 + w * WINDOW + 30_000;
+        let image = traction_daemon::Bgra {
+            width,
+            height,
+            pixels: rgb
+                .chunks_exact(channels)
+                .flat_map(|p| [p[2], p[1].wrapping_add(w as u8 * 40), p[0], 0xFF])
+                .collect(),
+        };
+        let report = traction_daemon::store_frame(
+            dir,
+            &key,
+            &image,
+            None,
+            at,
+            traction_daemon::DEFAULT_WEBP_QUALITY,
+        );
+        let traction_daemon::ChildReport::Written {
+            frame_id,
+            frame_hash,
+            width,
+            height,
+            ..
+        } = report
+        else {
+            panic!("{report:?}");
+        };
+        assert!(
+            traction_daemon::record_frame(
+                dir,
+                traction_daemon::FrameRecordWrite {
+                    record: traction_core::FrameRecord {
+                        frame_id: frame_id.clone(),
+                        frame_hash,
+                        captured_at_ms: at,
+                        trigger: traction_core::FrameTrigger::ToolFail,
+                        scheduled_at_ms: None,
+                        nonce_id: None,
+                    },
+                    width,
+                    height,
+                    vault_file: traction_daemon::frame_path(dir, &frame_id),
+                },
+            )
+            .unwrap()
+        );
+    }
+}
+
 /// `traction submit` from a real daemon's data folder: the daemon sealed and
-/// synced its chain, then the CLI exports, uploads to the local blob store
-/// and completes. The real export must equal the live-synced rows (no false
+/// synced its chain (with real Frames), then the CLI exports the
+/// `.traction-bundle` archive, uploads it to the local blob store and
+/// completes. The real export must equal the live-synced rows (no false
 /// Red), and the 3-hour-old backlog makes it Yellow `offline_buffered`.
 #[tokio::test]
 async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it() {
@@ -252,6 +315,7 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
         .shutdown()
         .unwrap();
     seed(data.path(), t0, 4, &project);
+    seed_frames(data.path(), t0, 4);
     finalize_settled(
         data.path(),
         t0 + 4 * WINDOW + TRACTION_RULES_1.bucket_settle_ms + TRACTION_RULES_1.context_fwd_ms(),
@@ -313,12 +377,29 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
         reasons.contains(&"offline_buffered".to_owned()),
         "{reasons:?}"
     );
-    assert!(
-        blobs
-            .path()
-            .join("bundles")
-            .join(format!("{id}.json"))
-            .exists(),
-        "the bundle is in the blob store"
+    let stored = blobs
+        .path()
+        .join("bundles")
+        .join(format!("{id}.traction-bundle"));
+    let archive = std::fs::read(&stored).expect("the archive is in the blob store");
+    let contents =
+        traction_core::archive::read_archive(&archive, &traction_core::ArchiveLimits::default())
+            .expect("a well-formed archive");
+    assert_eq!(
+        contents.frames.len(),
+        4,
+        "every real Frame shipped its files"
+    );
+    let input: serde_json::Value =
+        sqlx::query_scalar("SELECT input FROM triage_decisions WHERE bundle_id = $1")
+            .bind(&id)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(input["verification"]["frame_count"], 4);
+    assert_eq!(input["verification"]["redacted_owner_pct"], 0.0);
+    assert_eq!(
+        input["frame_timing"]["local_jitter_frames"], 0,
+        "tool_fail Frames"
     );
 }

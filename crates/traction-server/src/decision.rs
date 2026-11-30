@@ -54,6 +54,15 @@ pub mod reasons {
     /// Yellow (S4): the share of skipped frames reached
     /// `[jev].frame_skip_yellow_share`.
     pub const FRAME_SKIP_SHARE: &str = "frame_skip_share";
+    /// Scheduled Frames off the Capture Nonce schedule, late, or naming a
+    /// nonce never issued to the device (S3; Yellow at or above
+    /// `[heuristic] frame_timing_mismatch_share`, informational below).
+    pub const FRAME_TIMING_MISMATCH: &str = "frame_timing_mismatch";
+    /// Informational: scheduled Frames from local jitter (no nonce).
+    pub const LOCAL_JITTER_FRAMES: &str = "local_jitter_frames";
+    /// Informational: an `expired` claim on a Frame younger than 45 days
+    /// (counted as a user redaction).
+    pub const EXPIRED_CLAIM_TOO_YOUNG: &str = "expired_claim_too_young";
 }
 
 /// Why the bundle is being triaged; images go to Jev only for `Submitted`
@@ -152,7 +161,7 @@ impl Slot {
 }
 
 /// What the deterministic verification found.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VerificationSummary {
     /// The stable code of the first deterministic failure; `None` when the
     /// bundle verified, matched every Anchor and equalled the live rows.
@@ -162,6 +171,33 @@ pub struct VerificationSummary {
     pub key_pinned: bool,
     pub key_discontinuities: u32,
     pub clock_regressions: u32,
+    /// Frame entries in the bundle (Step 3c), from the entries.
+    #[serde(default)]
+    pub frame_count: u32,
+    /// User redactions, percent (0–100) of `frame_count`. Stored as
+    /// `redacted_owner_pct`: the anonymized input never spells "user" (see
+    /// the canary test below).
+    #[serde(default, rename = "redacted_owner_pct")]
+    pub redacted_user_pct: f64,
+    /// Expired Frames, percent (0–100) of `frame_count`.
+    #[serde(default)]
+    pub expired_pct: f64,
+    /// `expired` claims on Frames younger than 45 days (advisory).
+    #[serde(default)]
+    pub expired_claims_too_young: u32,
+}
+
+/// The Capture Nonce schedule check over the bundle's scheduled Frames
+/// (see [`crate::frame_schedule`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameTiming {
+    /// Scheduled Frames that name a `nonce_id`.
+    pub scheduled_frames: u32,
+    /// Of those, off the schedule, late, or with an unknown nonce.
+    pub timing_mismatches: u32,
+    /// Scheduled Frames from local jitter (`nonce_id: null`): shown, never
+    /// flagged.
+    pub local_jitter_frames: u32,
 }
 
 /// Anchor-derived flags, counted over the submitted Project.
@@ -185,7 +221,7 @@ pub struct AnchorFlags {
 }
 
 /// The anonymized input every engine sees.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriageInput {
     /// Random, opaque, per submission; links to nothing.
     pub submission_ref: String,
@@ -194,9 +230,11 @@ pub struct TriageInput {
     pub slots: Vec<Slot>,
     #[serde(default)]
     pub review: ReviewContext,
-    /// Sampled WebP frames (visual proof, Step 3b). Never serialized, so
-    /// never stored with the decision; until 3b ships frames this is empty
-    /// outside tests.
+    #[serde(default)]
+    pub frame_timing: FrameTiming,
+    /// Verified, unredacted WebP Frames of the submission's timeline, sampled
+    /// evenly up to `[jev] max_frames` (S3). Never serialized, so never
+    /// stored with the decision; empty for a failed bundle.
     #[serde(skip)]
     pub frames: Vec<Vec<u8>>,
 }
@@ -286,6 +324,7 @@ mod tests {
             flags: AnchorFlags::default(),
             slots: vec![],
             review: ReviewContext::Submitted,
+            frame_timing: Default::default(),
             frames: vec![],
         }
     }

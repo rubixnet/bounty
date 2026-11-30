@@ -6,12 +6,21 @@
 //!    `PUT /v1/blobs/{key}` on this server).
 //! 3. `POST /v1/bundles/{id}/complete` verifies the bundle **deterministically
 //!    first**, then asks the `DecisionEngine`:
-//!    - `verify_bundle` runs unchanged with the device's pinned keys
-//!      (historical ones included), original `project_id`s kept;
+//!    - only the `.traction-bundle` archive is accepted (Step 3c, choice D):
+//!      it is unpacked in memory under `ArchiveLimits::for_blob_max([blob]
+//!      max_bytes)` and the core verifier runs unchanged with the device's
+//!      pinned keys (historical ones included), original `project_id`s kept,
+//!      including every Frame check; its Frame figures (`frame_count`,
+//!      `redacted_user_pct`, `expired_pct`) are stored with the summary;
 //!    - every stored Anchor of the device must appear among the bundle's
 //!      links with the same `entry_hash` (a cut tail or a rewrite is Red);
 //!    - the bundle's rows must equal, as structs, the buckets synced live;
-//!    - windows first anchored late carry `late_anchor` into the input.
+//!    - windows first anchored late carry `late_anchor` into the input;
+//!    - scheduled Frames are rechecked against the Capture Nonces issued to
+//!      the device ([`crate::frame_schedule`], `frame_timing_mismatch`);
+//!    - the verified, unredacted WebP Frames of the Project's windows are
+//!      sampled evenly up to `[jev] max_frames` into `TriageInput.frames`
+//!      (never for a failed bundle; Jev never runs on Red).
 //!
 //!    Any deterministic failure is stored as **Red** before any engine runs
 //!    and no engine can upgrade it. The submitter is told only `submitted`;
@@ -36,14 +45,15 @@ use traction_core::sync::{
     BundleCompleteResponse, BundleStartRequest, BundleStartResponse, validate_project_id,
 };
 use traction_core::{
-    ActivityRollup, AuditBundle, BundlePolicy, TRACTION_RULES_1, VerifyingKeyHex, WorkBucket,
-    verify_bundle,
+    ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameRecord, TRACTION_RULES_1,
+    VerifyingKeyHex, WorkBucket, open_bundle, verify_opened,
 };
 
 use crate::app::{AppState, Device, authenticate};
 use crate::blob::BlobError;
 use crate::decision::{
-    AnchorFlags, ReviewContext, SLOT_MS, Slot, TriageInput, VerificationSummary, decide,
+    AnchorFlags, FrameTiming, ReviewContext, SLOT_MS, Slot, TriageInput, VerificationSummary,
+    decide,
 };
 use crate::error::ApiError;
 use crate::merge::{ShareRow, merge_rows};
@@ -54,7 +64,7 @@ use crate::token::random_hex;
 pub const MAX_PENDING_BUNDLES: i64 = 10;
 
 fn blob_key(bundle_id: &str) -> String {
-    format!("bundles/{bundle_id}.json")
+    format!("bundles/{bundle_id}.traction-bundle")
 }
 
 /// `POST /v1/bundles`.
@@ -231,8 +241,25 @@ fn failed(code: &str, submission_ref: String) -> TriageInput {
         flags: AnchorFlags::default(),
         slots: Vec::new(),
         review: ReviewContext::Submitted,
+        frame_timing: FrameTiming::default(),
+        // A failed bundle never sends a Frame anywhere.
         frames: Vec::new(),
     }
+}
+
+/// `take` items spread evenly over `items` (all of them when fewer).
+pub fn sample_evenly<T>(items: Vec<T>, take: usize) -> Vec<T> {
+    let len = items.len();
+    if len <= take {
+        return items;
+    }
+    let picks: std::collections::BTreeSet<usize> = (0..take).map(|i| i * len / take).collect();
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| picks.contains(i))
+        .map(|(_, item)| item)
+        .collect()
 }
 
 fn to_i64(v: u64) -> i64 {
@@ -270,14 +297,23 @@ pub async fn evaluate(
     let policy = BundlePolicy {
         trusted_keys: Some(keys),
         expected_tip: None,
+        limits: ArchiveLimits::for_blob_max(state.config.blob.max_bytes),
     };
-    let report = match verify_bundle(bytes, &policy) {
+    let opened = match open_bundle(bytes, &policy.limits) {
+        Ok(opened) if opened.container == BundleContainer::Archive => opened,
+        Ok(_) => {
+            return Ok(failed(
+                traction_core::BundleError::Malformed.code(),
+                submission_ref,
+            ));
+        }
+        Err(error) => return Ok(failed(error.code(), submission_ref)),
+    };
+    let report = match verify_opened(&opened, &policy) {
         Ok(report) => report,
         Err(error) => return Ok(failed(error.code(), submission_ref)),
     };
-    let Ok(bundle) = serde_json::from_slice::<AuditBundle>(bytes) else {
-        return Ok(failed("malformed_bundle", submission_ref));
-    };
+    let bundle = &opened.bundle;
     if bundle.manifest.body.project_id != project_id {
         return Ok(failed("project_mismatch", submission_ref));
     }
@@ -490,20 +526,60 @@ pub async fn evaluate(
         }
     }
 
+    // 7. Frames: the schedule recheck over every verified record, and the
+    //    verified unredacted pixels of this Project's windows for Jev.
+    let records: Vec<&FrameRecord> = bundle.frames.iter().map(|f| &f.record).collect();
+    let frame_timing = crate::frame_schedule::check_device(
+        &state.pool,
+        &device.id,
+        &records,
+        state.config.anchor_policy.capture_timing_tolerance_ms,
+        state.config.anchor_policy.max_clock_skew_ms,
+    )
+    .await?;
+    let project_windows: std::collections::BTreeSet<u64> = bundle
+        .project_rows
+        .work_buckets
+        .iter()
+        .map(|b| b.minute_start_ms / width * width)
+        .collect();
+    let mut timeline: Vec<(&FrameRecord, &[u8])> = bundle
+        .frames
+        .iter()
+        .filter(|f| !f.redacted)
+        .filter(|f| project_windows.contains(&(f.record.captured_at_ms / width * width)))
+        .filter_map(|f| {
+            opened
+                .frame_files(&f.record.frame_id)
+                .map(|(webp, _)| (&f.record, webp))
+        })
+        .collect();
+    timeline.sort_by_key(|(r, _)| (r.captured_at_ms, r.frame_id.clone()));
+    let frames: Vec<Vec<u8>> = sample_evenly(timeline, state.config.jev.max_frames)
+        .into_iter()
+        .map(|(_, webp)| webp.to_vec())
+        .collect();
+
+    let chain = &report.chain;
     Ok(TriageInput {
         submission_ref,
         verification: VerificationSummary {
             failure: None,
-            chains: sat32(report.chains.len() as u64),
-            links: sat32(report.chains.iter().map(|c| c.links as u64).sum()),
-            key_pinned: report.key_pinned,
-            key_discontinuities: sat32(report.key_discontinuities.len() as u64),
-            clock_regressions: sat32(report.clock_regressions as u64),
+            chains: sat32(chain.chains.len() as u64),
+            links: sat32(chain.chains.iter().map(|c| c.links as u64).sum()),
+            key_pinned: chain.key_pinned,
+            key_discontinuities: sat32(chain.key_discontinuities.len() as u64),
+            clock_regressions: sat32(chain.clock_regressions as u64),
+            frame_count: sat32(report.frames.frame_count as u64),
+            redacted_user_pct: report.frames.redacted_user_pct(),
+            expired_pct: report.frames.expired_pct(),
+            expired_claims_too_young: sat32(report.frames.expired_claims_too_young as u64),
         },
         flags,
         slots: slots.into_values().collect(),
         review: ReviewContext::Submitted,
-        frames: Vec::new(),
+        frame_timing,
+        frames,
     })
 }
 

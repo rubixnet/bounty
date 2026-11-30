@@ -6,19 +6,23 @@
 //! `verify_bundle`. The stored decision is what each test reads.
 
 mod common;
+#[path = "common/typesafe.rs"]
+mod typesafe;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::*;
 use serde_json::Value;
+use traction_core::archive::{ArchiveFile, compress, header, tar, zstd_rle_bomb};
 use traction_core::sync::{
     BundleCompleteResponse, BundleStartRequest, BundleStartResponse, ChainTip, HeartbeatRequest,
     ProjectMeta, SyncMode,
 };
 use traction_core::{
-    ActivityRollup, BundleChain, BundleInput, ChainLink, DeviceSigningKey, LinkPayload,
-    ProjectWindowRows, WorkBucket, build_bundle,
+    ActivityRollup, AuditBundle, BundleChain, BundleInput, ChainLink, DeviceSigningKey, FrameEntry,
+    FrameRecord, FrameTrigger, LinkPayload, ProjectWindowRows, RedactionReason, WorkBucket,
+    build_bundle, first_slot_after, frame_hash_hex, frame_id, next_slot, write_archive,
 };
 use traction_server::config::Config;
 use traction_server::decision::{
@@ -65,6 +69,17 @@ struct Chain {
 }
 
 fn seal_chain(key: DeviceSigningKey, n: u64, buckets_of: impl Fn(u64) -> Vec<WorkBucket>) -> Chain {
+    seal_chain_framed(key, n, buckets_of, &[])
+}
+
+/// [`seal_chain`] with Frame Records sealed into each window's
+/// `frame_digest`.
+fn seal_chain_framed(
+    key: DeviceSigningKey,
+    n: u64,
+    buckets_of: impl Fn(u64) -> Vec<WorkBucket>,
+    frames: &[FrameRecord],
+) -> Chain {
     let mut links: Vec<ChainLink> = Vec::new();
     let mut all_buckets = Vec::new();
     let mut rollups = Vec::new();
@@ -80,6 +95,12 @@ fn seal_chain(key: DeviceSigningKey, n: u64, buckets_of: impl Fn(u64) -> Vec<Wor
             None,
         )
         .unwrap();
+        let in_window: Vec<FrameRecord> = frames
+            .iter()
+            .filter(|f| f.captured_at_ms / WINDOW * WINDOW == start)
+            .cloned()
+            .collect();
+        let payload = payload.with_frames(&in_window);
         let link = key
             .seal(
                 links.last().map(|l| &l.header),
@@ -170,7 +191,7 @@ impl Rig {
 
 fn bundle_bytes(chain: &Chain, upto: usize, buckets: Option<Vec<WorkBucket>>) -> Vec<u8> {
     let work_buckets = buckets.unwrap_or_else(|| chain.buckets[..upto].concat());
-    build_bundle(
+    let bundle = build_bundle(
         &chain.key,
         BundleInput {
             project_id: PROJECT.into(),
@@ -181,11 +202,13 @@ fn bundle_bytes(chain: &Chain, upto: usize, buckets: Option<Vec<WorkBucket>>) ->
             work_buckets,
             commits: vec![],
             rollups: chain.rollups[..upto].to_vec(),
+            frames: vec![],
             exported_at_ms: T0,
         },
     )
-    .unwrap()
-    .to_canonical_bytes()
+    .unwrap();
+    // The server accepts only the archive (Step 3c, choice D).
+    write_archive(&bundle.to_canonical_bytes(), &[])
 }
 
 async fn put(url: String, body: Vec<u8>) -> Reply {
@@ -597,7 +620,11 @@ async fn delete_me_also_deletes_the_users_blobs() {
     let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
     let pending = start_bundle(&rig, &token, 5).await;
     assert_eq!(pending.status, 200);
-    let file = rig._blobs.path().join("bundles").join(format!("{id}.json"));
+    let file = rig
+        ._blobs
+        .path()
+        .join("bundles")
+        .join(format!("{id}.traction-bundle"));
     assert!(file.exists());
 
     let gone = http(
@@ -699,7 +726,7 @@ async fn the_r2_store_round_trips_a_bundle_through_minio_and_delete_me_removes_i
     )
     .await;
     assert_eq!(gone.status, 204);
-    let key = format!("bundles/{}.json", started.bundle_id);
+    let key = format!("bundles/{}.traction-bundle", started.bundle_id);
     let stored = rig.server.state.blobs.get(&key).await.unwrap();
     assert_eq!(stored, None, "the object is gone from MinIO");
 }
@@ -728,4 +755,341 @@ async fn a_self_built_device_is_yellow_never_red_and_a_ci_signed_one_is_green() 
     let dev = decision(&dev_rig, &id).await;
     assert_eq!(dev.verdict, "yellow", "{:?} {:?}", dev.reasons, dev.failure);
     assert_eq!(dev.reasons, ["self_built"]);
+}
+
+// ---- Step 3c (S3): frames on the server ---------------------------------
+
+const WEBPS: [&[u8]; 2] = [
+    include_bytes!("data/frames/normal_1280x800.webp"),
+    include_bytes!("data/frames/large_2400x1500.webp"),
+];
+const NONCE_ID: &str = "cn-test";
+const NONCE_KEY: [u8; 32] = [0x42; 32];
+const NONCE_ISSUED: u64 = T0 - 600_000;
+const WINDOWS: u64 = 4;
+
+/// One Frame: its signed record and files.
+#[derive(Clone)]
+struct Shot {
+    record: FrameRecord,
+    webp: Vec<u8>,
+    salt: Vec<u8>,
+}
+
+/// An honest daemon's scheduled Frames over `WINDOWS` windows: every slot
+/// of the [`NONCE_KEY`] schedule, captured 2.5 s after it, real WebP bytes.
+fn scheduled_shots() -> Vec<Shot> {
+    let mut shots = Vec::new();
+    let mut t = first_slot_after(NONCE_ISSUED);
+    while t < T0 + WINDOWS * WINDOW {
+        if t >= T0 {
+            let captured = t + 2_500;
+            let n = shots.len();
+            let webp = WEBPS[n % 2].to_vec();
+            let salt = vec![n as u8 + 1; 16];
+            shots.push(Shot {
+                record: FrameRecord {
+                    frame_id: frame_id(captured, 0).unwrap(),
+                    frame_hash: frame_hash_hex(&webp, &salt),
+                    captured_at_ms: captured,
+                    trigger: FrameTrigger::Scheduled,
+                    scheduled_at_ms: Some(t),
+                    nonce_id: Some(NONCE_ID.into()),
+                },
+                webp,
+                salt,
+            });
+        }
+        t = next_slot(&NONCE_KEY, t);
+    }
+    assert!(shots.len() >= 5, "{}", shots.len());
+    shots
+}
+
+/// A device paired, given the test Capture Nonce, with `shots` sealed and
+/// every window anchored.
+async fn framed_device(rig: &Rig, shots: &[Shot]) -> (Chain, String) {
+    let (key, token, device_id) = rig.paired(1).await;
+    sqlx::query(
+        "INSERT INTO capture_nonces (id, device_id, nonce, issued_at_ms) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(NONCE_ID)
+    .bind(&device_id)
+    .bind(NONCE_KEY.as_slice())
+    .bind(i64::try_from(NONCE_ISSUED).unwrap())
+    .execute(&rig.server.pool)
+    .await
+    .unwrap();
+    let records: Vec<FrameRecord> = shots.iter().map(|s| s.record.clone()).collect();
+    let chain = seal_chain_framed(key, WINDOWS, honest_buckets, &records);
+    rig.anchor(&token, &chain, 0..WINDOWS as usize, 30_000, 0)
+        .await;
+    (chain, token)
+}
+
+/// The signed bundle of `chain` listing `entries`.
+fn framed_bundle(chain: &Chain, entries: Vec<FrameEntry>) -> AuditBundle {
+    build_bundle(
+        &chain.key,
+        BundleInput {
+            project_id: PROJECT.into(),
+            chains: vec![BundleChain {
+                public_key: chain.key.verifying_key().to_hex(),
+                links: chain.links.clone(),
+            }],
+            work_buckets: chain.buckets.concat(),
+            commits: vec![],
+            rollups: chain.rollups.clone(),
+            frames: entries,
+            exported_at_ms: T0 + WINDOWS * WINDOW,
+        },
+    )
+    .unwrap()
+}
+
+fn entries(shots: &[Shot], redact: &[usize]) -> Vec<FrameEntry> {
+    shots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let redacted = redact.contains(&i);
+            FrameEntry {
+                record: s.record.clone(),
+                redacted,
+                reason: redacted.then_some(RedactionReason::User),
+            }
+        })
+        .collect()
+}
+
+fn files(shots: &[Shot], skip: &[usize]) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    shots
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !skip.contains(i))
+        .map(|(_, s)| (s.record.frame_id.clone(), s.webp.clone(), s.salt.clone()))
+        .collect()
+}
+
+fn archive_of(bundle: &AuditBundle, files: &[(String, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    write_archive(&bundle.to_canonical_bytes(), files)
+}
+
+#[tokio::test]
+async fn a_framed_archive_is_green_with_frame_figures_and_an_honest_schedule() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let shots = scheduled_shots();
+    let (chain, token) = framed_device(&rig, &shots).await;
+    let bundle = framed_bundle(&chain, entries(&shots, &[1]));
+    let id = submit(&rig, &token, &archive_of(&bundle, &files(&shots, &[1]))).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(
+        (d.verdict.as_str(), d.failure),
+        ("green", None),
+        "{:?}",
+        d.reasons
+    );
+    let v = &d.input["verification"];
+    assert_eq!(v["frame_count"], shots.len());
+    assert_eq!(v["redacted_owner_pct"], 100.0 / shots.len() as f64);
+    assert_eq!(v["expired_pct"], 0.0);
+    let t = &d.input["frame_timing"];
+    assert_eq!(t["scheduled_frames"], shots.len());
+    assert_eq!(t["timing_mismatches"], 0);
+    let key: String = sqlx::query_scalar("SELECT blob_key FROM bundles WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(key, format!("bundles/{id}.traction-bundle"));
+}
+
+#[tokio::test]
+async fn frame_tampering_is_caught_by_the_servers_verification() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let shots = scheduled_shots();
+    let (chain, token) = framed_device(&rig, &shots).await;
+    let honest = framed_bundle(&chain, entries(&shots, &[]));
+    let all = files(&shots, &[]);
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+
+    let mut swapped = all.clone();
+    let (a, b) = (swapped[0].clone(), swapped[1].clone());
+    swapped[0] = (a.0, b.1, b.2);
+    swapped[1] = (b.0, a.1, a.2);
+    cases.push(("frame_hash_mismatch", archive_of(&honest, &swapped)));
+    for salt in [false, true] {
+        let mut flipped = all.clone();
+        let file = if salt {
+            &mut flipped[2].2
+        } else {
+            &mut flipped[2].1
+        };
+        file[7] ^= 0x01;
+        cases.push(("frame_hash_mismatch", archive_of(&honest, &flipped)));
+    }
+    let stripped = files(&shots, &[3]);
+    cases.push(("frame_missing", archive_of(&honest, &stripped)));
+    let mut flipped = honest.clone();
+    flipped.frames[3].redacted = true;
+    flipped.frames[3].reason = Some(RedactionReason::User);
+    cases.push(("manifest_frames_mismatch", archive_of(&flipped, &stripped)));
+    let mut resigned = flipped.clone();
+    resigned.manifest.body.frames_digest = Some(traction_core::frames_digest(&resigned.frames));
+    resigned.manifest.body.redacted_count = Some(1);
+    resigned.manifest.signature = traction_core::sign_manifest(
+        &device_key(77),
+        &serde_json::to_value(&resigned.manifest.body).unwrap(),
+    )
+    .unwrap();
+    cases.push((
+        "manifest_signature_invalid",
+        archive_of(&resigned, &stripped),
+    ));
+    let mut dropped = honest.clone();
+    dropped.frames.remove(2);
+    cases.push((
+        "manifest_frames_mismatch",
+        archive_of(&dropped, &files(&shots, &[2])),
+    ));
+    // The device itself signs records lacking one Frame of a window.
+    let mut fewer = entries(&shots, &[]);
+    fewer.remove(4);
+    let missing_record = framed_bundle(&chain, fewer);
+    cases.push((
+        "payload_hash_mismatch",
+        archive_of(&missing_record, &files(&shots, &[4])),
+    ));
+    let mut extra = all.clone();
+    extra.push(("1-00".into(), WEBPS[0].to_vec(), vec![9; 16]));
+    cases.push(("frame_unexpected", archive_of(&honest, &extra)));
+    cases.push(("malformed_bundle", zstd_rle_bomb(257 * 1024 * 1024)));
+    let json = honest.to_canonical_bytes();
+    let hostile = |extra: [u8; 512]| {
+        let mut raw = tar(&[ArchiveFile {
+            name: "bundle.json".into(),
+            bytes: &json,
+        }]);
+        raw.truncate(raw.len() - 1024);
+        raw.extend_from_slice(&extra);
+        raw.resize(raw.len() + 1024, 0);
+        compress(&raw)
+    };
+    cases.push((
+        "malformed_bundle",
+        hostile(header("../frames/1-00.webp", 0, b'0', "")),
+    ));
+    cases.push((
+        "malformed_bundle",
+        hostile(header("frames/1-00.webp", 0, b'2', "/etc/passwd")),
+    ));
+    // The bare JSON container is not accepted by `complete`.
+    cases.push(("malformed_bundle", json.clone()));
+
+    for (code, bytes) in cases {
+        let id = submit(&rig, &token, &bytes).await;
+        let d = decision(&rig, &id).await;
+        assert_eq!(d.verdict, "red", "{code}");
+        assert_eq!(d.engine_id, "deterministic", "{code}");
+        assert_eq!(d.failure.as_deref(), Some(code));
+        assert_eq!(d.input["frame_timing"]["scheduled_frames"], 0, "{code}");
+    }
+}
+
+/// One edit of a Frame Record.
+type Tamper = Box<dyn FnOnce(&mut Shot)>;
+
+/// Submits `shots` (one tampered by `tamper`) and returns the decision.
+async fn schedule_case(url: &str, tamper: impl FnOnce(&mut Shot)) -> Decision {
+    let rig = rig(url).await;
+    let mut shots = scheduled_shots();
+    tamper(&mut shots[2]);
+    let (chain, token) = framed_device(&rig, &shots).await;
+    let bundle = framed_bundle(&chain, entries(&shots, &[]));
+    let id = submit(&rig, &token, &archive_of(&bundle, &files(&shots, &[]))).await;
+    decision(&rig, &id).await
+}
+
+#[tokio::test]
+async fn off_schedule_late_and_unknown_nonce_frames_are_yellow_never_red() {
+    let Some(url) = database_url() else { return };
+    let shift = |s: &mut Shot| {
+        let slot = s.record.scheduled_at_ms.unwrap() + 1_000;
+        s.record.scheduled_at_ms = Some(slot);
+    };
+    let late = |s: &mut Shot| {
+        let captured = s.record.scheduled_at_ms.unwrap() + 100_001;
+        s.record.captured_at_ms = captured;
+        s.record.frame_id = frame_id(captured, 0).unwrap();
+    };
+    let unknown = |s: &mut Shot| s.record.nonce_id = Some("cn-never-issued".into());
+    let cases: [(&str, Tamper); 3] = [
+        ("shifted", Box::new(shift)),
+        ("late", Box::new(late)),
+        ("unknown nonce", Box::new(unknown)),
+    ];
+    for (what, tamper) in cases {
+        let d = schedule_case(&url, tamper).await;
+        assert_eq!(d.failure, None, "{what}: the bundle itself verifies");
+        assert_eq!(d.verdict, "yellow", "{what}: {:?}", d.reasons);
+        assert!(
+            d.reasons.contains(&"frame_timing_mismatch".to_owned()),
+            "{what}"
+        );
+        assert_eq!(d.input["frame_timing"]["timing_mismatches"], 1, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn verified_frames_reach_jev_with_the_danger_zone_header_and_none_on_red() {
+    let Some(url) = database_url() else { return };
+    let fake = typesafe::start().await;
+    let ledger = tempfile::tempdir().unwrap();
+    let mut jev = Config::parse("").unwrap().jev;
+    jev.enabled = true;
+    jev.base_url = fake.base.clone();
+    jev.max_frames = 3;
+    jev.spend_ledger_file = ledger
+        .path()
+        .join("spend.json")
+        .to_string_lossy()
+        .into_owned();
+    let engine = traction_server::jev::JevEngine::new(
+        jev,
+        traction_server::config::Heuristic::default(),
+        typesafe::API_KEY.into(),
+        Arc::new(|| T0),
+    )
+    .unwrap();
+    let rig = rig_with(&url, Some(Arc::new(engine))).await;
+    let shots = scheduled_shots();
+    let (chain, token) = framed_device(&rig, &shots).await;
+
+    // Verified: up to `max_frames` real frames go out with the header.
+    let honest = framed_bundle(&chain, entries(&shots, &[0]));
+    submit(&rig, &token, &archive_of(&honest, &files(&shots, &[0]))).await;
+    let seen = fake.seen();
+    let with_assets: Vec<_> = seen
+        .iter()
+        .filter(|s| s.body.get("assets").is_some())
+        .collect();
+    assert_eq!(with_assets.len(), 1, "one frame request");
+    assert_eq!(with_assets[0].danger_zone_images.as_deref(), Some("true"));
+    assert_eq!(with_assets[0].body["assets"].as_object().unwrap().len(), 3);
+
+    // A tampered (Red) bundle: Jev is never asked, so no frame leaves.
+    let before = fake.seen().len();
+    let mut swapped = files(&shots, &[0]);
+    let (a, b) = (swapped[0].clone(), swapped[1].clone());
+    swapped[0] = (a.0, b.1, b.2);
+    swapped[1] = (b.0, a.1, a.2);
+    let id = submit(&rig, &token, &archive_of(&honest, &swapped)).await;
+    assert_eq!(decision(&rig, &id).await.verdict, "red");
+    assert_eq!(
+        fake.seen().len(),
+        before,
+        "nothing sent for a failed bundle"
+    );
 }

@@ -20,6 +20,10 @@
 //!   Human Active Time; and, so that a small amount of a Red signal is still
 //!   seen by a human, any `late_anchor` window or injected minute below the
 //!   Red share, and an unanchored chain tail.
+//! - **Frames (Step 3c)**: scheduled Frames with a `frame_timing_mismatch`
+//!   at or above `frame_timing_mismatch_share` of the nonce-scheduled Frames
+//!   are Yellow, never Red; fewer are informational, as are local-jitter
+//!   Frames and too-young `expired` claims.
 //! - **Green**: none of the above. Green is a fast-track human confirmation,
 //!   never an automatic approval.
 //! - **Telemetry Tier never changes the colour.** `tier_limited_share` is an
@@ -122,6 +126,25 @@ impl HeuristicEngine {
         }
         if flags.unanchored_tail_links > 0 {
             yellow.push(reasons::UNANCHORED_TAIL.to_owned());
+        }
+
+        let timing = &input.frame_timing;
+        if timing.timing_mismatches > 0 {
+            if at_least(
+                u64::from(timing.timing_mismatches),
+                u64::from(timing.scheduled_frames),
+                c.frame_timing_mismatch_share,
+            ) {
+                yellow.push(reasons::FRAME_TIMING_MISMATCH.to_owned());
+            } else {
+                info.push(reasons::FRAME_TIMING_MISMATCH.to_owned());
+            }
+        }
+        if timing.local_jitter_frames > 0 {
+            info.push(reasons::LOCAL_JITTER_FRAMES.to_owned());
+        }
+        if input.verification.expired_claims_too_young > 0 {
+            info.push(reasons::EXPIRED_CLAIM_TOO_YOUNG.to_owned());
         }
 
         if input.slots.iter().any(|s| s.tier_limited_minutes > 0) {
@@ -231,6 +254,7 @@ mod tests {
             },
             slots: (0..3).map(honest_slot).collect(),
             review: crate::decision::ReviewContext::Submitted,
+            frame_timing: Default::default(),
             frames: Vec::new(),
         }
     }
@@ -425,5 +449,30 @@ mod tests {
         ] {
             assert!(!code.contains(banned), "{banned} in the engine");
         }
+    }
+
+    #[test]
+    fn frame_timing_mismatches_are_yellow_at_the_share_and_never_red() {
+        let with = |mismatches: u32, scheduled: u32| {
+            let mut input = green_input();
+            input.frame_timing = crate::decision::FrameTiming {
+                scheduled_frames: scheduled,
+                timing_mismatches: mismatches,
+                local_jitter_frames: 3,
+            };
+            verdict_of(&input)
+        };
+        let (verdict, why) = with(1, 10);
+        assert_eq!(verdict, Verdict::Yellow);
+        assert!(why.contains(&reasons::FRAME_TIMING_MISMATCH.to_owned()));
+        let (verdict, why) = with(10, 10);
+        assert_eq!(verdict, Verdict::Yellow, "never Red on its own");
+        assert!(why.contains(&reasons::LOCAL_JITTER_FRAMES.to_owned()));
+        let (verdict, why) = with(1, 11);
+        assert_eq!(verdict, Verdict::Green, "below the share: shown only");
+        assert!(why.contains(&reasons::FRAME_TIMING_MISMATCH.to_owned()));
+        let (verdict, why) = with(0, 10);
+        assert_eq!(verdict, Verdict::Green);
+        assert_eq!(why, vec![reasons::LOCAL_JITTER_FRAMES.to_owned()]);
     }
 }

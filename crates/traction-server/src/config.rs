@@ -112,6 +112,11 @@ pub struct AnchorPolicy {
     /// A device's Capture Nonce is replaced this long after it was issued
     /// (Step 3b S2; one day).
     pub capture_nonce_rotation_ms: u64,
+    /// A scheduled Frame captured more than this after its slot is a
+    /// `frame_timing_mismatch` (Step 3c S3). The daemon skips a slot more
+    /// than 90 s overdue and gives the capture child 10 s, so an honest
+    /// Frame lands within 100 s.
+    pub capture_timing_tolerance_ms: u64,
 }
 
 impl Default for AnchorPolicy {
@@ -125,6 +130,7 @@ impl Default for AnchorPolicy {
             rate_limit_burst: 20,
             rate_limit_refill_ms: 2_000,
             capture_nonce_rotation_ms: 24 * 60 * 60 * 1000,
+            capture_timing_tolerance_ms: 100_000,
         }
     }
 }
@@ -154,6 +160,10 @@ pub struct Heuristic {
     /// Yellow: this many minutes of consecutive busy 15-minute slots with no
     /// mutation, commit or turn in the Timeline Marks.
     pub long_run_minutes: u32,
+    /// Yellow: scheduled Frames with a `frame_timing_mismatch` at or above
+    /// this share of the scheduled Frames that name a Capture Nonce (never
+    /// Red on its own; below it the code is informational).
+    pub frame_timing_mismatch_share: f64,
 }
 
 impl Default for Heuristic {
@@ -164,6 +174,7 @@ impl Default for Heuristic {
             multi_device_overlap_share: 0.10,
             yellow_credit_ratio: 0.15,
             long_run_minutes: 90,
+            frame_timing_mismatch_share: 0.10,
         }
     }
 }
