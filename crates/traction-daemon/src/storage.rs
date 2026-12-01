@@ -1426,18 +1426,18 @@ pub fn load_baseline(conn: &Connection) -> rusqlite::Result<Vec<BaselineDay>> {
 fn upsert_offset(conn: &Connection, row: &TranscriptOffset) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO transcript_offset (harness_id, path, file_identity, \"offset\", updated_ms)
-         VALUES (?5, ?1, ?2, ?3, ?4)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (harness_id, path) DO UPDATE SET
             file_identity = excluded.file_identity,
             \"offset\" = excluded.\"offset\",
             updated_ms = excluded.updated_ms",
     )?
     .execute(params![
+        row.harness_id.as_str(),
         row.path,
         row.file_identity,
         row.offset,
-        row.updated_ms,
-        row.harness_id.as_str()
+        row.updated_ms
     ])?;
     Ok(())
 }

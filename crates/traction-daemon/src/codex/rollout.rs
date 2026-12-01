@@ -61,7 +61,8 @@ const MAX_OPEN_CALLS: usize = 1024;
 const DESKTOP_ORIGINATORS: [&str; 3] = ["Codex Desktop", "codex_desktop", "codex_work_desktop"];
 
 /// Every other `originator` codex-rs (`rust-v0.171.0`) is known to write;
-/// all map to `codex-cli`, and anything else is logged once per session.
+/// all map to `codex-cli`, and anything else is logged (by reason code)
+/// each time a rollout's session is learned.
 const CLI_ORIGINATORS: [&str; 9] = [
     "codex_cli_rs",
     "codex-tui",
@@ -319,10 +320,12 @@ pub fn map_line(
             let Some(call_id) = payload.call_id.clone() else {
                 return Ok(());
             };
-            let Some(name) = mapper.state.calls.remove(&call_id) else {
+            if !mapper.state.calls.contains_key(&call_id) {
                 return Ok(());
-            };
+            }
+            // A bad timestamp skips the line but keeps the call open.
             let ts = timestamp(record.timestamp.as_deref())?;
+            let name = mapper.state.calls.remove(&call_id).flatten();
             let exit_code = payload
                 .output
                 .as_ref()
@@ -741,7 +744,8 @@ pub fn is_injected(text: &str) -> bool {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExitScan {
     /// `exec_command` text: a `Process exited with code N` / `Exit code: N`
-    /// line in the header before `Output:`, or the last line.
+    /// line in the header before `Output:`, or the last line when there is
+    /// no `Output:` header.
     text: Option<i64>,
     /// Code-mode `exec`: text items that are a stringified `exec_command`
     /// result (`{"chunk_id": …, "exit_code": N, …}`); the first non-zero,
@@ -775,7 +779,8 @@ impl ExitScan {
     }
 }
 
-/// The exit code of an `exec_command` text output.
+/// The exit code of an `exec_command` text output: a header line before
+/// `Output:`, or the last line of an output with no `Output:` header.
 fn exit_line(text: &str) -> Option<i64> {
     let parse = |line: &str| {
         let line = line.trim();
@@ -785,12 +790,15 @@ fn exit_line(text: &str) -> Option<i64> {
     };
     for line in text.lines() {
         if line.trim() == "Output:" {
-            break;
+            // A header without the line: the command's own output (which
+            // may end with such a line) never counts.
+            return None;
         }
         if let Some(code) = parse(line) {
             return Some(code);
         }
     }
+    // No header: the last line.
     text.lines().next_back().and_then(parse)
 }
 
@@ -980,6 +988,8 @@ mod tests {
         assert_eq!(exit_line("some output\nExit code: 1"), Some(1));
         // A matching line inside the command's own output is not the header.
         assert_eq!(exit_line("Output:\nProcess exited with code 3\nmore"), None);
+        // With a header, the command's own last line never counts.
+        assert_eq!(exit_line("Chunk ID: 0f\nOutput:\nExit code: 1"), None);
         assert_eq!(exit_line("Script completed\nOutput:\n"), None);
         assert_eq!(
             result_exit_code(

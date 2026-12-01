@@ -1,6 +1,6 @@
 # Step 1d-i: Codex CLI/Desktop Adapter (shared tail engine + rollout tailer)
 
-Status: ready-for-agent
+Status: ready-for-human (implemented on step-1d-harnesses; gate boxes await the 3-OS CI run and human sign-off)
 
 Source: `.scratch/step-1d/notes.md` (decisions D1–D6, D11–D17), `docs/roadmap.md` (Step 1d), `docs/steps.md` (Step 1, Build item 4 "Codex CLI & Codex Desktop" and the Exit Gate), `docs/protocol.md` sections 1 and 2 ("`FILE_MUTATION` attribution windows", "Hook coverage"), `docs/criteria.md` (items 4, 6, 7, 8), and the AGENTS.md invariants "Codex CLI & Desktop", "Zero Raw Content Persistence", "Zero LLM Trust Boundary" and "`FILE_MUTATION` Attribution".
 

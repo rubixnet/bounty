@@ -893,6 +893,25 @@ fn no_rollout_text_reaches_sqlite_or_the_data_folder() {
         append_lines(&day.join(name), &lines);
         total += count;
     }
+    // A prompt with a pasted screenshot (an edited copy: no fixture has one).
+    let image = "data:image/png;base64,QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+    let (_, lines) = rollout("api-error", &repo, &home);
+    let mut lines = edited_meta(&lines, "01a23300-0000-7000-8000-000000000300", |_| {});
+    let prompt = lines
+        .iter()
+        .rposition(|line| line.contains("\"role\":\"user\""))
+        .expect("the typed prompt");
+    let mut record: Value = serde_json::from_str(&lines[prompt]).expect("JSON");
+    record["payload"]["content"]
+        .as_array_mut()
+        .expect("content")
+        .push(serde_json::json!({"type": "input_image", "image_url": image}));
+    lines[prompt] = record.to_string();
+    append_lines(
+        &day.join("rollout-2026-12-02T02-00-00-01a23300-0000-7000-8000-000000000300.jsonl"),
+        &lines,
+    );
+    total += 3;
     wait_for_events(&daemon, total);
 
     let db = daemon.shutdown_and_open_db();
@@ -901,6 +920,7 @@ fn no_rollout_text_reaches_sqlite_or_the_data_folder() {
         "Script completed",
         "environment_context",
         "README.md",
+        "QUJDREVGR0hJSktM",
     ] {
         assert_eq!(
             common::sentinel_hits_in_tables(&db, needle),
@@ -910,6 +930,7 @@ fn no_rollout_text_reaches_sqlite_or_the_data_folder() {
     }
     drop(db);
     common::assert_no_file_contains(daemon.data_dir(), "TRACTION-CANARY");
+    common::assert_no_file_contains(daemon.data_dir(), "QUJDREVGR0hJSktM");
 }
 
 // ------------------------------------------------------------ attribution
