@@ -18,6 +18,11 @@
 //!   logged or stored.
 //! - If the title of a `browser`, `ide` or `terminal` window cannot be read
 //!   (or reads empty), no Frame is taken.
+//! - On macOS no browser window is captured: its title carries no private-mode
+//!   marker (a Safari private window reads `Start Page`; Chromium-family
+//!   incognito windows read the page title), and nothing else the daemon may
+//!   read without new permission prompts tells a private window from a
+//!   normal one.
 
 use traction_core::AppCategory;
 
@@ -67,6 +72,9 @@ pub struct FocusSnapshot {
     focus: Focus,
     category: AppCategory,
     password_manager: bool,
+    /// Whether a private window would show in the title. `false` for macOS
+    /// browsers, which are then refused whatever the title says.
+    private_mode_in_title: bool,
     title: TitleRead,
 }
 
@@ -81,18 +89,24 @@ impl FocusSnapshot {
             focus,
             category,
             password_manager,
+            private_mode_in_title: true,
             title,
         }
     }
 
-    /// From a macOS bundle identifier.
+    /// From a macOS bundle identifier. A macOS browser window's private mode
+    /// cannot be read from its title, so it fails closed.
     pub fn macos(bundle_id: &str, focus: Focus, title: TitleRead) -> Self {
-        Self::new(
-            focus,
-            category::macos_bundle_id(bundle_id),
-            category::macos_is_password_manager(bundle_id),
-            title,
-        )
+        let category = category::macos_bundle_id(bundle_id);
+        Self {
+            private_mode_in_title: category != AppCategory::Browser,
+            ..Self::new(
+                focus,
+                category,
+                category::macos_is_password_manager(bundle_id),
+                title,
+            )
+        }
     }
 
     /// From a Windows executable name or path.
@@ -141,6 +155,9 @@ pub enum DenyReason {
     PrivateWindow,
     EnvFile,
     TitleUnreadable,
+    /// A browser window whose private mode cannot be told from its title
+    /// (every macOS browser window).
+    PrivateStateUnknown,
     CategoryNotCaptured,
 }
 
@@ -251,6 +268,9 @@ pub fn decide(activity: Activity, snapshot: Option<FocusSnapshot>) -> Decision {
             return Decision::Deny(DenyReason::TitleUnreadable);
         }
         _ => {}
+    }
+    if snapshot.category == AppCategory::Browser && !snapshot.private_mode_in_title {
+        return Decision::Deny(DenyReason::PrivateStateUnknown);
     }
     if snapshot.category == AppCategory::Other {
         return Decision::Deny(DenyReason::CategoryNotCaptured);

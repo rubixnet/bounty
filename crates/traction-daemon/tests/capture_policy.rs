@@ -158,9 +158,50 @@ fn every_private_mode_pattern_in_every_recorded_browser_takes_no_frame() {
                 "{label}: {title}"
             );
         }
-        // The same windows in normal mode are captured.
-        assert!(allowed(browser(text("Rust docs - Browser"))), "{label}");
+        // The same windows in normal mode are captured, except on macOS,
+        // where a normal window cannot be told from a private one.
+        if label.starts_with("macOS") {
+            assert_eq!(
+                denied(browser(text("Rust docs - Browser"))),
+                DenyReason::PrivateStateUnknown,
+                "{label}"
+            );
+        } else {
+            assert!(allowed(browser(text("Rust docs - Browser"))), "{label}");
+        }
     }
+}
+
+/// macOS window titles carry no private-mode marker: these are the titles
+/// the real window list reported for private windows (Safari 26 private
+/// window: `Start Page`; Comet incognito after navigating: the page title),
+/// identical to normal windows. Every macOS browser window fails closed.
+#[test]
+fn a_macos_browser_window_is_never_captured_since_private_mode_is_unreadable() {
+    for bundle_id in [
+        "com.apple.Safari",
+        "com.google.Chrome",
+        "ai.perplexity.comet",
+        "org.chromium.Chromium",
+        "org.mozilla.firefox",
+        "company.thebrowser.Browser",
+    ] {
+        for title in ["Start Page", "Dashboard | Hackatime", "Rust docs"] {
+            let snapshot = FocusSnapshot::macos(bundle_id, focus(), text(title));
+            assert_eq!(snapshot.category(), AppCategory::Browser, "{bundle_id}");
+            assert_eq!(
+                denied(snapshot),
+                DenyReason::PrivateStateUnknown,
+                "{bundle_id}: {title}"
+            );
+        }
+    }
+    // The same titles in a macOS editor or terminal are still captured.
+    assert!(allowed(FocusSnapshot::macos(
+        "com.microsoft.VSCode",
+        focus(),
+        text("Start Page")
+    )));
 }
 
 #[test]
@@ -228,17 +269,20 @@ fn no_title_pattern_match_or_app_name_survives_the_decision() {
     let printed = format!("{decision:?}");
     assert_eq!(printed, "Deny(PrivateWindow)");
     assert!(!printed.contains(canary) && !printed.contains("Chrome"));
+    // An allowed window (its canary must not itself match a private marker).
+    let canary = "CANARY-secret-project";
     let allowed = decide(
         GO,
-        Some(FocusSnapshot::macos(
-            "com.google.Chrome",
+        Some(FocusSnapshot::windows(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             focus(),
             text(&format!("{canary} - docs")),
         )),
     );
+    assert!(matches!(allowed, Decision::Allow(_)));
     let printed = format!("{allowed:?}");
     assert!(
-        !printed.contains(canary) && !printed.contains("Chrome"),
+        !printed.contains(canary) && !printed.contains("Chrome") && !printed.contains("chrome"),
         "{printed}"
     );
 }
@@ -304,14 +348,16 @@ fn macos_real_focus_denylist() {
         Decision::Deny(reason) => reason,
         Decision::Allow(_) => panic!("the real {expect} window was allowed"),
     };
-    let want = match expect.as_str() {
-        "password_manager" => DenyReason::PasswordManager,
-        "private" => DenyReason::PrivateWindow,
-        "env" => DenyReason::EnvFile,
-        "unreadable" => DenyReason::TitleUnreadable,
+    // A macOS private window usually carries no title marker (Safari: `Start
+    // Page`), so it is refused as a browser whose private state is unknown.
+    let want: &[DenyReason] = match expect.as_str() {
+        "password_manager" => &[DenyReason::PasswordManager],
+        "private" => &[DenyReason::PrivateWindow, DenyReason::PrivateStateUnknown],
+        "env" => &[DenyReason::EnvFile],
+        "unreadable" => &[DenyReason::TitleUnreadable],
         other => panic!("unknown expectation {other}"),
     };
-    assert_eq!(reason, want);
+    assert!(want.contains(&reason), "{reason:?} is not one of {want:?}");
 }
 
 #[cfg(any(target_os = "linux", windows))]

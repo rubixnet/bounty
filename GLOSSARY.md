@@ -169,7 +169,7 @@ A Project with a `FILE_MUTATION` or Harness event in the last 5 minutes (`CAPTUR
 _Avoid_: Open project, current project
 
 **Denylist**:
-The fail-closed rule that no Frame is taken while a password manager (matched by app identity), a private/incognito browser or editor window or a focused `.env` file (matched by window title, in memory only) has focus, or while the title of a browser, IDE or terminal window cannot be read. Nothing it matched is stored.
+The fail-closed rule that no Frame is taken while a password manager (matched by app identity), a private/incognito browser or editor window or a focused `.env` file (matched by window title, in memory only) has focus, or while the title of a browser, IDE or terminal window cannot be read. On macOS every browser window is refused, since its title does not show private mode. Nothing it matched is stored.
 _Avoid_: Blocklist, privacy filter
 
 **Pin**:

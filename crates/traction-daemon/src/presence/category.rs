@@ -39,6 +39,8 @@ const MACOS_BUNDLE_IDS: &[(&str, AppCategory)] = &[
     ("com.microsoft.edgemac", Browser),
     ("com.brave.Browser", Browser),
     ("com.operasoftware.Opera", Browser),
+    ("ai.perplexity.comet", Browser),
+    ("org.chromium.Chromium", Browser),
     ("com.anthropic.claudefordesktop", AiDesktop),
     ("com.openai.chat", AiDesktop),
     ("com.openai.codex", AiDesktop),
@@ -267,6 +269,8 @@ mod tests {
         assert_eq!(macos_bundle_id("com.microsoft.VSCode"), Ide);
         assert_eq!(macos_bundle_id("COM.APPLE.TERMINAL"), Terminal);
         assert_eq!(macos_bundle_id("com.google.Chrome"), Browser);
+        assert_eq!(macos_bundle_id("ai.perplexity.comet"), Browser);
+        assert_eq!(macos_bundle_id("org.chromium.Chromium"), Browser);
         assert_eq!(macos_bundle_id("com.anthropic.claudefordesktop"), AiDesktop);
         assert_eq!(macos_bundle_id("com.jetbrains.rustrover"), Ide);
         assert_eq!(macos_bundle_id("com.jetbrain"), Other);
