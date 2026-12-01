@@ -31,6 +31,7 @@ mod paths;
 mod pause;
 mod presence;
 mod provenance;
+mod review;
 mod router;
 mod secret;
 mod signing_key;
@@ -125,6 +126,10 @@ pub use lock::LOCK_FILE;
 #[doc(hidden)]
 pub use login::{LoginOptions, login, run_login};
 pub use presence::{DEFAULT_SUBSLOT, PresenceSettings};
+pub use review::{
+    COOKIE_NAME as REVIEW_COOKIE_NAME, REVIEW_CODE_PATH, REVIEW_CODE_TTL, REVIEW_SESSION_TTL,
+    ReviewSettings, SUBMIT_PATH,
+};
 pub use router::RESOLUTION_TTL;
 pub use secret::DEVICE_SECRET_FILE;
 pub use signing_key::{SIGNING_KEY_FILE, SIGNING_PUB_FILE};

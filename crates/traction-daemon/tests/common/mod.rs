@@ -17,6 +17,7 @@
 pub mod chain;
 pub mod fixtures;
 pub mod focus_window;
+pub mod frames;
 pub mod http_server;
 
 use std::io::{Read, Write};
@@ -515,21 +516,45 @@ fn is_disconnect(error: &std::io::Error) -> bool {
 pub struct BusResponse {
     pub status: u16,
     pub body: String,
+    /// `(lowercased name, value)`, in order.
+    pub headers: Vec<(String, String)>,
+    /// The raw body bytes (`body` is their lossy UTF-8).
+    pub bytes: Vec<u8>,
 }
 
 impl BusResponse {
     fn parse(raw: &[u8]) -> Self {
-        let text = String::from_utf8_lossy(raw);
-        let (head, body) = text.split_once("\r\n\r\n").expect("HTTP response head");
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response head");
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let bytes = raw[split + 4..].to_vec();
         let status = head
             .split_whitespace()
             .nth(1)
             .and_then(|code| code.parse().ok())
             .expect("HTTP status code");
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
         Self {
             status,
-            body: body.to_owned(),
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+            headers,
+            bytes,
         }
+    }
+
+    /// The first value of header `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 

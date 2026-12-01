@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Traction: Review &amp; Redact</title>
+<link rel="stylesheet" href="/submit/app.css">
+<script src="/submit/app.js" defer></script>
+</head>
+<body data-exports-dir="{{EXPORTS_DIR}}">
+<header>
+  <h1>Review &amp; Redact</h1>
+  <p class="muted">Project <code id="project">…</code>. Click a Frame to mark it for Redaction. Redaction deletes its pixels for good; the Frame Record stays in the chain.</p>
+</header>
+<section class="stats" aria-live="polite">
+  <div><span class="label">Frames</span> <span id="count">0</span></div>
+  <div><span class="label">% redacted (user)</span> <span id="redacted-pct">0.00</span></div>
+  <div><span class="label">% expired</span> <span id="expired-pct">0.00</span></div>
+  <div><span class="label">Marked</span> <span id="pending">0</span></div>
+</section>
+<section class="actions">
+  <button id="apply" type="button" disabled>Apply Redactions…</button>
+  <button id="export" type="button">Export</button>
+  <button id="submit" type="button" disabled>Submit</button>
+</section>
+<p id="status" class="status" role="status"></p>
+<main id="filmstrip" class="filmstrip"></main>
+</body>
+</html>

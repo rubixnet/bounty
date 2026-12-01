@@ -271,3 +271,113 @@ fn frame_records_and_the_child_line_carry_no_text() {
     let bin = std::fs::read(traction_daemon::frame_path(&dir, &frame_id)).unwrap();
     assert!(!has(&bin, FILE_STEM));
 }
+
+/// Step 3c S4: the `/submit` page's JSON endpoints answer with ids,
+/// timestamps, closed enums, counts and percentages only. The data folder's
+/// path (which holds the Vault and the exports) carries a canary; no JSON
+/// answer may name it, or any other path or file name.
+#[test]
+fn the_review_pages_json_answers_carry_no_text() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join(FILE_STEM);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut daemon = TestDaemon::start_with(|c| c.data_dir = dir.clone());
+    daemon.shutdown();
+    let ids = common::frames::seed_sealed_frames(&dir, 4);
+    daemon.restart_in_place(|c| c.data_dir = dir.clone());
+    let token = std::fs::read_to_string(dir.join(traction_daemon::TOKEN_FILE)).unwrap();
+    let caller = common::BusCaller::new(daemon.addr(), token);
+    let origin = format!("http://127.0.0.1:{}", caller.port());
+
+    let mut answers = Vec::new();
+    let code = caller
+        .request("POST", "/v1/review")
+        .body(json!({ "project_id": common::chain::ALPHA }).to_string())
+        .send();
+    assert_eq!(code.status, 200, "{code:?}");
+    answers.push(code.body.clone());
+    let code: serde_json::Value = serde_json::from_str(&code.body).unwrap();
+    let redeemed = caller
+        .request(
+            "GET",
+            &format!("/submit?k={}", code["code"].as_str().unwrap()),
+        )
+        .without_header("Authorization")
+        .send();
+    let cookie = redeemed.header("set-cookie").unwrap();
+    let pair = cookie.split(';').next().unwrap().to_owned();
+    let page = |method: &str, path: &str, body: serde_json::Value| {
+        let response = caller
+            .request(method, path)
+            .without_header("Authorization")
+            .header("Cookie", &pair)
+            .header("Origin", &origin)
+            .body(if method == "POST" {
+                body.to_string()
+            } else {
+                String::new()
+            })
+            .send();
+        assert_ne!(response.status, 401, "{path}");
+        response.body
+    };
+    answers.push(page("GET", "/submit/api/frames", json!(null)));
+    answers.push(page(
+        "POST",
+        "/submit/api/redact",
+        json!({ "frame_ids": [ids[1]], "confirm": true }),
+    ));
+    answers.push(page(
+        "POST",
+        "/submit/api/redact",
+        json!({ "frame_ids": ["x"], "confirm": true }),
+    ));
+    answers.push(page("GET", "/submit/api/frames", json!(null)));
+    answers.push(page("POST", "/submit/api/export", json!({})));
+    answers.push(page(
+        "POST",
+        "/submit/api/submit",
+        json!({ "export_id": "nope-1" }),
+    ));
+    answers.push(page("GET", "/submit/api/nothing", json!(null)));
+
+    let enums = [
+        "scheduled",
+        "turn_start",
+        "tool_fail",
+        "focus_shift",
+        "present",
+        "redacted",
+        "expired",
+    ];
+    for answer in &answers {
+        assert!(!answer.contains(FILE_STEM), "{answer}");
+        let value: serde_json::Value = serde_json::from_str(answer).unwrap();
+        check_content_free(&value, &enums, answer);
+    }
+}
+
+/// Every leaf is a number, a bool, null, an id/hash/code (`[a-z0-9:_-]`) or
+/// a closed enum value; nothing path-like.
+fn check_content_free(value: &serde_json::Value, enums: &[&str], answer: &str) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                check_content_free(v, enums, answer);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                check_content_free(v, enums, answer);
+            }
+        }
+        serde_json::Value::String(s) => assert!(
+            enums.contains(&s.as_str())
+                || s.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_:".contains(&b)
+                }),
+            "{s:?} in {answer}"
+        ),
+        _ => {}
+    }
+}

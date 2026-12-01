@@ -142,41 +142,15 @@ pub fn export_bundle_bytes(
     exported_at_ms: u64,
 ) -> Result<(Vec<u8>, ExportSummary), ExportError> {
     let conn = storage::open_read_only(data_dir).map_err(ExportError::Database)?;
-    let known: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM project WHERE project_id = ?1)
-                 OR EXISTS (SELECT 1 FROM work_bucket WHERE project_id = ?1)",
-            [project_id],
-            |row| row.get(0),
-        )
-        .map_err(ExportError::Database)?;
-    if !known {
+    if !project_known(&conn, project_id).map_err(ExportError::Database)? {
         return Err(ExportError::UnknownProject);
     }
-    let stored = storage::load_chains(&conn).map_err(ExportError::Database)?;
-    let first_window = stored
-        .chains
-        .first()
-        .and_then(|chain| chain.links.first())
-        .map(|link| link.header.window_start_ms)
-        .ok_or(ExportError::NoChains)?;
-    let rows = storage::load_sealed_rows(&conn, first_window, u64::try_from(i64::MAX).unwrap_or(0))
-        .map_err(ExportError::Database)?;
+    let Sealed {
+        stored,
+        rows,
+        records,
+    } = load_sealed(&conn)?;
     let key = signing_key::load_existing(data_dir).map_err(ExportError::SigningKey)?;
-    // The Frames of every sealed window: each link's `frame_digest` needs
-    // all of its window's records.
-    let link_windows: BTreeSet<u64> = stored
-        .chains
-        .iter()
-        .flat_map(|c| c.links.iter().map(|l| l.header.window_start_ms))
-        .collect();
-    let width = TRACTION_RULES_1.activity_rollup_ms;
-    let records: Vec<FrameRecord> = rows
-        .frames
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| link_windows.contains(&(f.captured_at_ms / width * width)))
-        .collect();
     let (frames, files) = decide_frames(&conn, data_dir, records)?;
     let summary = ExportSummary {
         frame_count: frames.len(),
@@ -227,6 +201,70 @@ pub fn export_bundle_bytes(
     Ok((bytes, summary))
 }
 
+/// The data folder knows `project_id` (a registered Project, or one with
+/// Work Buckets).
+pub(crate) fn project_known(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM project WHERE project_id = ?1)
+             OR EXISTS (SELECT 1 FROM work_bucket WHERE project_id = ?1)",
+        [project_id],
+        |row| row.get(0),
+    )
+}
+
+/// Everything sealed, plus the Frame Records an export carries.
+struct Sealed {
+    stored: storage::StoredChains,
+    rows: traction_core::RowSet,
+    /// The Frames of every sealed window: each link's `frame_digest` needs
+    /// all of its window's records.
+    records: Vec<FrameRecord>,
+}
+
+fn load_sealed(conn: &rusqlite::Connection) -> Result<Sealed, ExportError> {
+    let stored = storage::load_chains(conn).map_err(ExportError::Database)?;
+    let first_window = stored
+        .chains
+        .first()
+        .and_then(|chain| chain.links.first())
+        .map(|link| link.header.window_start_ms)
+        .ok_or(ExportError::NoChains)?;
+    let mut rows =
+        storage::load_sealed_rows(conn, first_window, u64::try_from(i64::MAX).unwrap_or(0))
+            .map_err(ExportError::Database)?;
+    let link_windows: BTreeSet<u64> = stored
+        .chains
+        .iter()
+        .flat_map(|c| c.links.iter().map(|l| l.header.window_start_ms))
+        .collect();
+    let width = TRACTION_RULES_1.activity_rollup_ms;
+    let records: Vec<FrameRecord> = rows
+        .frames
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| link_windows.contains(&(f.captured_at_ms / width * width)))
+        .collect();
+    Ok(Sealed {
+        stored,
+        rows,
+        records,
+    })
+}
+
+/// The Frame Records an export of this data folder carries, oldest first
+/// (the `/submit` filmstrip shows exactly these).
+pub(crate) fn exported_records(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<FrameRecord>, ExportError> {
+    let mut records = load_sealed(conn)?.records;
+    records.sort_by(|a, b| (a.captured_at_ms, &a.frame_id).cmp(&(b.captured_at_ms, &b.frame_id)));
+    Ok(records)
+}
+
 /// Decrypted `(webp, salt)` per unredacted `frame_id`.
 type FrameBytes = BTreeMap<String, (Vec<u8>, Vec<u8>)>;
 
@@ -252,7 +290,9 @@ fn decide_frames(
             .query_row([&record.frame_id], |row| row.get(0))
             .map_err(ExportError::Database)?;
         let readable = match (&vault_key, pixels.as_str()) {
-            (Some(key), "present") => read_verified(data_dir, key, &record),
+            (Some(key), "present") => {
+                read_verified(data_dir, key, &record.frame_id, &record.frame_hash)
+            }
             _ => None,
         };
         let reason = match (&readable, pixels.as_str()) {
@@ -272,15 +312,16 @@ fn decide_frames(
     Ok((entries, files))
 }
 
-/// `(webp, salt)` when the Vault file decrypts and hashes to the record.
-fn read_verified(
+/// `(webp, salt)` when the Vault file decrypts and hashes to `frame_hash`.
+pub(crate) fn read_verified(
     data_dir: &Path,
     key: &VaultKey,
-    record: &FrameRecord,
+    frame_id: &str,
+    frame_hash: &str,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let hash = decode_hash(&record.frame_hash)?;
-    let (salt, webp) = vault::read_frame(data_dir, key, &record.frame_id, &hash).ok()?;
-    (frame_hash_hex(&webp, &salt) == record.frame_hash).then(|| (webp, salt.to_vec()))
+    let hash = decode_hash(frame_hash)?;
+    let (salt, webp) = vault::read_frame(data_dir, key, frame_id, &hash).ok()?;
+    (frame_hash_hex(&webp, &salt) == frame_hash).then(|| (webp, salt.to_vec()))
 }
 
 fn decode_hash(text: &str) -> Option<[u8; 32]> {
@@ -304,6 +345,19 @@ pub fn queue_redaction(
     at_ms: u64,
 ) -> Result<(), crate::writer::WriterGone> {
     writer.send(storage::WriteOp::RedactFrames(redaction(
+        data_dir, frame_ids, at_ms,
+    )))
+}
+
+/// [`queue_redaction`], waiting for the commit (and so the Vault deletes):
+/// `Ok(true)` once done. Blocks; see [`crate::writer::WriterSender::send_committed`].
+pub(crate) fn commit_redaction(
+    writer: &crate::writer::WriterSender,
+    data_dir: &Path,
+    frame_ids: &[String],
+    at_ms: u64,
+) -> Result<bool, crate::writer::WriterGone> {
+    writer.send_committed(storage::WriteOp::RedactFrames(redaction(
         data_dir, frame_ids, at_ms,
     )))
 }

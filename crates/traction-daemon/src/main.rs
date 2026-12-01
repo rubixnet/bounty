@@ -18,6 +18,10 @@
 //! - `submit --project <project_id> [--data-dir <path>]` exports that Project's
 //!   bundle and sends it to the paired server (presigned upload, then
 //!   `complete`); the server verifies and triages it.
+//! - `submit --review --project <project_id> [--no-browser] [--port <n>]
+//!   [--data-dir <path>]` opens the running daemon's Review & Redact page
+//!   (a one-time loopback link; `--no-browser` prints it): look at every
+//!   Frame, redact any for good, export and submit.
 //! - `verify <bundle> [--trusted-key <hex>]... [--expect-tip <key_id>:<seq>:<hash>]`
 //!   or `verify --data-dir <path> ...` checks a bundle or the local database
 //!   offline. Exit 0 = verified (one chain), 2 = verified with more than one

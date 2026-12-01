@@ -39,6 +39,15 @@
 //!    gets `200 {"decision":"block","reason":"..."}`, so the command never
 //!    reaches the model, and stores no event
 //!
+//! And for `/v1/review` (`{"project_id": "<id>"}`): a one-time code that
+//! opens the Review & Redact page, `200 {"code": "<32 hex>"}`, or `422
+//! unknown_project` (see [`crate::review`]).
+//!
+//! Requests under `/submit` (the Review & Redact page) take the `Host`
+//! check and then [`crate::review`]'s own pipeline: session cookie instead
+//! of the bearer token, stricter `Origin` rules. Over the Unix socket they
+//! are `404`: the page is for a browser on loopback HTTP only.
+//!
 //! Responses never echo the request: every body is a fixed reason code.
 //!
 //! A request refused before its body is fully read has the rest of the body
@@ -49,6 +58,7 @@
 use crate::clock::now_ms;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -64,6 +74,7 @@ use crate::claude_code::hook::{self, HOOK_PATH, HookAction, MAX_HOOK_BODY_BYTES}
 use crate::claude_code::pause::BUSY_REASON;
 use crate::claude_code::tailer::TranscriptHints;
 use crate::log;
+use crate::review::{REVIEW_CODE_PATH, Review, SUBMIT_PATH};
 use crate::router::{Pause, RouterSender};
 use crate::storage::EventRow;
 use crate::symbol_index::SymbolIndexes;
@@ -98,6 +109,9 @@ pub struct Bus {
     transcript_hints: Option<TranscriptHints>,
     /// File-name indexes, for a hook prompt's `repo_symbol_hits`.
     symbols: SymbolIndexes,
+    /// The Review & Redact page (absent: `/submit` and `/v1/review` are
+    /// `404`).
+    review: Option<Arc<Review>>,
 }
 
 /// Which listener a request arrived on. Only loopback HTTP checks `Host`: a
@@ -113,9 +127,9 @@ pub enum Transport {
 /// Why a request was refused: a status and a fixed reason code. Holds no
 /// request data, so it cannot echo input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rejection {
-    status: StatusCode,
-    code: &'static str,
+pub(crate) struct Rejection {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
 }
 
 impl Rejection {
@@ -151,6 +165,8 @@ enum Reply {
     /// `200 {"decision":"block","reason":<reason>}`: a Session Pause
     /// command, kept from the model.
     BlockHook(&'static str),
+    /// A response built in full elsewhere (the review routes).
+    Raw(BusResponse),
 }
 
 /// The `/v1/project` body.
@@ -169,7 +185,15 @@ impl Bus {
             dropped_hooks: AtomicU64::new(0),
             transcript_hints: None,
             symbols: SymbolIndexes::default(),
+            review: None,
         }
+    }
+
+    /// Serves the Review & Redact page and its code route.
+    #[must_use]
+    pub fn with_review(mut self, review: Arc<Review>) -> Self {
+        self.review = Some(review);
+        self
     }
 
     /// Matches hook prompts against these file-name indexes.
@@ -200,6 +224,7 @@ impl Bus {
                 StatusCode::OK,
                 serde_json::json!({"decision": "block", "reason": reason}).to_string(),
             ),
+            Ok(Reply::Raw(response)) => response,
             Err(rejection) => {
                 let mut response = respond(rejection.status, "error", rejection.code);
                 if rejection == Rejection::METHOD_NOT_ALLOWED {
@@ -222,7 +247,9 @@ impl Bus {
         let result = self
             .check_parts(&parts, &mut body, &mut read, transport)
             .await;
-        if result.is_err() && !body.is_end_stream() && !expects_continue(&parts) {
+        // A review route may answer without reading its body.
+        let unread = result.is_err() || matches!(result, Ok(Reply::Raw(_)));
+        if unread && !body.is_end_stream() && !expects_continue(&parts) {
             discard_body(&mut body, read).await;
         }
         result
@@ -239,14 +266,31 @@ impl Bus {
         if transport == Transport::Http {
             self.check_host(parts)?;
         }
+        let path = parts.uri.path();
+        if is_page_path(path) {
+            return match (&self.review, transport) {
+                (Some(review), Transport::Http) => Ok(Reply::Raw(
+                    review
+                        .handle_page(parts, body, read, |origin| self.is_own_origin(origin))
+                        .await,
+                )),
+                _ => Err(Rejection::NOT_FOUND),
+            };
+        }
         self.check_origin(parts)?;
         self.authorize(parts)?;
-        let path = parts.uri.path();
-        if path != EVENT_PATH && path != PROJECT_PATH && path != HOOK_PATH {
+        let review = (path == REVIEW_CODE_PATH)
+            .then_some(self.review.as_ref())
+            .flatten();
+        if path != EVENT_PATH && path != PROJECT_PATH && path != HOOK_PATH && review.is_none() {
             return Err(Rejection::NOT_FOUND);
         }
         if parts.method != Method::POST {
             return Err(Rejection::METHOD_NOT_ALLOWED);
+        }
+        if let Some(review) = review {
+            let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
+            return Ok(Reply::Raw(review.issue_code(&body).await));
         }
         if path == HOOK_PATH {
             let body = read_capped_body(body, read, MAX_HOOK_BODY_BYTES).await?;
@@ -359,12 +403,7 @@ impl Bus {
         let mut origins = parts.headers.get_all(ORIGIN).iter();
         let allowed = match (origins.next(), origins.next()) {
             (None, _) => true,
-            (Some(origin), None) => origin
-                .as_bytes()
-                .split_at_checked(HTTP_SCHEME.len())
-                .is_some_and(|(scheme, authority)| {
-                    scheme.eq_ignore_ascii_case(HTTP_SCHEME) && self.is_own_authority(authority)
-                }),
+            (Some(origin), None) => self.is_own_origin(origin.as_bytes()),
             _ => false,
         };
         if allowed {
@@ -372,6 +411,15 @@ impl Bus {
         } else {
             Err(Rejection::FORBIDDEN_ORIGIN)
         }
+    }
+
+    /// `http://` plus [`Self::is_own_authority`].
+    fn is_own_origin(&self, origin: &[u8]) -> bool {
+        origin
+            .split_at_checked(HTTP_SCHEME.len())
+            .is_some_and(|(scheme, authority)| {
+                scheme.eq_ignore_ascii_case(HTTP_SCHEME) && self.is_own_authority(authority)
+            })
     }
 
     /// `127.0.0.1:<port>` or `localhost:<port>` (host case-insensitive).
@@ -437,9 +485,15 @@ fn bearer_value(header: &[u8]) -> Option<&[u8]> {
         .then(|| rest.trim_ascii())
 }
 
+/// `/submit` or anything under `/submit/`.
+fn is_page_path(path: &str) -> bool {
+    path.strip_prefix(SUBMIT_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Reads the whole body, refusing it once it passes `limit` bytes. Adds
 /// every byte read to `read`, so a refusal can drain the rest.
-async fn read_capped_body(
+pub(crate) async fn read_capped_body(
     body: &mut Incoming,
     read: &mut usize,
     limit: usize,

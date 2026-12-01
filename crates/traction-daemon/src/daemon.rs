@@ -145,6 +145,11 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let finalizer_writer = writer_sender.clone();
     let sync_writer = writer_sender.clone();
     let capture_writer = writer_sender.clone();
+    let review = Arc::new(crate::review::Review::new(
+        config.data_dir.clone(),
+        writer_sender.clone(),
+        config.review,
+    ));
     let in_flight = crate::capture::scheduler::InFlight::new();
     let mut router = Router::new(git, exclusions, device_secret, writer_sender, registry);
     router.set_attribution_timing(&config.watcher);
@@ -235,7 +240,8 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
             .with_transcript_hints(hints)
-            .with_symbols(symbols),
+            .with_symbols(symbols)
+            .with_review(review),
     );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server = thread::Builder::new()

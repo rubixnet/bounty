@@ -95,6 +95,8 @@ pub struct DaemonConfig {
     /// Visual Proof Mode scheduler tuning (it captures nothing until
     /// `traction-daemon visual-proof enable`).
     pub capture: crate::capture::scheduler::CaptureSettings,
+    /// Review & Redact page sessions (`/submit`).
+    pub review: crate::review::ReviewSettings,
     /// Claude Code's config folder, whose `projects/` the transcript tailer
     /// watches. Default: [`crate::claude_code::config_dir::claude_config_dir`]
     /// (the installer's rule). `None` turns the tailer off. Tests point it at a
@@ -128,6 +130,7 @@ impl DaemonConfig {
             finalizer: crate::finalizer::FinalizerSettings::default(),
             sync: crate::sync::SyncSettings::default(),
             capture: crate::capture::scheduler::CaptureSettings::default(),
+            review: crate::review::ReviewSettings::default(),
         }
     }
 
