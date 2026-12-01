@@ -26,6 +26,7 @@ use traction_core::HarnessId;
 
 use crate::bus::Bus;
 use crate::claude_code::tailer::{self, TailerThread};
+use crate::codex;
 use crate::commits::{self, CommitObserver};
 use crate::config::{DaemonConfig, GLOBAL_IGNORE_FILE};
 use crate::exclusions::Exclusions;
@@ -42,6 +43,7 @@ use crate::socket::{self, SocketError, SocketFile};
 use crate::storage::Sealer;
 use crate::symbol_index::SymbolIndexes;
 use crate::sync::{self, SyncThread};
+use crate::tail::TailThread;
 use crate::token::BusToken;
 use crate::watcher::{self, WatcherThread, Watches};
 use crate::writer::{self, WriterThread};
@@ -54,6 +56,8 @@ pub struct DaemonHandle {
     server: Option<JoinHandle<()>>,
     /// The Claude transcript tailer (absent without a Claude config dir).
     tailer: Option<TailerThread>,
+    /// The Codex rollout tailer (absent without a Codex home).
+    codex: Option<TailThread>,
     watcher: Option<WatcherThread>,
     /// The Presence Sensor (device-wide; unaffected by pause).
     presence: Option<PresenceSensor>,
@@ -92,6 +96,8 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let registry = storage::load_registry(&conn).map_err(StartError::Database)?;
     let tailer_state =
         storage::load_tailer_state(&conn, HarnessId::ClaudeCode).map_err(StartError::Database)?;
+    let codex_state =
+        storage::load_tailer_state(&conn, HarnessId::CodexCli).map_err(StartError::Database)?;
 
     // Loopback IPv4 only: never `0.0.0.0` or `::`. No fallback port.
     let listener =
@@ -224,6 +230,23 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         },
     };
 
+    let codex_thread = match &config.codex_home {
+        None => None,
+        Some(dir) => match codex::start(dir, codex_state, router_sender.clone(), symbols.clone()) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                drop(router_sender);
+                if let Some(tailer) = tailer_thread {
+                    let _ = tailer.stop();
+                }
+                let _ = watcher_thread.stop();
+                let _ = router_thread.join();
+                let _ = writer_thread.join();
+                return Err(StartError::Runtime(error));
+            }
+        },
+    };
+
     let hints = tailer_thread.as_ref().map(tailer::hints);
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
@@ -255,6 +278,9 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             // watcher, then let the Router, then the writer, exit.
             if let Some(tailer) = tailer_thread {
                 let _ = tailer.stop();
+            }
+            if let Some(codex) = codex_thread {
+                let _ = codex.stop();
             }
             let _ = watcher_thread.stop();
             let _ = router_thread.join();
@@ -311,6 +337,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         shutdown: Some(shutdown_tx),
         server: Some(server),
         tailer: tailer_thread,
+        codex: codex_thread,
         watcher: Some(watcher_thread),
         presence,
         commits: commit_observer,
@@ -389,6 +416,7 @@ impl DaemonHandle {
         let server = self.server.take().map(JoinHandle::join);
         // Every batch the tailer handed over is already queued to the Router.
         let tailer = self.tailer.take().map(TailerThread::stop);
+        let codex = self.codex.take().map(TailThread::stop);
         // Held mutations are decided and handed to the Router while it (and
         // the writer) still run.
         let watcher = self.watcher.take().map(WatcherThread::stop);
@@ -416,7 +444,7 @@ impl DaemonHandle {
         if matches!(server, Some(Err(_))) {
             return Err(ShutdownError::ServerPanicked);
         }
-        if matches!(tailer, Some(Err(_))) {
+        if matches!(tailer, Some(Err(_))) || matches!(codex, Some(Err(_))) {
             return Err(ShutdownError::TailerPanicked);
         }
         if matches!(watcher, Some(Err(_))) {
@@ -555,7 +583,7 @@ impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ServerPanicked => f.write_str("the bus thread panicked"),
-            Self::TailerPanicked => f.write_str("the Claude transcript tailer thread panicked"),
+            Self::TailerPanicked => f.write_str("a Harness log tailer thread panicked"),
             Self::WatcherPanicked => f.write_str("the file watcher thread panicked"),
             Self::RouterPanicked => f.write_str("the Project Router thread panicked"),
             Self::WriterPanicked => f.write_str("the SQLite writer thread panicked"),

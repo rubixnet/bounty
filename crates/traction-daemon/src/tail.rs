@@ -78,7 +78,6 @@ pub struct Messages {
 
 /// Where a line starts in its file, for IDs of records without their own.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // Read by Sources whose records may lack their own IDs.
 pub struct LineAt<'a> {
     pub identity: &'a str,
     pub offset: u64,

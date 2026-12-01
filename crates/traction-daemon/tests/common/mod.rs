@@ -52,6 +52,7 @@ impl TestDaemon {
         let mut config = test_config(data_dir.path());
         config.home_dir = Some(canonical(home.path()));
         config.claude_config_dir = Some(canonical(home.path()).join(".claude"));
+        config.codex_home = Some(canonical(home.path()).join(".codex"));
         adjust(&mut config);
         let handle = traction_daemon::start(config).expect("daemon starts");
         let addr = handle.local_addr();
@@ -74,6 +75,7 @@ impl TestDaemon {
         let mut config = test_config(self.data_dir.path());
         config.home_dir = Some(self.home());
         config.claude_config_dir = Some(self.home().join(".claude"));
+        config.codex_home = Some(self.home().join(".codex"));
         adjust(&mut config);
         let handle = start_after_shutdown(config);
         self.addr = handle.local_addr();
@@ -87,6 +89,7 @@ impl TestDaemon {
         let mut config = test_config(self.data_dir.path());
         config.home_dir = Some(self.home());
         config.claude_config_dir = Some(self.home().join(".claude"));
+        config.codex_home = Some(self.home().join(".codex"));
         adjust(&mut config);
         let handle = start_after_shutdown(config);
         self.addr = handle.local_addr();
@@ -283,6 +286,8 @@ pub fn test_config(data_dir: &Path) -> DaemonConfig {
     config.home_dir = Some(data_dir.join("fake-home"));
     // Hermetic: never the developer's real Claude transcripts.
     config.claude_config_dir = Some(data_dir.join("fake-home").join(".claude"));
+    // Hermetic: never the developer's real Codex rollouts.
+    config.codex_home = Some(data_dir.join("fake-home").join(".codex"));
     config.http_port = 0;
     config.writer.commit_interval = Duration::from_secs(60);
     // Hermetic: never the real `$XDG_RUNTIME_DIR`. A temp data folder keeps

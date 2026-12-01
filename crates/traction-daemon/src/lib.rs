@@ -9,6 +9,7 @@ mod audit;
 mod bus;
 mod claude_code;
 mod clock;
+mod codex;
 mod commits;
 mod config;
 mod content_metrics;
