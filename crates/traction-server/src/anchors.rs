@@ -457,7 +457,8 @@ pub async fn post_anchors(
     .await?;
     tx.commit().await?;
 
-    if !classified.buckets.is_empty() {
+    // The totals re-read the user's month: only worth it for an open stream.
+    if !classified.buckets.is_empty() && state.fanout.has_subscribers(&device.user_id) {
         let totals = user_totals(&state, &device.user_id).await?;
         state
             .fanout
