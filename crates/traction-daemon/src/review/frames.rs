@@ -93,8 +93,12 @@ pub enum Failure {
     UnknownProject,
     UnknownFrame,
     NothingSealed,
-    /// The writer has stopped, or did not commit in time.
+    /// The writer has stopped.
     Busy,
+    /// The Redaction is queued on the writer but its commit failed or took
+    /// too long: it is kept and retried, so it still lands. Asking again is
+    /// harmless (a Redaction is idempotent).
+    RedactionPending,
     Internal,
 }
 
@@ -105,6 +109,7 @@ impl Failure {
             Failure::UnknownFrame => "unknown_frame",
             Failure::NothingSealed => "nothing_sealed",
             Failure::Busy => "busy",
+            Failure::RedactionPending => "redaction_pending",
             Failure::Internal => "internal_error",
         }
     }
@@ -130,7 +135,10 @@ pub fn project_known(data_dir: &Path, project_id: &str) -> Result<bool, Failure>
     audit::project_known(&read_only(data_dir)?, project_id).map_err(|_| Failure::Internal)
 }
 
-/// The Frames an export of `project_id` carries, oldest first. A Frame
+/// The Frames an export of `project_id` carries, oldest first. Frames are
+/// device-wide (a Frame Record has no Project, and every bundle carries the
+/// Frames of every sealed window, spec S3), so this is the same list for
+/// every Project; the session's Project names the bundle that is exported. A Frame
 /// whose Vault file is gone counts as a user Redaction (spec choice B); its
 /// file is checked for existence only, never decrypted here.
 pub fn filmstrip(data_dir: &Path, project_id: &str) -> Result<Filmstrip, Failure> {
@@ -228,7 +236,8 @@ pub fn redact(
     }
     match audit::commit_redaction(writer, data_dir, frame_ids, at_ms) {
         Ok(true) => Ok(()),
-        Ok(false) | Err(_) => Err(Failure::Busy),
+        Ok(false) => Err(Failure::RedactionPending),
+        Err(_) => Err(Failure::Busy),
     }
 }
 

@@ -177,15 +177,10 @@ impl Review {
             ("/app.js", &Method::GET) => asset(APP_JS, "text/javascript; charset=utf-8"),
             ("/app.css", &Method::GET) => asset(APP_CSS, "text/css; charset=utf-8"),
             ("/api/frames", &Method::GET) => self.filmstrip(project).await,
-            ("/api/redact", &Method::POST) => {
-                match read_capped_body(body, read, MAX_PAGE_BODY_BYTES).await {
-                    Ok(body) => self.redact(&body).await,
-                    Err(rejection) => error(rejection.status, rejection.code),
-                }
-            }
             ("/api/export", &Method::POST) => self.export(project).await,
-            ("/api/submit", &Method::POST) => {
+            ("/api/redact" | "/api/submit", &Method::POST) => {
                 match read_capped_body(body, read, MAX_PAGE_BODY_BYTES).await {
+                    Ok(body) if route == "/api/redact" => self.redact(&body).await,
                     Ok(body) => self.submit(project, &body).await,
                     Err(rejection) => error(rejection.status, rejection.code),
                 }
@@ -193,12 +188,11 @@ impl Review {
             (route, &Method::GET) if route.starts_with("/api/frames/") => {
                 self.frame(&route["/api/frames/".len()..]).await
             }
-            ("" | "/app.js" | "/app.css" | "/api/frames", _) => {
-                error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
-            }
-            ("/api/redact" | "/api/export" | "/api/submit", _) => {
-                error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
-            }
+            (
+                "" | "/app.js" | "/app.css" | "/api/frames" | "/api/redact" | "/api/export"
+                | "/api/submit",
+                _,
+            ) => error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
             _ => error(StatusCode::NOT_FOUND, "not_found"),
         }
     }
@@ -211,7 +205,7 @@ impl Review {
             "{{EXPORTS_DIR}}",
             &escape_html(&exports.display().to_string()),
         );
-        asset_owned(html, "text/html; charset=utf-8")
+        asset(html, "text/html; charset=utf-8")
     }
 
     async fn filmstrip(self: &Arc<Self>, project: String) -> BusResponse {
@@ -281,7 +275,7 @@ impl Review {
             let bytes = frames::read_export(&this.data_dir, &project, &request.export_id)
                 .ok_or(SubmitFailure::UnknownExport)?;
             crate::submit::submit_archive(&this.data_dir, &project, &bytes)
-                .map_err(SubmitFailure::Failed)
+                .map_err(|_| SubmitFailure::Failed)
         })
         .await;
         match result {
@@ -290,7 +284,7 @@ impl Review {
                 &serde_json::json!({ "bundle_id": bundle_id }),
             ),
             Err(SubmitFailure::UnknownExport) => error(StatusCode::NOT_FOUND, "unknown_export"),
-            Err(SubmitFailure::Failed(_)) => {
+            Err(SubmitFailure::Failed) => {
                 log::warn("a submission from the review page failed");
                 error(StatusCode::BAD_GATEWAY, "submit_failed")
             }
@@ -301,9 +295,9 @@ impl Review {
 
 enum SubmitFailure {
     UnknownExport,
-    /// The submit flow's own message (kept off the wire: it may name the
-    /// server).
-    Failed(#[allow(dead_code)] String),
+    /// The submit flow failed; its message stays off the wire (it may name
+    /// the server).
+    Failed,
     Blocking(Failure),
 }
 
@@ -366,16 +360,8 @@ fn no_session() -> BusResponse {
     response
 }
 
-fn asset(body: &'static str, content_type: &'static str) -> BusResponse {
-    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    harden(response)
-}
-
-fn asset_owned(body: String, content_type: &'static str) -> BusResponse {
-    let mut response = Response::new(Full::new(Bytes::from(body)));
+fn asset(body: impl Into<Bytes>, content_type: &'static str) -> BusResponse {
+    let mut response = Response::new(Full::new(body.into()));
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -400,7 +386,7 @@ fn failure_response(failure: Failure) -> BusResponse {
     let status = match failure {
         Failure::UnknownProject | Failure::UnknownFrame => StatusCode::UNPROCESSABLE_ENTITY,
         Failure::NothingSealed => StatusCode::CONFLICT,
-        Failure::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        Failure::Busy | Failure::RedactionPending => StatusCode::SERVICE_UNAVAILABLE,
         Failure::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error(status, failure.code())

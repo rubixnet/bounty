@@ -52,8 +52,10 @@ const COMMITTED_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WriterGone;
 
 impl WriterSender {
-    /// Queues `op`, waiting while the queue is full. Only the Router's own
-    /// thread calls this, so waiting never blocks a bus response.
+    /// Queues `op`, waiting while the queue is full. Called from producer
+    /// threads (the Router, the sensors, the finalizer, the bus's blocking
+    /// pool), never from the bus runtime itself, so waiting never blocks a
+    /// bus response.
     pub fn send(&self, op: WriteOp) -> Result<(), WriterGone> {
         self.0.send(Message::Op(op)).map_err(|_| WriterGone)
     }

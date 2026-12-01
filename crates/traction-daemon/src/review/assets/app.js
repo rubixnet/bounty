@@ -28,6 +28,9 @@
     if (response.status === 401) {
       throw new Error("The review session ended. Run `traction-daemon submit --review` again.");
     }
+    if (value && value.error === "redaction_pending") {
+      throw new Error("The Redaction is queued and will still be applied. Reload in a moment.");
+    }
     if (!response.ok) {
       throw new Error((value && value.error) || ("request failed (" + response.status + ")"));
     }
