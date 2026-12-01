@@ -1,0 +1,29 @@
+{
+  "scenario": "interrupted-turn",
+  "codex_version": "0.169.0",
+  "captured_at": "2026-12-02",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "SIGINT sent to `codex exec` a few seconds after its first tool call reached the rollout.",
+  "model": "gpt-5.6-luna",
+  "prompts": [
+    "Run the shell command `sleep 120 && echo TRACTION-CANARY-interrupted-turn` and wait for it."
+  ],
+  "thread_ids": [
+    "01a232f7-2fbb-7ba1-bd56-a9c2b39683e3"
+  ],
+  "originators": [
+    "codex_exec"
+  ],
+  "rollouts": [
+    "rollout-2026-12-02T00-26-30-01a232f7-2fbb-7ba1-bd56-a9c2b39683e3.jsonl"
+  ],
+  "runs": [
+    {
+      "exit_code": 1,
+      "timed_out": false,
+      "interrupted": true
+    }
+  ]
+}
