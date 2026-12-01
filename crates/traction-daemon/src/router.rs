@@ -60,7 +60,7 @@ use crate::paths::{self, is_within, same};
 use crate::pause::Pauses;
 use crate::secret::DeviceSecret;
 use crate::storage::{
-    EventRow, MigrationRow, ProjectKind, ProjectRow, RunRow, SessionRow, StoredRegistry,
+    EventRow, MigrationRow, OffsetKey, ProjectKind, ProjectRow, RunRow, SessionRow, StoredRegistry,
     TailedBatch, TailerStartRow, TranscriptOffset, WriteOp, final_alias,
 };
 use crate::writer::WriterSender;
@@ -894,8 +894,10 @@ enum RouterMessage {
         items: Vec<TailedItem>,
         offset: TranscriptOffset,
     },
-    /// The transcript tailer's first-ever start.
+    /// A tailer's first-ever start.
     TailerStart(TailerStartRow),
+    /// A tailed log disappeared: drop its offset row.
+    ForgetOffset(OffsetKey),
 }
 
 /// The bus side of the Router's queue. Cheap to clone; never blocks.
@@ -955,6 +957,13 @@ impl RouterSender {
             .map_err(|_| RouterBusy)
     }
 
+    /// Queues dropping a vanished log's offset row (waits while full).
+    pub fn send_forget_offset(&self, key: OffsetKey) -> Result<(), RouterBusy> {
+        self.0
+            .send(RouterMessage::ForgetOffset(key))
+            .map_err(|_| RouterBusy)
+    }
+
     fn try_send(&self, message: RouterMessage) -> Result<(), RouterBusy> {
         self.0.try_send(message).map_err(|error| match error {
             TrySendError::Full(_) | TrySendError::Disconnected(_) => RouterBusy,
@@ -993,6 +1002,7 @@ fn run(mut router: Router, receiver: &Receiver<RouterMessage>) {
             }
             RouterMessage::Tailed { items, offset } => router.handle_tailed(items, offset),
             RouterMessage::TailerStart(start) => router.write(WriteOp::TailerStart(start)),
+            RouterMessage::ForgetOffset(key) => router.write(WriteOp::ForgetOffset(key)),
         }
     }
 }

@@ -61,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_10,
     MIGRATION_11,
     MIGRATION_12,
+    MIGRATION_13,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -462,6 +463,39 @@ const MIGRATION_12: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+/// Step 1d-i: one tail engine per Harness (Claude transcripts, Codex
+/// rollouts), so the tailer's resume state is keyed by Harness.
+///
+/// - `transcript_offset`: keyed by `(harness_id, path)`; existing rows are
+///   Claude Code's.
+/// - `transcript_tailer_start`: one row per Harness, its tailer's first-ever
+///   start; the existing row is Claude Code's. A Harness with no row starts
+///   every existing log at its end, even on a daemon whose other tailers
+///   started long ago.
+const MIGRATION_13: &str = "
+    CREATE TABLE transcript_offset_v13 (
+        harness_id    TEXT NOT NULL,
+        path          TEXT NOT NULL,
+        file_identity TEXT NOT NULL,
+        \"offset\"      INTEGER NOT NULL CHECK (\"offset\" >= 0),
+        updated_ms    INTEGER NOT NULL,
+        PRIMARY KEY (harness_id, path)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO transcript_offset_v13 (harness_id, path, file_identity, \"offset\", updated_ms)
+        SELECT 'claude-code', path, file_identity, \"offset\", updated_ms FROM transcript_offset;
+    DROP TABLE transcript_offset;
+    ALTER TABLE transcript_offset_v13 RENAME TO transcript_offset;
+
+    CREATE TABLE transcript_tailer_start_v13 (
+        harness_id TEXT PRIMARY KEY NOT NULL,
+        started_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO transcript_tailer_start_v13 (harness_id, started_ms)
+        SELECT 'claude-code', started_ms FROM transcript_tailer_start;
+    DROP TABLE transcript_tailer_start;
+    ALTER TABLE transcript_tailer_start_v13 RENAME TO transcript_tailer_start;
+";
+
 /// The alias-aware events view (see [`MIGRATION_3`]).
 pub const PROJECT_EVENT_VIEW: &str = "project_event";
 
@@ -651,9 +685,11 @@ pub enum WriteOp {
     /// Events read from one transcript and the offset just past them,
     /// stored together in one transaction.
     Tailed(TailedBatch),
-    /// The tailer's first-ever start and the offsets (each file's end) of
-    /// the transcripts that existed before it. A replay keeps the first.
+    /// A tailer's first-ever start and the offsets (each file's end) of
+    /// the logs that existed before it. A replay keeps the first.
     TailerStart(TailerStartRow),
+    /// Drops the offset row of a log that disappeared.
+    ForgetOffset(OffsetKey),
     /// Starts a daemon run (`last_alive_ms` starts at `started_ms`).
     RunStart(RunRow),
     /// A session's first accepted hook event in a run. A repeat is ignored.
@@ -713,6 +749,7 @@ impl WriteOp {
             | Self::PauseStart(_)
             | Self::PauseEnd(_)
             | Self::TailerStart(_)
+            | Self::ForgetOffset(_)
             | Self::RunStart(_)
             | Self::HookRun(_)
             | Self::Presence(_)
@@ -749,6 +786,8 @@ pub struct HookRunRow {
 /// One `transcript_offset` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptOffset {
+    /// The Harness whose tailer owns the row.
+    pub harness_id: HarnessId,
     pub path: String,
     pub file_identity: String,
     pub offset: i64,
@@ -762,14 +801,22 @@ pub struct TailedBatch {
     pub offset: TranscriptOffset,
 }
 
+/// See [`WriteOp::ForgetOffset`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffsetKey {
+    pub harness_id: HarnessId,
+    pub path: String,
+}
+
 /// See [`WriteOp::TailerStart`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailerStartRow {
+    pub harness_id: HarnessId,
     pub started_ms: i64,
     pub offsets: Vec<TranscriptOffset>,
 }
 
-/// The tailer's stored resume state.
+/// One tailer's stored resume state.
 #[derive(Debug, Default)]
 pub struct TailerState {
     /// `None` until the tailer's first-ever start is committed.
@@ -777,22 +824,25 @@ pub struct TailerState {
     pub offsets: Vec<TranscriptOffset>,
 }
 
-/// Loads the [`TailerState`].
-pub fn load_tailer_state(conn: &Connection) -> rusqlite::Result<TailerState> {
+/// Loads the [`TailerState`] of `harness`'s tailer.
+pub fn load_tailer_state(conn: &Connection, harness: HarnessId) -> rusqlite::Result<TailerState> {
     let started_ms = match conn.query_row(
-        "SELECT started_ms FROM transcript_tailer_start WHERE id = 1",
-        [],
+        "SELECT started_ms FROM transcript_tailer_start WHERE harness_id = ?1",
+        [harness.as_str()],
         |row| row.get(0),
     ) {
         Ok(ms) => Some(ms),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(error) => return Err(error),
     };
-    let mut stmt =
-        conn.prepare("SELECT path, file_identity, \"offset\", updated_ms FROM transcript_offset")?;
+    let mut stmt = conn.prepare(
+        "SELECT path, file_identity, \"offset\", updated_ms FROM transcript_offset
+         WHERE harness_id = ?1",
+    )?;
     let offsets = stmt
-        .query_map([], |row| {
+        .query_map([harness.as_str()], |row| {
             Ok(TranscriptOffset {
+                harness_id: harness,
                 path: row.get(0)?,
                 file_identity: row.get(1)?,
                 offset: row.get(2)?,
@@ -1054,10 +1104,10 @@ pub fn apply_batch_with(
             WriteOp::TailerStart(start) => {
                 let inserted = tx
                     .prepare_cached(
-                        "INSERT OR IGNORE INTO transcript_tailer_start (id, started_ms)
-                         VALUES (1, ?1)",
+                        "INSERT OR IGNORE INTO transcript_tailer_start (harness_id, started_ms)
+                         VALUES (?1, ?2)",
                     )?
-                    .execute([start.started_ms])?;
+                    .execute(params![start.harness_id.as_str(), start.started_ms])?;
                 // A replay (the first start already stored) keeps the
                 // offsets stored since.
                 if inserted == 1 {
@@ -1065,6 +1115,12 @@ pub fn apply_batch_with(
                         upsert_offset(&tx, offset)?;
                     }
                 }
+            }
+            WriteOp::ForgetOffset(key) => {
+                tx.prepare_cached(
+                    "DELETE FROM transcript_offset WHERE harness_id = ?1 AND path = ?2",
+                )?
+                .execute(params![key.harness_id.as_str(), key.path])?;
             }
             WriteOp::RunStart(run) => {
                 tx.prepare_cached(
@@ -1369,9 +1425,9 @@ pub fn load_baseline(conn: &Connection) -> rusqlite::Result<Vec<BaselineDay>> {
 
 fn upsert_offset(conn: &Connection, row: &TranscriptOffset) -> rusqlite::Result<()> {
     conn.prepare_cached(
-        "INSERT INTO transcript_offset (path, file_identity, \"offset\", updated_ms)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (path) DO UPDATE SET
+        "INSERT INTO transcript_offset (harness_id, path, file_identity, \"offset\", updated_ms)
+         VALUES (?5, ?1, ?2, ?3, ?4)
+         ON CONFLICT (harness_id, path) DO UPDATE SET
             file_identity = excluded.file_identity,
             \"offset\" = excluded.\"offset\",
             updated_ms = excluded.updated_ms",
@@ -1380,7 +1436,8 @@ fn upsert_offset(conn: &Connection, row: &TranscriptOffset) -> rusqlite::Result<
         row.path,
         row.file_identity,
         row.offset,
-        row.updated_ms
+        row.updated_ms,
+        row.harness_id.as_str()
     ])?;
     Ok(())
 }
@@ -1702,5 +1759,91 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         assert_eq!(final_alias(|id| looped.get(id).cloned(), "a"), None);
+    }
+
+    /// A Step 1c-era tailer state (one Claude transcript offset and the
+    /// tailer's start) survives the per-Harness migration as Claude Code's,
+    /// and a Codex tailer on the same database has no first start yet.
+    #[test]
+    fn claude_tailer_rows_survive_the_per_harness_migration() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut conn = Connection::open(dir.path().join(DB_FILE)).expect("db");
+        let before = MIGRATIONS.len() - 1;
+        for (version, sql) in (1i64..).zip(&MIGRATIONS[..before]) {
+            conn.execute_batch(sql).expect("old migration");
+            conn.pragma_update(None, "user_version", version)
+                .expect("user_version");
+        }
+        conn.execute_batch(
+            "INSERT INTO transcript_offset (path, file_identity, \"offset\", updated_ms)
+                 VALUES ('/home/u/.claude/projects/-code/s.jsonl', '1:2', 42, 5);
+             INSERT INTO transcript_tailer_start (id, started_ms) VALUES (1, 1000);",
+        )
+        .expect("1c-era rows");
+
+        migrate(&mut conn).expect("migrate");
+
+        let claude = load_tailer_state(&conn, HarnessId::ClaudeCode).expect("claude state");
+        assert_eq!(claude.started_ms, Some(1000));
+        assert_eq!(
+            claude.offsets,
+            vec![TranscriptOffset {
+                harness_id: HarnessId::ClaudeCode,
+                path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
+                file_identity: "1:2".to_owned(),
+                offset: 42,
+                updated_ms: 5,
+            }]
+        );
+        let codex = load_tailer_state(&conn, HarnessId::CodexCli).expect("codex state");
+        assert_eq!(codex.started_ms, None);
+        assert!(codex.offsets.is_empty());
+
+        // The same path under another Harness is a separate row, and each
+        // Harness's first start is its own.
+        let start = |harness_id| {
+            WriteOp::TailerStart(TailerStartRow {
+                harness_id,
+                started_ms: 2000,
+                offsets: vec![TranscriptOffset {
+                    harness_id,
+                    path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
+                    file_identity: "9:9".to_owned(),
+                    offset: 7,
+                    updated_ms: 6,
+                }],
+            })
+        };
+        apply_batch(
+            &mut conn,
+            &[start(HarnessId::ClaudeCode), start(HarnessId::CodexCli)],
+        )
+        .expect("starts");
+        let claude = load_tailer_state(&conn, HarnessId::ClaudeCode).expect("claude state");
+        assert_eq!(
+            (claude.started_ms, claude.offsets[0].offset),
+            (Some(1000), 42)
+        );
+        let codex = load_tailer_state(&conn, HarnessId::CodexCli).expect("codex state");
+        assert_eq!((codex.started_ms, codex.offsets[0].offset), (Some(2000), 7));
+
+        let forget = WriteOp::ForgetOffset(OffsetKey {
+            harness_id: HarnessId::CodexCli,
+            path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
+        });
+        apply_batch(&mut conn, &[forget]).expect("forget");
+        assert!(
+            load_tailer_state(&conn, HarnessId::CodexCli)
+                .expect("codex")
+                .offsets
+                .is_empty()
+        );
+        assert_eq!(
+            load_tailer_state(&conn, HarnessId::ClaudeCode)
+                .expect("claude")
+                .offsets
+                .len(),
+            1
+        );
     }
 }

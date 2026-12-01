@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::oneshot;
+use traction_core::HarnessId;
 
 use crate::bus::Bus;
 use crate::claude_code::tailer::{self, TailerThread};
@@ -89,7 +90,8 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         signing_key::load_or_create(&config.data_dir).map_err(StartError::SigningKey)?;
     let sealer = Sealer::open(&conn, signing_key).map_err(StartError::Database)?;
     let registry = storage::load_registry(&conn).map_err(StartError::Database)?;
-    let tailer_state = storage::load_tailer_state(&conn).map_err(StartError::Database)?;
+    let tailer_state =
+        storage::load_tailer_state(&conn, HarnessId::ClaudeCode).map_err(StartError::Database)?;
 
     // Loopback IPv4 only: never `0.0.0.0` or `::`. No fallback port.
     let listener =
@@ -222,7 +224,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         },
     };
 
-    let hints = tailer_thread.as_ref().map(TailerThread::hints);
+    let hints = tailer_thread.as_ref().map(tailer::hints);
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
             .with_transcript_hints(hints)
