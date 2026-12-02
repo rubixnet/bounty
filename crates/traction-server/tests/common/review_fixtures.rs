@@ -30,11 +30,11 @@ use traction_server::config::Config;
 
 use super::*;
 
-const MIN: u64 = 60_000;
-const WINDOW: u64 = 2 * MIN;
+pub const MIN: u64 = 60_000;
+pub const WINDOW: u64 = 2 * MIN;
 /// Four hours of work per Project.
 pub const HOURS: u64 = 4;
-const MINUTES: u64 = HOURS * 60;
+pub const MINUTES: u64 = HOURS * 60;
 pub const PROJECT_A: &str = "dir:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const PROJECT_B: &str = "dir:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// Chain Links (2 minute windows) per sync request.
@@ -50,7 +50,7 @@ pub struct ReviewFixtures {
     pub t0: u64,
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -290,7 +290,7 @@ pub fn seed_project_b(dir: &Path, t0: u64) {
     }
 }
 
-fn daemon_config(data: &Path, home: &Path) -> DaemonConfig {
+pub fn daemon_config(data: &Path, home: &Path) -> DaemonConfig {
     let mut config = DaemonConfig::new(data.to_path_buf());
     config.home_dir = Some(home.to_path_buf());
     config.finalizer.enabled = false;
@@ -309,7 +309,7 @@ fn daemon_config(data: &Path, home: &Path) -> DaemonConfig {
     config
 }
 
-async fn login(server: &TestServer, data: &Path) {
+pub async fn login(server: &TestServer, data: &Path) {
     let (tx, rx) = std::sync::mpsc::channel();
     let options = LoginOptions {
         data_dir: data.to_path_buf(),
@@ -330,15 +330,24 @@ async fn login(server: &TestServer, data: &Path) {
     login.await.unwrap().expect("login completes");
 }
 
-/// Seals, syncs and submits one Project; returns its bundle id.
-/// `offline_after` decides which sealed windows go as an offline backlog.
-async fn submit(
+/// A device whose Project was sealed and synced live to the server (real
+/// Anchors stored). The daemon is stopped; its data folder is what an
+/// attacker with file access would find.
+pub struct Synced {
+    pub data: tempfile::TempDir,
+    pub home: tempfile::TempDir,
+    pub project: String,
+}
+
+/// Seals and syncs one Project. `offline_after` decides which sealed windows
+/// go as an offline backlog.
+pub async fn sync_project(
     server: &TestServer,
     project: &str,
     t0: u64,
     offline_after: Duration,
     seed: fn(&Path, u64),
-) -> String {
+) -> Synced {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let mut config = daemon_config(data.path(), home.path());
@@ -383,9 +392,16 @@ async fn submit(
     }
     assert_eq!(stored, expected, "the daemon synced the whole chain");
     daemon.shutdown().unwrap();
+    Synced {
+        data,
+        home,
+        project: project.to_owned(),
+    }
+}
 
-    // Submission Eligibility (ADR 0002): the Project is linked to a public
-    // repo (the link call itself is tested in `postgres_ecosystem.rs`).
+/// Submission Eligibility (ADR 0002): the Project is linked to a public repo
+/// (the link call itself is tested in `postgres_ecosystem.rs`).
+pub async fn link_public_repo(server: &TestServer, project: &str) {
     sqlx::query(
         "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
                                    installation_id, linked_at_ms, repo_private, checked_at_ms)
@@ -397,12 +413,153 @@ async fn submit(
     .execute(&server.pool)
     .await
     .unwrap();
-    let dir = data.path().to_path_buf();
-    let project = project.to_owned();
+}
+
+/// `traction submit` of a synced device, as the CLI runs it.
+pub async fn submit_synced(server: &TestServer, synced: &Synced) -> String {
+    link_public_repo(server, &synced.project).await;
+    let dir = synced.data.path().to_path_buf();
+    let project = synced.project.clone();
     tokio::task::spawn_blocking(move || traction_daemon::submit_project(&dir, &project))
         .await
         .unwrap()
         .expect("traction submit succeeds")
+}
+
+async fn submit(
+    server: &TestServer,
+    project: &str,
+    t0: u64,
+    offline_after: Duration,
+    seed: fn(&Path, u64),
+) -> String {
+    let synced = sync_project(server, project, t0, offline_after, seed).await;
+    submit_synced(server, &synced).await
+}
+
+/// A server with the fake GitHub, a local blob store and one reviewer. The
+/// guards keep the helpers alive for the test's length.
+pub struct Stack {
+    pub server: TestServer,
+    _blobs: tempfile::TempDir,
+    _app_key: tempfile::TempDir,
+    _github: github::FakeGithub,
+}
+
+/// `max_anchor_lag_ms` `None` keeps the real lag policy.
+pub async fn stack(admin_url: &str, max_anchor_lag_ms: Option<u64>) -> Stack {
+    let blobs = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
+    if let Some(lag) = max_anchor_lag_ms {
+        config.anchor_policy.max_anchor_lag_ms = lag;
+    }
+    config.auth.dev_sub = "rev".into();
+    config.roles.reviewers = vec!["rev".into()];
+    let github = github::start().await;
+    let app_key = tempfile::tempdir().unwrap();
+    let key_path = app_key.path().join("app.pem");
+    std::fs::write(&key_path, github::APP_KEY_PEM).unwrap();
+    config.github.api_base_url = github.base.clone();
+    config.github.app_id = github::APP_ID.into();
+    config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
+    let server = start(admin_url, config, None).await;
+    Stack {
+        server,
+        _blobs: blobs,
+        _app_key: app_key,
+        _github: github,
+    }
+}
+
+/// The reviewer's `/review` session cookie.
+pub async fn reviewer_cookie(server: &TestServer) -> String {
+    let reply = http(
+        "GET",
+        format!("{}/auth/review", server.base),
+        None,
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 302, "{}", reply.body);
+    reply
+        .set_cookies
+        .iter()
+        .filter(|c| c.contains("Path=/review;"))
+        .map(|c| c.split(';').next().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One real Frame per listed window (Visual Proof Mode, Step 3c): a recorded
+/// real screen encoded, salted and encrypted by the daemon's post-grab path
+/// and recorded by the writer's own insert, before the windows are sealed.
+/// The daemon is stopped.
+pub fn seed_frames(dir: &Path, t0: u64, windows: &[u64]) {
+    traction_daemon::enable_visual_proof(dir).unwrap();
+    let key = traction_daemon::VaultKey::load(dir).unwrap().unwrap();
+    let fixture: &[u8] = include_bytes!("../data/frames/normal_1280x800.webp");
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(fixture)).unwrap();
+    let (width, height) = decoder.dimensions();
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let mut rgb = vec![0u8; decoder.output_buffer_size().unwrap()];
+    decoder.read_image(&mut rgb).unwrap();
+    for &w in windows {
+        let at = t0 + w * WINDOW + 30_000;
+        let image = traction_daemon::Bgra {
+            width,
+            height,
+            pixels: rgb
+                .chunks_exact(channels)
+                .flat_map(|p| {
+                    [
+                        p[2],
+                        p[1].wrapping_add((w as u8).wrapping_mul(40)),
+                        p[0],
+                        0xFF,
+                    ]
+                })
+                .collect(),
+        };
+        let report = traction_daemon::store_frame(
+            dir,
+            &key,
+            &image,
+            None,
+            at,
+            traction_daemon::DEFAULT_WEBP_QUALITY,
+        );
+        let traction_daemon::ChildReport::Written {
+            frame_id,
+            frame_hash,
+            width,
+            height,
+            ..
+        } = report
+        else {
+            panic!("{report:?}");
+        };
+        assert!(
+            traction_daemon::record_frame(
+                dir,
+                traction_daemon::FrameRecordWrite {
+                    record: traction_core::FrameRecord {
+                        frame_id: frame_id.clone(),
+                        frame_hash,
+                        captured_at_ms: at,
+                        trigger: traction_core::FrameTrigger::ToolFail,
+                        scheduled_at_ms: None,
+                        nonce_id: None,
+                    },
+                    width,
+                    height,
+                    vault_file: traction_daemon::frame_path(dir, &frame_id),
+                },
+            )
+            .unwrap()
+        );
+    }
 }
 
 /// Builds both submissions on one server with a reviewer signed in.
