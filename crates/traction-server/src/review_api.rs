@@ -379,9 +379,11 @@ async fn export_record(state: &AppState, bundle_id: &str) -> Result<ExportRecord
 /// `approve` or `deflate`. The Verdict is already stored, so a failure is
 /// logged and never undoes it; running again is idempotent.
 async fn run_exports(state: &AppState, bundle_id: &str) {
-    let Some(dir) = &state.config.export.dir else {
+    let json = state.config.export.dir.as_ref().map(JsonAuditExporter::new);
+    let airtable = state.unified_projects_db.as_deref();
+    if json.is_none() && airtable.is_none() {
         return;
-    };
+    }
     let record = match export_record(state, bundle_id).await {
         Ok(record) => record,
         Err(error) => {
@@ -389,22 +391,40 @@ async fn run_exports(state: &AppState, bundle_id: &str) {
             return;
         }
     };
-    let exporter = JsonAuditExporter::new(dir);
     if !record.exportable() {
         // A later `flag` supersedes an earlier approve/deflate: drop the file.
-        if let Err(error) = exporter.retract(bundle_id) {
+        if let Some(json) = &json
+            && let Err(error) = json.retract(bundle_id)
+        {
+            eprintln!("traction-server: {} retract failed: {error}", json.name());
+        }
+        // A remote project database is shared with humans: a `flag` never
+        // deletes or edits an Airtable record already exported.
+        if let Some(airtable) = airtable
+            && record.verdict.is_some()
+        {
             eprintln!(
-                "traction-server: {} retract failed: {error}",
-                exporter.name()
+                "traction-server: {}: a flag is not exported; any earlier record for a \
+                 submission stays in place for a human to review",
+                airtable.name()
             );
         }
         return;
     }
-    if let Err(error) = exporter.export(&record).await {
-        eprintln!(
-            "traction-server: {} export failed: {error}",
-            exporter.name()
-        );
+    let mut exporters: Vec<&dyn ProjectDbExporter> = vec![];
+    if let Some(json) = &json {
+        exporters.push(json);
+    }
+    if let Some(airtable) = airtable {
+        exporters.push(airtable);
+    }
+    for exporter in exporters {
+        if let Err(error) = exporter.export(&record).await {
+            eprintln!(
+                "traction-server: {} export failed: {error}",
+                exporter.name()
+            );
+        }
     }
 }
 

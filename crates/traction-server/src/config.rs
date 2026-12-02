@@ -625,6 +625,87 @@ pub struct Export {
     /// when a submission's latest Verdict is `approve` or `deflate`. Unset:
     /// no files are written (the reviewer `GET` still works).
     pub dir: Option<String>,
+    /// The Hack Club Unified Projects DB (Airtable) exporter; off by default.
+    pub unified_projects_db: UnifiedProjectsDb,
+}
+
+/// `[export.unified_projects_db]` (spec 5b-4): the Airtable exporter. A stub
+/// in the narrow sense that its field names are **not verified against Hack
+/// Club's live base** (spec Open question 4), so they are config-mapped. The
+/// token comes only from `token_env` or `token_file`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct UnifiedProjectsDb {
+    pub enabled: bool,
+    pub base_url: String,
+    /// The Airtable base id (`app...`).
+    pub base_id: String,
+    pub table: String,
+    /// The value written to the `ysws_name` field (the program's name).
+    pub program: String,
+    pub token_env: String,
+    pub token_file: Option<String>,
+    pub fields: UnifiedProjectsDbFields,
+}
+
+impl Default for UnifiedProjectsDb {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "https://api.airtable.com".into(),
+            base_id: String::new(),
+            table: "Approved Projects".into(),
+            program: String::new(),
+            token_env: "TRACTION_AIRTABLE_TOKEN".into(),
+            token_file: None,
+            fields: UnifiedProjectsDbFields::default(),
+        }
+    }
+}
+
+impl UnifiedProjectsDb {
+    /// The Airtable token from its file or environment variable.
+    pub fn token(&self, env: impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+        if let Some(path) = &self.token_file {
+            let text = std::fs::read_to_string(path)
+                .map_err(|_| ConfigError::MissingSecret("token_file".into()))?;
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(ConfigError::MissingSecret("token_file".into()));
+            }
+            return Ok(text.to_owned());
+        }
+        env(&self.token_env)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ConfigError::MissingSecret(self.token_env.clone()))
+    }
+}
+
+/// Logical name to Airtable field name or ID. The defaults are the names
+/// found in Hack Club's `airbridge` config (unverified against the live base).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct UnifiedProjectsDbFields {
+    pub hours_spent: String,
+    pub code_url: String,
+    pub approved_at: String,
+    pub ysws_name: String,
+    /// Optional field holding the submission's bundle id. When set, upserts
+    /// merge on it (one record per submission); otherwise on `code_url`.
+    pub submission_key: Option<String>,
+}
+
+impl Default for UnifiedProjectsDbFields {
+    fn default() -> Self {
+        Self {
+            hours_spent: "Hours Spent".into(),
+            code_url: "Code URL".into(),
+            approved_at: "Approved At".into(),
+            ysws_name: "YSWS-Name".into(),
+            submission_key: None,
+        }
+    }
 }
 
 /// Soft build provenance (spec S3b, Q18): the CI public keys a build

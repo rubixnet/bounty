@@ -40,6 +40,9 @@ pub struct AppState {
     pub blobs: Arc<dyn BlobStore>,
     /// The engine that triages a submitted bundle; `HeuristicEngine` by default.
     pub engine: Arc<dyn DecisionEngine>,
+    /// The Unified Projects DB exporter, when `[export.unified_projects_db]`
+    /// is enabled (its token resolved at start).
+    pub unified_projects_db: Option<Arc<crate::export::UnifiedProjectsDbExporter>>,
     pub fanout: Arc<dyn LiveFanout>,
     pub limiter: RateLimiter,
     pub clock: Clock,

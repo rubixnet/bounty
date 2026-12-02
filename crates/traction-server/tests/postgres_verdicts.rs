@@ -719,3 +719,147 @@ async fn a_later_flag_removes_the_stale_file_and_a_new_approve_brings_it_back() 
     assert_eq!(exported["verdict"]["kind"], "approve");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+// ---- Unified Projects DB (Airtable) export (spec 5b-4, ticket 13) ----
+
+/// A config with the Airtable exporter pointed at the local fake, its token
+/// in a file (never inline).
+fn airtable_config(fake: &common::airtable::FakeAirtable, dir: &std::path::Path) -> Config {
+    let token = dir.join("airtable-token");
+    std::fs::write(&token, common::airtable::TOKEN).unwrap();
+    let mut cfg = config("rev", &["rev"]);
+    let db = &mut cfg.export.unified_projects_db;
+    db.enabled = true;
+    db.base_url = fake.base.clone();
+    db.base_id = common::airtable::BASE_ID.into();
+    db.program = "Traction".into();
+    db.token_file = Some(token.to_string_lossy().into_owned());
+    cfg
+}
+
+#[tokio::test]
+async fn the_airtable_request_never_carries_a_note_path_username_or_device_id() {
+    let Some(url) = database_url() else { return };
+    let fake = common::airtable::start(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&url, airtable_config(&fake, dir.path()), None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    plant_canaries(&server, &bundle, false).await;
+    let mut verdict = approve();
+    verdict["note"] = NOTE_CANARY.into();
+    assert_eq!(
+        post(&server, &browser, &bundle, verdict, true).await.status,
+        201
+    );
+
+    let sent = fake.all_bodies();
+    assert!(!sent.is_empty());
+    for canary in [
+        NOTE_CANARY,
+        USER_CANARY,
+        PATH_CANARY,
+        "canary-user",
+        "owner",
+        "rev",
+        "d-b1",
+        "u-owner",
+        "u-rev",
+    ] {
+        assert!(!sent.contains(canary), "{canary} leaked: {sent}");
+    }
+    let records = fake.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0]["Code URL"],
+        "https://github.com/octo/public-repo"
+    );
+    assert_eq!(records[0]["YSWS-Name"], "Traction");
+    // 100 logged seconds, two decimals.
+    assert_eq!(records[0]["Hours Spent"], 0.03);
+}
+
+#[tokio::test]
+async fn airtable_gets_approvals_and_deflations_only_and_a_later_flag_leaves_the_record() {
+    let Some(url) = database_url() else { return };
+    let fake = common::airtable::start(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&url, airtable_config(&fake, dir.path()), None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    plant_canaries(&server, &bundle, false).await;
+
+    // A flag first: nothing is sent.
+    let flag = json!({ "kind": "flag", "reasons": ["synthetic_input"] });
+    assert_eq!(
+        post(&server, &browser, &bundle, flag.clone(), true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(fake.request_count(), 0);
+
+    // A deflation, then an approval of the same submission: one record.
+    let deflate = json!({ "kind": "deflate", "reasons": ["zero_change_stretch"],
+                          "approved_sec": 36 });
+    assert_eq!(
+        post(&server, &browser, &bundle, deflate, true).await.status,
+        201
+    );
+    assert_eq!(fake.records()[0]["Hours Spent"], 0.01);
+    assert_eq!(
+        post(&server, &browser, &bundle, approve(), true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(fake.records().len(), 1);
+    assert_eq!(fake.records()[0]["Hours Spent"], 0.03);
+
+    // A later flag sends nothing and deletes nothing.
+    let before = fake.request_count();
+    assert_eq!(
+        post(&server, &browser, &bundle, flag, true).await.status,
+        201
+    );
+    assert_eq!(fake.request_count(), before);
+    assert_eq!(fake.records().len(), 1);
+}
+
+#[tokio::test]
+async fn an_airtable_outage_or_a_private_repo_never_undoes_the_verdict() {
+    let Some(url) = database_url() else { return };
+    let fake = common::airtable::start(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&url, airtable_config(&fake, dir.path()), None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    // A private repo: its URL is withheld, so nothing can be exported.
+    plant_canaries(&server, &bundle, true).await;
+    assert_eq!(
+        post(&server, &browser, &bundle, approve(), true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(fake.request_count(), 0);
+
+    // Public again, but Airtable is down: the Verdict is stored regardless.
+    sqlx::query("UPDATE linked_repos SET repo_private = false")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    *fake.state.fail_with.lock().unwrap() = vec![503];
+    assert_eq!(
+        post(&server, &browser, &bundle, approve(), true)
+            .await
+            .status,
+        201
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM verdicts")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 2);
+    assert!(fake.records().is_empty());
+}

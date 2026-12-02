@@ -135,6 +135,14 @@ pub fn build_state_with_engine(
         }),
         other => return Err(format!("unknown auth provider `{other}`")),
     };
+    let unified_projects_db = if config.export.unified_projects_db.enabled {
+        Some(Arc::new(export::UnifiedProjectsDbExporter::from_config(
+            &config.export.unified_projects_db,
+            |name| std::env::var(name).ok(),
+        )?))
+    } else {
+        None
+    };
     let limiter = RateLimiter::new(
         config.anchor_policy.rate_limit_burst,
         config.anchor_policy.rate_limit_refill_ms,
@@ -145,6 +153,7 @@ pub fn build_state_with_engine(
         auth,
         blobs,
         engine,
+        unified_projects_db,
         fanout: Arc::new(BroadcastFanout::new(64)),
         limiter,
         clock,

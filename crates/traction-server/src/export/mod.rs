@@ -8,6 +8,7 @@
 //! refuses private repos). The reviewer's note, paths, usernames, device ids,
 //! Frame pixels and Timeline Marks are not parameters, so they cannot reach it.
 
+mod airtable;
 mod json;
 
 use std::future::Future;
@@ -15,6 +16,7 @@ use std::pin::Pin;
 
 use serde::Serialize;
 
+pub use airtable::UnifiedProjectsDbExporter;
 pub use json::JsonAuditExporter;
 
 use crate::decision::TriageInput;
