@@ -36,6 +36,7 @@ pub const WINDOW: u64 = 2 * MIN;
 pub const HOURS: u64 = 4;
 pub const MINUTES: u64 = HOURS * 60;
 pub const PROJECT_A: &str = "dir:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub const PROJECT_C: &str = "dir:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 pub const PROJECT_B: &str = "dir:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 /// Chain Links (2 minute windows) per sync request.
 const LINKS_PER_REQUEST: usize = 30;
@@ -177,6 +178,88 @@ impl Writer<'_> {
                 ],
             )
             .unwrap();
+    }
+}
+
+/// What a jiggler leaves in a Presence Minute, by host OS (red-team attack
+/// 2). The shapes are the exact rows each real backend writes
+/// (`docs/protocol.md` 2b).
+#[derive(Clone, Copy)]
+pub enum Jiggle {
+    /// Linux X11, tier `full`: every input event is an XTEST one
+    /// (`injected_events == key + pointer`), so no sub-slot has real input.
+    X11,
+    /// macOS and Windows, tier `reduced`: input counts are `null`, the OS
+    /// idle timer keeps resetting, so every sub-slot looks active.
+    Reduced,
+}
+
+impl Writer<'_> {
+    fn jiggled_presence(&self, minute: u64, shape: Jiggle, category: CategorySec) {
+        let (keys, pointer, injected, subslots, entropy, tier) = match shape {
+            Jiggle::X11 => (Some(0), Some(60), Some(60), Some(0), Some(140), "full"),
+            Jiggle::Reduced => (None, None, None, Some(6), None, "reduced"),
+        };
+        self.db
+            .execute(
+                "INSERT INTO presence_minute
+                     (minute_start_ms, key_events, pointer_events, injected_events,
+                      active_subslots, cadence_entropy_milli, category_sec,
+                      category_switches, idle_sec, telemetry_tier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
+                params![
+                    minute as i64,
+                    keys,
+                    pointer,
+                    injected,
+                    subslots,
+                    entropy,
+                    serde_json::to_string(&category).unwrap(),
+                    tier,
+                ],
+            )
+            .unwrap();
+    }
+}
+
+/// Project C: Project B's scripted OpenCode prompt loop (a prompt every 90 s,
+/// edits only in the first and last quarter hour) with a mouse jiggler
+/// faking the person at the keyboard for all four hours.
+pub fn seed_project_c_x11(dir: &Path, t0: u64) {
+    seed_jiggled_loop(dir, t0, Jiggle::X11);
+}
+
+/// As [`seed_project_c_x11`], on macOS or Windows.
+pub fn seed_project_c_reduced(dir: &Path, t0: u64) {
+    seed_jiggled_loop(dir, t0, Jiggle::Reduced);
+}
+
+fn seed_jiggled_loop(dir: &Path, t0: u64, shape: Jiggle) {
+    let db = Connection::open(dir.join(traction_daemon::DB_FILE)).unwrap();
+    register_project(&db, PROJECT_C, "jiggle-factory");
+    let mut w = Writer {
+        db: &db,
+        project: PROJECT_C,
+        n: 0,
+    };
+    let category = CategorySec {
+        ide: 60,
+        ..CategorySec::default()
+    };
+    for m in 0..MINUTES {
+        w.jiggled_presence(t0 + m * MIN, shape, category);
+    }
+    for i in 0..MINUTES * MIN / 90_000 {
+        let start = t0 + i * 90_000;
+        let by = |at, kind| Ev::new(start + at, kind).by("opencode", "sess-c");
+        w.event(by(0, "PROMPT_SUBMIT").prompt(112, 0, false));
+        w.event(by(20_000, "TOOL_PRE").tool("bash"));
+        w.event(by(60_000, "TOOL_POST").tool("bash"));
+        let minute = (start - t0) / MIN;
+        if !(15..MINUTES - 15).contains(&minute) {
+            w.event(by(70_000, "FILE_MUTATION").diff(20));
+        }
+        w.event(by(85_000, "TURN_END"));
     }
 }
 

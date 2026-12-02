@@ -4,8 +4,8 @@
 //! reads no clock.
 //!
 //! Rules (colour is the worst one that fires):
-//! - **Red**: `injected_hid_detected` Human Active Time at or above
-//!   `red_injected_share` of the submitted Human Active Time; `late_anchor`
+//! - **Red**: `injected_hid_detected` time at or above `red_injected_share`
+//!   of the submitted time (see [`injected_share`]); `late_anchor`
 //!   windows at or above `red_late_share` of the submitted realtime windows.
 //!   (The deterministic failures are Red before any engine runs; the engine
 //!   also returns Red for one, defensively.) **The injection rule can only
@@ -143,6 +143,33 @@ pub fn injected_runs(slots: &[Slot]) -> Vec<MinuteRun> {
     runs_of(slots, |m| m.injected_hid.then_some(1), 1, false)
 }
 
+/// `(injected seconds, whole seconds)` for the `red_injected_share` rule.
+///
+/// A minute flagged `injected_hid_detected` credits no Human Active Time (the
+/// flag withholds it), so a share of Human Active Time alone could never
+/// fire for a jiggler. Where a slot carries its signed minutes, an injected
+/// minute counts its whole `time_sec` (the time the jiggler vouched for) on
+/// both sides; a slot without minute evidence falls back to its injected
+/// Human Active Time. Signed fields only.
+pub(crate) fn injected_share(slots: &[Slot]) -> (u64, u64) {
+    let (mut injected, mut whole) = (0u64, 0u64);
+    for slot in slots {
+        let flagged: u64 = slot
+            .minute_evidence
+            .iter()
+            .filter(|m| m.injected_hid)
+            .map(|m| u64::from(m.time_sec))
+            .sum();
+        whole += u64::from(slot.human_active_sec) + flagged;
+        injected += if flagged > 0 {
+            flagged
+        } else {
+            u64::from(slot.injected_human_active_sec)
+        };
+    }
+    (injected, whole)
+}
+
 /// `(cloud seconds in offline minutes, all cloud seconds)` of the Project.
 pub fn offline_cloud_seconds(slots: &[Slot]) -> (u64, u64) {
     let mut offline = 0;
@@ -180,12 +207,7 @@ impl HeuristicEngine {
             red.push(failure.clone());
         }
 
-        let human: u64 = input.human_active_sec();
-        let injected: u64 = input
-            .slots
-            .iter()
-            .map(|s| u64::from(s.injected_human_active_sec))
-            .sum();
+        let (injected, human) = injected_share(&input.slots);
         if injected > 0 {
             if at_least(injected, human, c.red_injected_share) {
                 red.push(reasons::INJECTED_HID_DETECTED.to_owned());
@@ -388,6 +410,30 @@ mod tests {
         let (colour, reasons) = verdict_of(&input);
         assert_eq!(colour, TriageColour::Yellow);
         assert_eq!(reasons, ["injected_hid_detected"]);
+    }
+
+    #[test]
+    fn a_jiggled_minute_credits_no_human_time_yet_still_counts_toward_the_share() {
+        // Jiggled minutes hold Agent Compute only (the flag withholds Human
+        // Active Time), so the share is read from the signed minutes.
+        let mut input = green_input();
+        let hid = |i: u64, injected: bool| MinuteEvidence {
+            injected_hid: injected,
+            ..minute(i, 60, Some(1))
+        };
+        // 1800 s of Human Active Time; the share is of 1800 s + injected.
+        // 2 of 22 minutes injected: 120 s of 1920 s is below 10%.
+        let mut minutes: Vec<MinuteEvidence> = (0..20).map(|i| hid(i, false)).collect();
+        minutes.extend([hid(20, true), hid(21, true)]);
+        input.slots[0].minute_evidence = minutes.clone();
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Yellow, "{reasons:?}");
+        assert!(reasons.contains(&"injected_hid_detected".to_owned()));
+        // 4 injected minutes: 240 s of 2040 s is above 10%.
+        minutes.extend([hid(22, true), hid(23, true)]);
+        input.slots[0].minute_evidence = minutes;
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Red, "{reasons:?}");
     }
 
     #[test]

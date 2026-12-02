@@ -14,7 +14,8 @@ use traction_core::{AnomalyPin, PinKind, PinSeverity, rank_pins};
 use crate::config::Heuristic;
 use crate::decision::{Triage, TriageColour, TriageInput, reasons};
 use crate::heuristic::{
-    MinuteRun, at_least, impossible_offline_runs, injected_runs, zero_change_stretches,
+    MinuteRun, at_least, impossible_offline_runs, injected_runs, injected_share,
+    zero_change_stretches,
 };
 
 const MINUTE_MS: u64 = 60_000;
@@ -128,12 +129,7 @@ pub fn build_pins(input: &TriageInput, triage: &Triage, c: &Heuristic) -> Vec<An
 
     // Synthetic HID: one pin per run of injected minutes; severity follows
     // the engine's unchanged Red/Yellow share rule.
-    let human = input.human_active_sec();
-    let injected: u64 = input
-        .slots
-        .iter()
-        .map(|s| u64::from(s.injected_human_active_sec))
-        .sum();
+    let (injected, human) = injected_share(&input.slots);
     let hid_severity = if at_least(injected, human, c.red_injected_share) {
         PinSeverity::Red
     } else {

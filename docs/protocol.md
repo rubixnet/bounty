@@ -553,7 +553,7 @@ An Anomaly Pin (`traction-core::audit::AnomalyPin`, canonical lower-snake JSON):
 | `chain_failure` | verification failure code (`anchor_missing`, `anchor_mismatch`, `rows_mismatch`, `tip_mismatch`, ...) | red | the failure (the only pin; Red before any engine runs) |
 | `redacted_share` | `% redacted` (user Redactions only; Expired Frames counted apart) at or above `[heuristic] redacted_yellow_pct` | yellow, never red | submission |
 | `impossible_offline_cloud_session` | server `offline_buffered` AND signed `agent_cloud_sec > 0` | yellow when the Project's offline share of `agent_cloud_sec` is at or above `impossible_offline_share`, else info; never red | run of minutes (magnitude: cloud seconds) |
-| `synthetic_hid` | signed `injected_hid_detected` minutes | red or yellow by the unchanged `red_injected_share` rule | run of minutes |
+| `synthetic_hid` | signed `injected_hid_detected` minutes | red or yellow by `red_injected_share` of the injected minutes' signed time (an injected minute credits no Human Active Time, so its whole `human + agent` time counts) | run of minutes |
 | `zero_change_stretch` | signed `file_mutations`, `commits_human`, `commits_agent` vs `human_active_sec`, `agent_compute_sec` | yellow | stretch of at least `zero_change_stretch_minutes` (magnitude: minutes) |
 | `engine_reason` | a colour-changing reason with no stretch of its own: `clock_skew`, `key_discontinuity`, `late_anchor`, `frame_timing_mismatch` (info below its share), `multi_device_overlap`, `self_built`, `low_credit_ratio`, `unanchored_tail`, `offline_buffered`, and Jev `jev_*` / `frame_skip_share` / `engine_error` codes | by the engine's colour for it | submission |
 
