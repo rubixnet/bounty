@@ -36,8 +36,13 @@ jobs:
       - name: Test
         if: runner.os != 'Linux'
         run: cargo test --workspace --no-fail-fast
+      # TRACTION_REQUIRE_X11=1: the attack 2 jiggler test (real xdotool under
+      # the real Presence Sensor) fails here instead of skipping if the X
+      # server or xdotool is missing, so it can never be skipped silently.
       - name: Test (under Xvfb)
         if: runner.os == 'Linux'
+        env:
+          TRACTION_REQUIRE_X11: "1"
         run: xvfb-run -a cargo test --workspace --no-fail-fast
       # macOS has no prompt-free injection signal: the injection test skips
       # loudly. Surface that in the job summary so it is never silent.
@@ -46,6 +51,16 @@ jobs:
         run: |
           cargo test -p traction-daemon --test presence --no-fail-fast -- --nocapture macos_injection | tee presence-skip.log
           grep 'SKIPPED (macOS injection)' presence-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
+      # Red-team attack 2: no real jiggler can be driven on macOS or Windows
+      # without a permission prompt, so that part reports a reason-coded skip.
+      # Surface it in the job summary; the reduced-tier signals are asserted
+      # by the other attack 2 test in the same file.
+      - name: Report skipped attack 2 real jiggler (macOS, Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p traction-daemon --test redteam_attack2 --no-fail-fast -- --nocapture | tee attack2-skip.log
+          grep 'SKIPPED (attack 2 real jiggler' attack2-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Step 4 deviation 1 (docs/adr/0006): the Postgres-backed `traction-server`
   # tests run on Linux only, against a real Postgres 17 service container.
