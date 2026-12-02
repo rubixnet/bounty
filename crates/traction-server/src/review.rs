@@ -247,7 +247,12 @@ pub async fn redirect_to_slash() -> Response {
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
-    let mut response = body.into_response();
+    asset_response(content_type, body.into_response())
+}
+
+/// Content type and the page security headers shared by every `/review/`
+/// response, static or server-rendered.
+pub(crate) fn asset_response(content_type: &'static str, mut response: Response) -> Response {
     let h = response.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     // Self-contained: nothing is loaded from anywhere else, and no inline or

@@ -111,7 +111,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/review/me", get(review::me))
         .route("/v1/review/logout", post(review::logout))
         .route("/v1/review/submissions", get(review_api::list))
+        .route("/review/submissions/{id}", get(review_api::page))
         .route("/v1/review/submissions/{id}", get(review_api::report))
+        .route("/v1/review/submissions/{id}/view", get(review_api::view))
         .route(
             "/v1/review/submissions/{id}/timeline",
             get(review_api::timeline),

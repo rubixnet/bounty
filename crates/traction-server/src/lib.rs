@@ -22,6 +22,7 @@ pub mod config;
 pub mod decision;
 pub mod error;
 pub mod fanout;
+pub mod flamegraph;
 pub mod frame_schedule;
 pub mod github;
 pub mod github_api;

@@ -34,7 +34,8 @@ use traction_core::{ArchiveLimits, frame_hash_hex, open_bundle};
 use crate::app::AppState;
 use crate::decision::TriageInput;
 use crate::error::ApiError;
-use crate::review::session_viewer;
+use crate::flamegraph::{FrameStamp, build_series, ranked_pins, review_page};
+use crate::review::{asset_response, session_viewer};
 use crate::views::{MAX_TIMELINE_SPAN_MS, timeline_json};
 
 /// The Verdict state of every submission until the Verdict log (ticket 11).
@@ -196,8 +197,12 @@ pub async fn report(
 ) -> Result<Json<Value>, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
+    report_json(&bundle_id, s).map(Json)
+}
+
+fn report_json(bundle_id: &str, s: Submission) -> Result<Value, ApiError> {
     let input = input_of(s.input)?;
-    Ok(Json(json!({
+    Ok(json!({
         "bundle_id": bundle_id,
         "project_id": s.project_id,
         "completed_at_ms": s.completed_at_ms,
@@ -211,7 +216,7 @@ pub async fn report(
         "flags": s.flags,
         "verification": input.verification,
         "verdict_state": UNREVIEWED,
-    })))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -229,26 +234,36 @@ pub async fn timeline(
 ) -> Result<Json<Value>, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
-    let (from, to) = match (range.from_ms, range.to_ms) {
+    timeline_of(&state, &s, range.from_ms, range.to_ms)
+        .await
+        .map(Json)
+}
+
+/// The submission's timeline over `from_ms..to_ms`, each end defaulting to
+/// the submission's own span (capped at the timeline's maximum).
+async fn timeline_of(
+    state: &AppState,
+    s: &Submission,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+) -> Result<Value, ApiError> {
+    let (from, to) = match (from_ms, to_ms) {
         (Some(from), Some(to)) => (from, to),
         _ => {
-            let input = input_of(s.input)?;
+            let input = input_of(s.input.clone())?;
             let minutes = input
                 .slots
                 .iter()
                 .flat_map(|slot| &slot.minute_evidence)
                 .map(|m| m.minute_start_ms);
-            let from = range.from_ms.or_else(|| minutes.clone().min()).unwrap_or(0);
-            let to = range
-                .to_ms
+            let from = from_ms.or_else(|| minutes.clone().min()).unwrap_or(0);
+            let to = to_ms
                 .or_else(|| minutes.max().map(|last| last + 60_000))
                 .unwrap_or(from + 60_000);
             (from, to.min(from.saturating_add(MAX_TIMELINE_SPAN_MS)))
         }
     };
-    timeline_json(&state, &s.user_id, &s.project_id, from, to)
-        .await
-        .map(Json)
+    timeline_json(state, &s.user_id, &s.project_id, from, to).await
 }
 
 #[derive(sqlx::FromRow)]
@@ -276,15 +291,22 @@ pub async fn frames(
 ) -> Result<Json<Value>, ApiError> {
     session_viewer(&state, &headers).await?;
     submission(&state, &bundle_id).await?;
-    let rows: Vec<FrameRow> = sqlx::query_as(
+    let rows = frame_rows(&state, &bundle_id).await?;
+    Ok(Json(json!({ "frames": frame_index(rows) })))
+}
+
+async fn frame_rows(state: &AppState, bundle_id: &str) -> Result<Vec<FrameRow>, ApiError> {
+    Ok(sqlx::query_as(
         "SELECT frame_id, frame_hash, captured_at_ms, trigger, state FROM submission_frames
          WHERE bundle_id = $1 ORDER BY captured_at_ms, frame_id",
     )
-    .bind(&bundle_id)
+    .bind(bundle_id)
     .fetch_all(&state.pool)
-    .await?;
-    let frames: Vec<Value> = rows
-        .into_iter()
+    .await?)
+}
+
+fn frame_index(rows: Vec<FrameRow>) -> Vec<Value> {
+    rows.into_iter()
         .map(|f| {
             json!({
                 "frame_id": f.frame_id,
@@ -295,8 +317,54 @@ pub async fn frames(
                 "state": f.state,
             })
         })
+        .collect()
+}
+
+/// `GET /v1/review/submissions/{id}/view`: everything the flamegraph page
+/// draws in one response: the report, the four tracks' per-minute series
+/// with the Session Audit Strip, and the Frame index.
+pub async fn view(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    session_viewer(&state, &headers).await?;
+    let s = submission(&state, &bundle_id).await?;
+    let timeline = timeline_of(&state, &s, None, None).await?;
+    let rows = frame_rows(&state, &bundle_id).await?;
+    let stamps: Vec<FrameStamp> = rows
+        .iter()
+        .filter_map(|f| {
+            Some(FrameStamp {
+                frame_id: f.frame_id.clone(),
+                captured_at_ms: u64::try_from(f.captured_at_ms).ok()?,
+            })
+        })
         .collect();
-    Ok(Json(json!({ "frames": frames })))
+    let series = build_series(&timeline, &stamps);
+    let report = report_json(&bundle_id, s)?;
+    Ok(Json(json!({
+        "report": report,
+        "series": series,
+        "frames": frame_index(rows),
+    })))
+}
+
+/// `GET /review/submissions/{id}`: the server-rendered review page. The
+/// ranked Anomaly Pins are in the markup, so they are on screen on first
+/// load with no script and no interaction.
+pub async fn page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Response, ApiError> {
+    session_viewer(&state, &headers).await?;
+    let s = submission(&state, &bundle_id).await?;
+    let html = review_page(&bundle_id, &s.colour, &s.reasons, &ranked_pins(&s.pins));
+    Ok(asset_response(
+        "text/html; charset=utf-8",
+        html.into_response(),
+    ))
 }
 
 fn unverified() -> Response {

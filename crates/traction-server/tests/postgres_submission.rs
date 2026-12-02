@@ -2029,3 +2029,133 @@ async fn an_expired_frame_is_a_badge_not_pixels() {
     let v: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(v["state"], "EXPIRED");
 }
+
+// ---- Step 5b, ticket 10: the review page's first paint and view data -----
+
+async fn page_get(rig: &Rig, id: &str, cookie: &[(&'static str, String)]) -> Reply {
+    http(
+        "GET",
+        format!("{}/review/submissions/{id}", rig.server.base),
+        None,
+        cookie.to_vec(),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_review_page_has_its_top_pin_in_the_first_paint_markup() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = stretch_chain(key);
+    rig.anchor(&token, &chain, 0..40, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 40, None)).await;
+    let a = audit(&rig, &id).await;
+    let top = &a.pins[0];
+    assert_eq!(top["minutes"], 49);
+
+    // Gated: anonymous and a device bearer token are refused.
+    assert_eq!(page_get(&rig, &id, &[]).await.status, 401);
+    let (_, device_token, _) = rig.paired(2).await;
+    let device = http(
+        "GET",
+        format!("{}/review/submissions/{id}", rig.server.base),
+        Some(device_token),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(device.status, 401);
+
+    let cookie = reviewer_cookie(&rig).await;
+    let page = page_get(&rig, &id, &cookie).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    // No script ran: the ranked pin list is already markup, top pin first.
+    let first = page
+        .body
+        .find("<li class=\"pin pin-yellow\"")
+        .expect("top pin");
+    let first_end = page.body[first..].find("</li>").unwrap();
+    let li = &page.body[first..first + first_end];
+    assert!(li.contains("zero_change_stretch"), "{li}");
+    assert!(li.contains("49 min"), "{li}");
+    assert!(
+        li.contains(&format!("data-start-ms=\"{}\"", top["start_ms"])),
+        "{li}"
+    );
+    assert!(
+        li.contains(&format!("data-end-ms=\"{}\"", top["end_ms"])),
+        "{li}"
+    );
+    assert_eq!(page.body.matches("<li class=\"pin ").count(), a.pins.len());
+    assert!(page.body.contains("<code>zero_change_stretch</code>"));
+    assert!(page.body.contains("/review/app.js"));
+    // No external load and no inline script in the rendered page either.
+    for banned in ["http://", "https://", "<script>", "onclick=", "javascript:"] {
+        assert!(!page.body.contains(banned), "page contains {banned}");
+    }
+    for canary in ["/home/u/demo", "~/demo", "os_username"] {
+        assert!(!page.body.contains(canary));
+    }
+
+    // The change track reads the signed `file_mutations` of each minute.
+    let view = review_get(&rig, &format!("/submissions/{id}/view"), &cookie).await;
+    let view: Value = serde_json::from_str(&view.body).unwrap();
+    let rows = view["series"]["minutes"].as_array().unwrap();
+    assert_eq!(rows.len(), 80);
+    assert_eq!(rows[30]["file_mutations"], 1);
+    assert_eq!(rows[0]["file_mutations"], 0);
+
+    // A clean submission shows no pin and says so.
+    let rig2 = rig_with(&url, None).await;
+    let (key, token, _) = rig2.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig2.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let clean = submit(&rig2, &token, &bundle_bytes(&chain, 4, None)).await;
+    let cookie = reviewer_cookie(&rig2).await;
+    let page = page_get(&rig2, &clean, &cookie).await;
+    assert_eq!(page.status, 200);
+    assert!(!page.body.contains("pin-list"));
+    assert!(page.body.contains("No Anomaly Pins"));
+    assert_eq!(page_get(&rig2, "nope", &cookie).await.status, 404);
+}
+
+#[tokio::test]
+async fn the_view_carries_series_strip_and_frames_with_unsigned_labelled() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (id, shots) = framed_submission(&rig, &[1]).await;
+    let path = format!("/submissions/{id}/view");
+    assert_eq!(review_get(&rig, &path, &[]).await.status, 401);
+    let (_, device_token, _) = rig.paired(2).await;
+    let device = http(
+        "GET",
+        format!("{}/v1/review{path}", rig.server.base),
+        Some(device_token),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(device.status, 401);
+
+    let cookie = reviewer_cookie(&rig).await;
+    let reply = review_get(&rig, &path, &cookie).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let v: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(v["report"]["colour"], "green");
+    let series = &v["series"];
+    assert_eq!(series["unsigned_label"], "unsigned");
+    let rows = series["minutes"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    assert!(rows.iter().all(|r| r["human_sec"].as_i64().unwrap() <= 60));
+    assert!(rows.iter().all(|r| r["unsigned"]["label"] == "unsigned"));
+    assert!(rows.iter().all(|r| r["frame_id"].is_string()));
+    assert!(series["strip"]["telemetry_tier"].is_string());
+    let frames = v["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), shots.len());
+    assert_eq!(frames[1]["badge"], "REDACTED_BY_USER");
+    for canary in ["/home/u/demo", "~/demo", "os_username"] {
+        assert!(!reply.body.contains(canary), "view leaks {canary}");
+    }
+}

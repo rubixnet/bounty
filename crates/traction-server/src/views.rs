@@ -242,6 +242,9 @@ struct BucketDetail {
     struggle_credit_sec: i64,
     late_anchor: bool,
     offline_buffered: bool,
+    axis_friction: i64,
+    file_mutations: Option<i64>,
+    agent_cloud_sec: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -255,6 +258,8 @@ struct RollupDetail {
     share_ai_desktop: i64,
     share_other: i64,
     switch_rate_milli: i64,
+    mean_cadence_entropy_milli: Option<i64>,
+    injected_ratio_milli: Option<i64>,
     telemetry_tier: String,
 }
 
@@ -349,7 +354,8 @@ pub async fn timeline_json(
         "SELECT project_id, device_id, minute_start_ms, agent_compute_sec, idle_autonomous_sec,
                 human_active_sec, permission_wait_ms, commits_human, commits_agent,
                 injected_hid_detected, auto_approver_suspected, telemetry_tier, tier_limited,
-                verified_struggle, struggle_credit_sec, late_anchor, offline_buffered
+                verified_struggle, struggle_credit_sec, late_anchor, offline_buffered,
+                axis_friction, file_mutations, agent_cloud_sec
          FROM work_buckets
          WHERE user_id = $1 AND project_id = ANY($2) AND minute_start_ms >= $3 AND minute_start_ms < $4
          ORDER BY minute_start_ms, device_id",
@@ -386,7 +392,8 @@ pub async fn timeline_json(
     .await?;
     let rollups: Vec<RollupDetail> = sqlx::query_as(
         "SELECT device_id, window_start_ms, minutes_observed, share_ide, share_terminal,
-                share_browser, share_ai_desktop, share_other, switch_rate_milli, telemetry_tier
+                share_browser, share_ai_desktop, share_other, switch_rate_milli,
+                mean_cadence_entropy_milli, injected_ratio_milli, telemetry_tier
          FROM activity_rollups
          WHERE user_id = $1 AND window_start_ms >= $2 AND window_start_ms < $3
          ORDER BY window_start_ms, device_id",
@@ -430,6 +437,9 @@ pub async fn timeline_json(
             "verified_struggle": b.verified_struggle,
             "late_anchor": b.late_anchor,
             "offline_buffered": b.offline_buffered,
+            "axis_friction": b.axis_friction,
+            "file_mutations": b.file_mutations,
+            "agent_cloud_sec": b.agent_cloud_sec,
         }));
     }
     for m in marks {
@@ -471,6 +481,8 @@ pub async fn timeline_json(
                 "ai_desktop": r.share_ai_desktop, "other": r.share_other,
             },
             "switch_rate_milli": r.switch_rate_milli,
+            "mean_cadence_entropy_milli": r.mean_cadence_entropy_milli,
+            "injected_ratio_milli": r.injected_ratio_milli,
             "telemetry_tier": r.telemetry_tier,
         });
         for minute in [r.window_start_ms, r.window_start_ms + 60_000] {
