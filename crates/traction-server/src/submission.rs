@@ -52,8 +52,8 @@ use traction_core::{
 use crate::app::{AppState, Device, authenticate};
 use crate::blob::BlobError;
 use crate::decision::{
-    AnchorFlags, FrameTiming, ReviewContext, SLOT_MS, Slot, TriageInput, VerificationSummary,
-    decide,
+    AnchorFlags, FrameTiming, MinuteEvidence, ReviewContext, SLOT_MS, Slot, TriageInput,
+    VerificationSummary, decide,
 };
 use crate::error::ApiError;
 use crate::merge::{ShareRow, merge_rows};
@@ -470,6 +470,17 @@ pub async fn evaluate(
 
     // 6. 15-minute slots: buckets (merged figures), unsigned marks, commits
     //    and rollups.
+    let offline_minutes: std::collections::HashSet<u64> = sqlx::query_scalar::<_, i64>(
+        "SELECT minute_start_ms FROM work_buckets
+         WHERE device_id = $1 AND project_id = $2 AND offline_buffered",
+    )
+    .bind(&device.id)
+    .bind(project_id)
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .filter_map(|m| u64::try_from(m).ok())
+    .collect();
     let mut slots: BTreeMap<u64, Slot> = BTreeMap::new();
     let slot_of = |ms: u64| ms / SLOT_MS * SLOT_MS;
     for b in &bundle.project_rows.work_buckets {
@@ -494,6 +505,17 @@ pub async fn evaluate(
         }
         slot.commits_human += b.commits_human;
         slot.commits_agent += b.commits_agent;
+        // Signed evidence only: absent (`traction-rules/1`) stays absent.
+        slot.minute_evidence.push(MinuteEvidence {
+            minute_start_ms: b.minute_start_ms,
+            time_sec: b.human_active_sec.saturating_add(b.agent_compute_sec),
+            change_count: b.file_mutations.map(|f| {
+                f.saturating_add(b.commits_human)
+                    .saturating_add(b.commits_agent)
+            }),
+            agent_cloud_sec: b.agent_cloud_sec,
+            offline_buffered: offline_minutes.contains(&b.minute_start_ms),
+        });
     }
     let marks: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT minute_start_ms, mutations_manual, mutations_harness, turns_started,

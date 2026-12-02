@@ -33,7 +33,19 @@ pub mod reasons {
     pub const KEY_DISCONTINUITY: &str = "key_discontinuity";
     pub const SELF_BUILT: &str = "self_built";
     pub const MULTI_DEVICE_OVERLAP: &str = "multi_device_overlap";
-    pub const LONG_RUN_WITHOUT_MARKS: &str = "long_run_without_marks";
+    /// Yellow (heuristic/2): a Zero-Change Stretch of at least
+    /// `[heuristic] zero_change_stretch_minutes`, from signed fields only.
+    pub const ZERO_CHANGE_STRETCH: &str = "zero_change_stretch";
+    /// Yellow (heuristic/2): `agent_cloud_sec` in `offline_buffered` minutes
+    /// at or above `[heuristic] impossible_offline_share`; never Red alone.
+    pub const IMPOSSIBLE_OFFLINE_CLOUD_SESSION: &str = "impossible_offline_cloud_session";
+    /// Yellow (heuristic/2): user-redacted Frames at or above
+    /// `[heuristic] redacted_yellow_pct`; never Red. Expired Frames are
+    /// counted apart.
+    pub const REDACTED_SHARE: &str = "redacted_share";
+    /// Reviewer flag only (a later `sync` found the Linked Repo no longer
+    /// public); never changes the colour.
+    pub const REPO_VISIBILITY_CHANGED: &str = "repo_visibility_changed";
     pub const LOW_CREDIT_RATIO: &str = "low_credit_ratio";
     pub const UNANCHORED_TAIL: &str = "unanchored_tail";
     /// Informational only: never changes the colour (Q32).
@@ -145,19 +157,27 @@ pub struct Slot {
     /// Activity Rollup windows in the slot.
     pub rollup_windows: u32,
     pub switch_rate_milli_sum: u64,
+    /// The signed per-minute evidence of the slot's Work Buckets (heuristic/2
+    /// reads these, never the unsigned marks).
+    #[serde(default)]
+    pub minute_evidence: Vec<MinuteEvidence>,
 }
 
-impl Slot {
-    /// Whether the unsigned marks and commits show any work at all.
-    pub fn has_marks(&self) -> bool {
-        self.mutations_manual
-            + self.mutations_harness
-            + self.turns_started
-            + self.commits_human
-            + self.commits_agent
-            + self.commit_oids
-            > 0
-    }
+/// One Project minute, from signed Work Bucket fields plus the server's own
+/// `offline_buffered` tag. Anonymized: a timestamp and counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinuteEvidence {
+    pub minute_start_ms: u64,
+    /// `human_active_sec + agent_compute_sec`.
+    pub time_sec: u32,
+    /// `file_mutations + commits_human + commits_agent`; `None` where the
+    /// row's Ruleset carries no change evidence (`traction-rules/1`), which
+    /// means "no evidence", never zero.
+    pub change_count: Option<u32>,
+    /// Signed `agent_cloud_sec`; `None` as above.
+    pub agent_cloud_sec: Option<u32>,
+    /// The server tagged the minute's window `offline_buffered`.
+    pub offline_buffered: bool,
 }
 
 /// What the deterministic verification found.
@@ -365,6 +385,27 @@ mod tests {
 
     #[test]
     fn the_serialized_input_names_no_user_path_username_or_project() {
+        let mut populated = input(None);
+        populated.slots.push(Slot {
+            slot_start_ms: 0,
+            minutes: 1,
+            minute_evidence: vec![MinuteEvidence {
+                minute_start_ms: 60_000,
+                time_sec: 40,
+                change_count: Some(0),
+                agent_cloud_sec: Some(10),
+                offline_buffered: true,
+            }],
+            ..Slot::default()
+        });
+        for text in [
+            serde_json::to_string(&input(None)).unwrap(),
+            serde_json::to_string(&populated).unwrap(),
+        ] {
+            for forbidden in ["user", "path", "name", "project", "root"] {
+                assert!(!text.contains(forbidden), "{forbidden} in {text}");
+            }
+        }
         let text = serde_json::to_string(&input(None)).unwrap();
         for forbidden in ["user", "path", "name", "project", "root"] {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");

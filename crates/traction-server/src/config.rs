@@ -157,9 +157,16 @@ pub struct Heuristic {
     pub multi_device_overlap_share: f64,
     /// Yellow: Credited Time at or below this share of Human Active Time.
     pub yellow_credit_ratio: f64,
-    /// Yellow: this many minutes of consecutive busy 15-minute slots with no
-    /// mutation, commit or turn in the Timeline Marks.
-    pub long_run_minutes: u32,
+    /// Yellow: a Zero-Change Stretch of at least this many consecutive
+    /// minutes (Logged time with no signed change evidence).
+    pub zero_change_stretch_minutes: u32,
+    /// Yellow (never Red): user-redacted Frames at or above this percent
+    /// (0-100) of the Frames. Expired Frames are counted apart.
+    pub redacted_yellow_pct: f64,
+    /// Yellow (never Red alone): the share of the Project's `agent_cloud_sec`
+    /// that fell in `offline_buffered` minutes, at or above which the
+    /// Impossible Offline Cloud Session fires.
+    pub impossible_offline_share: f64,
     /// Yellow: scheduled Frames with a `frame_timing_mismatch` at or above
     /// this share of the scheduled Frames that name a Capture Nonce (never
     /// Red on its own; below it the code is informational).
@@ -173,9 +180,44 @@ impl Default for Heuristic {
             red_late_share: 0.05,
             multi_device_overlap_share: 0.10,
             yellow_credit_ratio: 0.15,
-            long_run_minutes: 90,
+            zero_change_stretch_minutes: 30,
+            redacted_yellow_pct: 25.0,
+            impossible_offline_share: 0.10,
             frame_timing_mismatch_share: 0.10,
         }
+    }
+}
+
+impl Heuristic {
+    pub fn validate(&self) -> Result<(), String> {
+        let unit = |v: f64| (0.0..=1.0).contains(&v);
+        for (name, v) in [
+            ("red_injected_share", self.red_injected_share),
+            ("red_late_share", self.red_late_share),
+            (
+                "multi_device_overlap_share",
+                self.multi_device_overlap_share,
+            ),
+            ("yellow_credit_ratio", self.yellow_credit_ratio),
+            (
+                "frame_timing_mismatch_share",
+                self.frame_timing_mismatch_share,
+            ),
+        ] {
+            if !unit(v) {
+                return Err(format!("`heuristic.{name}` must be in 0..=1"));
+            }
+        }
+        if self.zero_change_stretch_minutes == 0 {
+            return Err("`heuristic.zero_change_stretch_minutes` must be positive".into());
+        }
+        if !(self.redacted_yellow_pct > 0.0 && self.redacted_yellow_pct <= 100.0) {
+            return Err("`heuristic.redacted_yellow_pct` must be in (0, 100]".into());
+        }
+        if !(self.impossible_offline_share > 0.0 && self.impossible_offline_share <= 1.0) {
+            return Err("`heuristic.impossible_offline_share` must be in (0, 1]".into());
+        }
+        Ok(())
     }
 }
 
@@ -595,9 +637,11 @@ impl Config {
             jev.extend(user);
             table.insert("jev".into(), toml::Value::Table(jev));
         }
-        table
+        let config: Self = table
             .try_into()
-            .map_err(|e: toml::de::Error| ConfigError::Parse(e.message().to_owned()))
+            .map_err(|e: toml::de::Error| ConfigError::Parse(e.message().to_owned()))?;
+        config.heuristic.validate().map_err(ConfigError::Parse)?;
+        Ok(config)
     }
 
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
@@ -742,15 +786,44 @@ mod tests {
         );
         assert_eq!(h.multi_device_overlap_share, 0.10);
         assert_eq!(h.yellow_credit_ratio, 0.15);
-        assert_eq!(h.long_run_minutes, 90);
+        assert_eq!(h.zero_change_stretch_minutes, 30);
+        assert_eq!(h.redacted_yellow_pct, 25.0);
+        assert_eq!(h.impossible_offline_share, 0.10);
+    }
+
+    #[test]
+    fn heuristic_2_thresholds_are_validated_and_the_retired_key_is_refused() {
+        let tuned = Config::parse(
+            "[heuristic]\nzero_change_stretch_minutes = 45\nredacted_yellow_pct = 40\n\
+             impossible_offline_share = 0.2\n",
+        )
+        .unwrap();
+        assert_eq!(tuned.heuristic.zero_change_stretch_minutes, 45);
+        assert_eq!(tuned.heuristic.redacted_yellow_pct, 40.0);
+        assert_eq!(tuned.heuristic.impossible_offline_share, 0.2);
+        for bad in [
+            "zero_change_stretch_minutes = 0",
+            "redacted_yellow_pct = 0",
+            "redacted_yellow_pct = 101",
+            "impossible_offline_share = 0",
+            "impossible_offline_share = 1.5",
+            "red_late_share = 2",
+            "long_run_minutes = 90",
+        ] {
+            assert!(
+                Config::parse(&format!("[heuristic]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
     fn heuristic_thresholds_are_tunable_and_blob_secrets_are_never_inline() {
         let tuned =
-            Config::parse("[heuristic]\nred_late_share = 0.02\nlong_run_minutes = 45\n").unwrap();
+            Config::parse("[heuristic]\nred_late_share = 0.02\nzero_change_stretch_minutes = 45\n")
+                .unwrap();
         assert_eq!(tuned.heuristic.red_late_share, 0.02);
-        assert_eq!(tuned.heuristic.long_run_minutes, 45);
+        assert_eq!(tuned.heuristic.zero_change_stretch_minutes, 45);
         for text in [
             "[blob]\nr2_secret_access_key = \"x\"\n",
             "[blob]\nlocal_hmac_key_token = \"x\"\n",
