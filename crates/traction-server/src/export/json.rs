@@ -20,24 +20,60 @@ impl JsonAuditExporter {
         serde_json::to_string_pretty(record).map_err(|e| ExportError::Terminal(e.to_string()))
     }
 
-    fn write(&self, record: &ExportRecord) -> Result<(), ExportError> {
-        // The bundle id names the file; refuse anything that could climb out.
-        let id = &record.bundle_id;
-        let safe = !id.is_empty()
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if !safe {
-            return Err(ExportError::Terminal(
-                "bundle id is not a safe file name".into(),
-            ));
+    /// Removes a submission's file once its latest Verdict is no longer
+    /// exportable (a `flag` after an `approve`). A missing file is fine.
+    pub fn retract(&self, bundle_id: &str) -> Result<(), ExportError> {
+        check_id(bundle_id)?;
+        match std::fs::remove_file(self.dir.join(format!("{bundle_id}.json"))) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ExportError::Retryable(e.to_string())),
         }
+    }
+
+    fn write(&self, record: &ExportRecord) -> Result<(), ExportError> {
+        let id = &record.bundle_id;
+        check_id(id)?;
         let body = Self::document(record)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| ExportError::Retryable(e.to_string()))?;
         let target = self.dir.join(format!("{id}.json"));
-        let temp = self.dir.join(format!(".{id}.json.tmp"));
-        std::fs::write(&temp, body).map_err(|e| ExportError::Retryable(e.to_string()))?;
-        std::fs::rename(&temp, &target).map_err(|e| ExportError::Retryable(e.to_string()))
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).expect("the OS random source is available");
+        let suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let temp = self.dir.join(format!(".{id}.json.{suffix}.tmp"));
+        let retry = |e: std::io::Error| ExportError::Retryable(e.to_string());
+        let written = (|| {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &target)
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(retry(e));
+        }
+        // Make the rename durable too; best effort (not supported on Windows).
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+/// The bundle id names the file; refuse anything that could climb out.
+fn check_id(id: &str) -> Result<(), ExportError> {
+    let safe = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if safe {
+        Ok(())
+    } else {
+        Err(ExportError::Terminal(
+            "bundle id is not a safe file name".into(),
+        ))
     }
 }
 

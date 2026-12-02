@@ -683,3 +683,39 @@ async fn files_are_written_for_the_latest_approve_or_deflate_only_and_stay_idemp
     assert_eq!(std::fs::read_to_string(&file).unwrap(), get);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn a_later_flag_removes_the_stale_file_and_a_new_approve_brings_it_back() {
+    let Some(url) = database_url() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config("rev", &["rev"]);
+    cfg.export.dir = Some(dir.path().to_string_lossy().into_owned());
+    let server = start(&url, cfg, None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    let file = dir.path().join("b1.json");
+
+    let approve = approve();
+    assert_eq!(
+        post(&server, &browser, &bundle, approve.clone(), true)
+            .await
+            .status,
+        201
+    );
+    assert!(file.exists());
+
+    let flag = json!({ "kind": "flag", "reasons": ["synthetic_input"] });
+    assert_eq!(
+        post(&server, &browser, &bundle, flag, true).await.status,
+        201
+    );
+    assert!(!file.exists());
+
+    assert_eq!(
+        post(&server, &browser, &bundle, approve, true).await.status,
+        201
+    );
+    let exported: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(exported["verdict"]["kind"], "approve");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

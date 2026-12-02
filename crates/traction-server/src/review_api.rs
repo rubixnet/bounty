@@ -389,10 +389,17 @@ async fn run_exports(state: &AppState, bundle_id: &str) {
             return;
         }
     };
+    let exporter = JsonAuditExporter::new(dir);
     if !record.exportable() {
+        // A later `flag` supersedes an earlier approve/deflate: drop the file.
+        if let Err(error) = exporter.retract(bundle_id) {
+            eprintln!(
+                "traction-server: {} retract failed: {error}",
+                exporter.name()
+            );
+        }
         return;
     }
-    let exporter = JsonAuditExporter::new(dir);
     if let Err(error) = exporter.export(&record).await {
         eprintln!(
             "traction-server: {} export failed: {error}",
