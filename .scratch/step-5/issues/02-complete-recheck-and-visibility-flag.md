@@ -21,3 +21,5 @@ Acceptance criteria:
 **Verification:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` (Postgres tests need `TRACTION_TEST_DATABASE_URL` + `TRACTION_REQUIRE_DB=1`, Linux CI only per ADR 0006). TDD, red first. No mocks of core mechanics; only external services (GitHub, Jev, Airtable) may be local test HTTP servers. No raw content in any payload, table, report or UI.
 
 ## Comments
+
+- Done: `complete` always re-checks live (`ensure_submittable_live`); `repo_not_public` (422) leaves the bundle `pending`; any failed live check is `503 github_unavailable` with `Retry-After` (rate-limit reset, else 30 s). Migration 0007 adds `bundles.repo_visibility_changed_at_ms`; any private answer (sync, or a start/complete check) stamps the user's submitted bundles of the Project and its aliases, nothing else changes. Test rigs that complete a bundle now run a fake GitHub. Tests in `postgres_submission.rs`.

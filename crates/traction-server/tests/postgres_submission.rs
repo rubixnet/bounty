@@ -12,6 +12,7 @@ mod typesafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::github::{self as gh, FakeGithub};
 use common::*;
 use serde_json::Value;
 use traction_core::archive::{ArchiveFile, compress, header, tar, zstd_rle_bomb};
@@ -40,7 +41,10 @@ fn user_clock(ms: Arc<AtomicU64>) -> traction_server::app::Clock {
 struct Rig {
     server: TestServer,
     now: Arc<AtomicU64>,
+    /// The recorded GitHub the server's eligibility re-check talks to.
+    fake: FakeGithub,
     _blobs: tempfile::TempDir,
+    _app_key: tempfile::TempDir,
 }
 
 async fn rig_with(url: &str, engine: Option<Arc<dyn DecisionEngine>>) -> Rig {
@@ -48,11 +52,21 @@ async fn rig_with(url: &str, engine: Option<Arc<dyn DecisionEngine>>) -> Rig {
     let blobs = tempfile::tempdir().unwrap();
     let mut config = config_trusting_ci();
     config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
+    let fake = gh::start().await;
+    let app_key = tempfile::tempdir().unwrap();
+    let key_path = app_key.path().join("app.pem");
+    std::fs::write(&key_path, gh::APP_KEY_PEM).unwrap();
+    config.github.api_base_url = fake.base.clone();
+    config.github.app_id = gh::APP_ID.into();
+    config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
+    config.github.per_page = 2;
     let server = start_with_engine(url, config, Some(user_clock(Arc::clone(&now))), engine).await;
     Rig {
         server,
         now,
+        fake,
         _blobs: blobs,
+        _app_key: app_key,
     }
 }
 
@@ -709,6 +723,13 @@ async fn the_r2_store_round_trips_a_bundle_through_minio_and_delete_me_removes_i
     config.blob.r2_region = "us-east-1".into();
     config.blob.r2_access_key_id_env = "TRACTION_TEST_MINIO_ACCESS_KEY".into();
     config.blob.r2_secret_access_key_env = "TRACTION_TEST_MINIO_SECRET_KEY".into();
+    let fake = gh::start().await;
+    let app_key = tempfile::tempdir().unwrap();
+    let key_path = app_key.path().join("app.pem");
+    std::fs::write(&key_path, gh::APP_KEY_PEM).unwrap();
+    config.github.api_base_url = fake.base.clone();
+    config.github.app_id = gh::APP_ID.into();
+    config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
     // The real clock: MinIO checks the presigned timestamp against its own.
     let server = start(&url, config, None).await;
     let (token, device_id) = pair(&server, &device_key(1), None).await;
@@ -716,7 +737,9 @@ async fn the_r2_store_round_trips_a_bundle_through_minio_and_delete_me_removes_i
     let rig = Rig {
         server,
         now: Arc::new(AtomicU64::new(0)),
+        fake,
         _blobs: tempfile::tempdir().unwrap(),
+        _app_key: app_key,
     };
 
     // A bundle that is not a bundle still travels the whole R2 path and is
@@ -1125,4 +1148,155 @@ async fn verified_frames_reach_jev_with_the_danger_zone_header_and_none_on_red()
         before,
         "nothing sent for a failed bundle"
     );
+}
+
+// ---- Submission Eligibility at complete and after (ADR 0002, 5a-1) ---------
+
+/// Start and upload, without completing; returns the bundle id.
+async fn upload(rig: &Rig, token: &str, bytes: &[u8]) -> String {
+    rig.refresh_link_check().await;
+    let started = start_bundle(rig, token, bytes.len() as u64).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let started: BundleStartResponse = serde_json::from_str(&started.body).unwrap();
+    let uploaded = put(started.put_url.clone(), bytes.to_vec()).await;
+    assert_eq!(uploaded.status, 200, "{}", uploaded.body);
+    started.bundle_id
+}
+
+async fn bundle_status(rig: &Rig, id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM bundles WHERE id = $1")
+        .bind(id)
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap()
+}
+
+async fn decisions_stored(rig: &Rig) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM triage_decisions")
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap()
+}
+
+/// Reads of the repo document by the installation token.
+fn installation_repo_reads(rig: &Rig) -> usize {
+    let recorded = rig.fake.state.recorded.lock().unwrap();
+    recorded
+        .requests
+        .iter()
+        .zip(&recorded.tokens)
+        .filter(|(path, token)| {
+            path.as_str() == format!("/repos/{}", gh::REPO)
+                && token.as_str() == gh::INSTALLATION_TOKEN
+        })
+        .count()
+}
+
+fn error_code(reply: &Reply) -> String {
+    serde_json::from_str::<Value>(&reply.body).unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn sync_project(rig: &Rig, token: &str) -> Reply {
+    post_json(
+        format!("{}/v1/github/projects/{PROJECT}/sync", rig.server.base),
+        Some(token.to_owned()),
+        "{}".into(),
+    )
+    .await
+}
+
+async fn visibility_flagged(rig: &Rig, id: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT repo_visibility_changed_at_ms IS NOT NULL FROM bundles WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&rig.server.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_repo_made_private_after_upload_start_is_refused_at_complete_and_retries_once_public() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let id = upload(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+
+    // Complete always asks GitHub, even with a fresh stored check.
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    let reads = installation_repo_reads(&rig);
+    let refused = complete(&rig, &token, &id).await;
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert_eq!(refused.body.trim(), r#"{"error":"repo_not_public"}"#);
+    assert_eq!(installation_repo_reads(&rig), reads + 1);
+    // Nothing was verified or decided; the bundle can be retried.
+    assert_eq!(bundle_status(&rig, &id).await, "pending");
+    assert_eq!(decisions_stored(&rig).await, 0);
+
+    // Made public again, inside the URL's expiry: the same bundle completes.
+    *rig.fake.state.repo_private.lock().unwrap() = false;
+    let done = complete(&rig, &token, &id).await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert_eq!(bundle_status(&rig, &id).await, "submitted");
+    assert_eq!(decision(&rig, &id).await.verdict, "green");
+}
+
+#[tokio::test]
+async fn complete_fails_closed_and_retryable_when_github_cannot_be_reached() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let id = upload(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+
+    *rig.fake.state.repo_unavailable.lock().unwrap() = 1;
+    let reply = complete(&rig, &token, &id).await;
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    assert_eq!(error_code(&reply), "github_unavailable");
+    let wait: u64 = reply.retry_after.expect("Retry-After").parse().unwrap();
+    assert!(wait > 0);
+    // Never passed silently, never marked failed: still pending, undecided.
+    assert_eq!(bundle_status(&rig, &id).await, "pending");
+    assert_eq!(decisions_stored(&rig).await, 0);
+
+    // GitHub is back: the retry succeeds.
+    let done = complete(&rig, &token, &id).await;
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert_eq!(bundle_status(&rig, &id).await, "submitted");
+}
+
+#[tokio::test]
+async fn a_sync_that_finds_the_repo_private_after_submission_flags_it_and_changes_nothing_else() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+    let before = decision(&rig, &id).await;
+    assert_eq!(before.verdict, "green");
+    assert!(!visibility_flagged(&rig, &id).await);
+
+    // A sync that still finds it public sets nothing.
+    assert_eq!(sync_project(&rig, &token).await.status, 200);
+    assert!(!visibility_flagged(&rig, &id).await);
+
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    assert_eq!(sync_project(&rig, &token).await.status, 200);
+    assert!(visibility_flagged(&rig, &id).await);
+
+    // The colour, reasons and engine are untouched and nothing is revoked.
+    let after = decision(&rig, &id).await;
+    assert_eq!(after.verdict, before.verdict);
+    assert_eq!(after.reasons, before.reasons);
+    assert_eq!(after.engine_id, before.engine_id);
+    assert_eq!(after.failure, before.failure);
+    assert_eq!(after.input, before.input);
+    assert_eq!(bundle_status(&rig, &id).await, "submitted");
 }

@@ -187,6 +187,9 @@ pub async fn complete(
     if status == "submitted" {
         return Ok(done());
     }
+    // Submission Eligibility (ADR 0002): the repo may have gone private since
+    // upload start. Always asked live; a refusal leaves the bundle `pending`.
+    crate::github_api::ensure_submittable_live(&state, &device.user_id, &project_id).await?;
     let bytes = state
         .blobs
         .get(&key)

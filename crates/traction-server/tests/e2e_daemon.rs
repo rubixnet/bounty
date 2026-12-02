@@ -292,6 +292,14 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
     let blobs = tempfile::tempdir().unwrap();
     let mut server_config = Config::default();
     server_config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
+    // `complete` re-checks the Linked Repo's visibility live (ADR 0002).
+    let github = common::github::start().await;
+    let app_key = tempfile::tempdir().unwrap();
+    let key_path = app_key.path().join("app.pem");
+    std::fs::write(&key_path, common::github::APP_KEY_PEM).unwrap();
+    server_config.github.api_base_url = github.base.clone();
+    server_config.github.app_id = common::github::APP_ID.into();
+    server_config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
     let server = start(&url, server_config, None).await;
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
