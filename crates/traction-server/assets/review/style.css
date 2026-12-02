@@ -53,3 +53,6 @@ tr.unsigned th, tr.unsigned td { font-style: italic; color: #555; }
   .lane-note, tr.unsigned th, tr.unsigned td { color: #aaa; }
   .cursor { border-left-color: #fff; }
 }
+.verdict-form { display: grid; gap: 0.5rem; max-width: 32rem; }
+.verdict-form fieldset label { display: block; }
+.verdict-history .note { margin: 0.1rem 0 0.4rem 1rem; white-space: pre-wrap; }

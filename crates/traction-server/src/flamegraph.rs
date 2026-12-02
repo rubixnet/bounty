@@ -297,6 +297,8 @@ aria-label=\"Tracks. Left and right arrows move the cursor, plus and minus zoom,
 </section>\n\
 <section aria-labelledby=\"frame-h\"><h2 id=\"frame-h\">Frame Scrubber</h2>\n\
 <div id=\"scrubber\"></div>\n</section>\n\
+<section aria-labelledby=\"verdict-h\"><h2 id=\"verdict-h\">Verdict</h2>\n\
+<div id=\"verdict\"></div>\n</section>\n\
 </main>\n<script src=\"/review/app.js\"></script>\n</body>\n</html>\n",
         id = escape(bundle_id),
         colour = escape(colour),

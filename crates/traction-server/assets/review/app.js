@@ -467,6 +467,150 @@
       });
   }
 
+  // ---- Verdict form and history (append-only; the latest one wins) ----
+
+  var REASONS = [
+    "verified_clean", "zero_change_stretch", "impossible_offline_cloud_session",
+    "synthetic_input", "chain_failure", "repo_visibility_changed",
+    "visual_proof_failure", "other_reviewed",
+  ];
+  var KINDS = ["approve", "deflate", "flag"];
+  var NOTE_MAX = 2000;
+  var VERDICT_ERRORS = {
+    self_review: "You cannot give a Verdict on your own submission.",
+    reason_required: "Pick at least one reason.",
+    approved_sec_required: "A deflation needs the approved minutes.",
+    approved_sec_not_below_submitted: "Approved time must be less than the submitted time.",
+    approved_sec_not_allowed: "Only a deflation carries approved minutes.",
+    note_too_long: "The note is too long.",
+    forbidden: "The request was refused. Reload the page and sign in again.",
+    unauthorized: "You are not signed in.",
+  };
+
+  function verdictPanel(bundle) {
+    var box = document.getElementById("verdict");
+    var base = "/v1/review/submissions/" + encodeURIComponent(bundle) + "/verdicts";
+    var submitted = 0;
+
+    function entry(v) {
+      var item = el("li");
+      item.appendChild(el("strong", "", v.kind));
+      var detail = " by " + v.reviewer + " at " + stamp(v.created_at_ms) + ": " + v.reasons.join(", ");
+      if (v.approved_sec !== null && v.approved_sec !== undefined) {
+        detail += " (approved " + (v.approved_sec / 60).toFixed(1) + " of " +
+          (submitted / 60).toFixed(1) + " min)";
+      }
+      item.appendChild(el("span", "", detail));
+      if (v.note) item.appendChild(el("p", "note", v.note));
+      return item;
+    }
+
+    function form(message) {
+      var f = el("form", "verdict-form");
+      var kind = el("select");
+      kind.setAttribute("aria-label", "Verdict");
+      KINDS.forEach(function (k) {
+        var o = el("option", "", k);
+        o.value = k;
+        kind.appendChild(o);
+      });
+      f.appendChild(kind);
+      var minutes = el("input");
+      minutes.type = "number";
+      minutes.min = "0";
+      minutes.step = "0.1";
+      minutes.placeholder = "approved minutes";
+      minutes.setAttribute("aria-label", "Approved minutes");
+      minutes.hidden = true;
+      f.appendChild(minutes);
+      kind.addEventListener("change", function () { minutes.hidden = kind.value !== "deflate"; });
+      var reasons = el("fieldset");
+      reasons.appendChild(el("legend", "", "Reasons"));
+      var boxes = REASONS.map(function (code) {
+        var label = el("label");
+        var cb = el("input");
+        cb.type = "checkbox";
+        cb.value = code;
+        label.appendChild(cb);
+        label.appendChild(document.createTextNode(" " + code));
+        reasons.appendChild(label);
+        return cb;
+      });
+      f.appendChild(reasons);
+      var note = el("textarea");
+      note.maxLength = NOTE_MAX;
+      note.rows = 3;
+      note.placeholder = "Optional note for the Fraud Squad (never exported)";
+      note.setAttribute("aria-label", "Note");
+      f.appendChild(note);
+      var send = el("button", "", "Record Verdict");
+      send.type = "submit";
+      f.appendChild(send);
+      var out = el("p", "verdict-message", message || "");
+      out.setAttribute("role", "status");
+      f.appendChild(out);
+      f.addEventListener("submit", function (event) {
+        event.preventDefault();
+        var body = {
+          kind: kind.value,
+          reasons: boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; }),
+        };
+        if (kind.value === "deflate" && minutes.value !== "") {
+          body.approved_sec = Math.round(Number(minutes.value) * 60);
+        }
+        if (note.value.trim()) body.note = note.value;
+        send.disabled = true;
+        fetch(base, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() },
+          body: JSON.stringify(body),
+        })
+          .then(function (response) {
+            return response.json().then(function (data) { return { ok: response.ok, data: data }; });
+          })
+          .then(function (result) {
+            if (!result.ok) {
+              send.disabled = false;
+              out.textContent = VERDICT_ERRORS[result.data.error] || "The Verdict was not recorded.";
+              return;
+            }
+            show(result.data, "Verdict recorded.");
+          })
+          .catch(function () {
+            send.disabled = false;
+            out.textContent = "The server could not be reached.";
+          });
+      });
+      return f;
+    }
+
+    function show(data, message) {
+      if (data.submitted_sec !== undefined) submitted = data.submitted_sec;
+      clear(box);
+      box.appendChild(el("p", "", "Current: " + data.verdict_state + ". Submitted " +
+        (submitted / 60).toFixed(1) + " min."));
+      var history = el("ol", "verdict-history");
+      data.verdicts.forEach(function (v) { history.appendChild(entry(v)); });
+      if (!data.verdicts.length) history.appendChild(el("li", "", "No Verdict yet."));
+      box.appendChild(history);
+      box.appendChild(form(message));
+    }
+
+    fetch(base, { credentials: "same-origin" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("status " + response.status);
+        return response.json();
+      })
+      .then(function (data) { show(data, ""); })
+      .catch(function () { box.textContent = "The Verdict log could not be loaded."; });
+  }
+
   var bundle = document.body.getAttribute("data-bundle");
-  if (bundle) submissionPage(bundle); else listPage();
+  if (bundle) {
+    submissionPage(bundle);
+    if (document.getElementById("verdict")) verdictPanel(bundle);
+  } else {
+    listPage();
+  }
 })();

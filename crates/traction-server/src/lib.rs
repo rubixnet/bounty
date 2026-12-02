@@ -41,6 +41,7 @@ pub mod store;
 pub mod submission;
 pub mod token;
 pub mod transcode;
+pub mod verdict;
 pub mod views;
 
 use std::collections::HashSet;

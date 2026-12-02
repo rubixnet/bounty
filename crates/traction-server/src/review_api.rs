@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
@@ -35,11 +36,9 @@ use crate::app::AppState;
 use crate::decision::TriageInput;
 use crate::error::ApiError;
 use crate::flamegraph::{FrameStamp, build_series, ranked_pins, review_page};
-use crate::review::{asset_response, session_viewer};
+use crate::review::{asset_response, session_viewer, write_viewer};
+use crate::verdict::{VerdictKind, VerdictRequest, VerdictState, state_of, validate};
 use crate::views::{MAX_TIMELINE_SPAN_MS, timeline_json};
-
-/// The Verdict state of every submission until the Verdict log (ticket 11).
-const UNREVIEWED: &str = "unreviewed";
 
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found")
@@ -97,6 +96,8 @@ struct ListRow {
     input: Value,
     pins: Value,
     project_name: Option<String>,
+    /// The kind of the latest Verdict, if any.
+    latest_verdict: Option<String>,
 }
 
 /// `GET /v1/review/submissions`.
@@ -116,28 +117,28 @@ pub async fn list(
     let rows: Vec<ListRow> = sqlx::query_as(
         "SELECT b.id AS bundle_id, b.project_id, b.completed_at_ms, t.colour, t.reasons,
                 t.engine_id, t.failure, t.input, a.pins,
-                p.project_name
+                p.project_name,
+                (SELECT v.kind FROM verdicts v WHERE v.bundle_id = b.id
+                 ORDER BY v.id DESC LIMIT 1) AS latest_verdict
          FROM bundles b
          JOIN triage_decisions t ON t.bundle_id = b.id
          JOIN submission_audits a ON a.bundle_id = b.id
          LEFT JOIN projects p ON p.user_id = b.user_id AND p.project_id = b.project_id
          WHERE b.status = 'submitted' AND ($1::text IS NULL OR t.colour = $1)
+           AND (NOT $4 OR NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.bundle_id = b.id))
          ORDER BY b.completed_at_ms DESC, b.id
          LIMIT $2 OFFSET $3",
     )
     .bind(&query.colour)
     .bind(limit)
     .bind(offset)
+    .bind(query.unreviewed == Some(true))
     .fetch_all(&state.pool)
     .await?;
     let page_len = rows.len() as i64;
     let mut submissions = Vec::new();
     for row in rows {
-        // Ticket 11 replaces this with the latest Verdict.
-        let verdict_state = UNREVIEWED;
-        if query.unreviewed == Some(true) && verdict_state != UNREVIEWED {
-            continue;
-        }
+        let verdict_state = state_of_kind(row.latest_verdict.as_deref());
         let input = input_of(row.input)?;
         submissions.push(json!({
             "bundle_id": row.bundle_id,
@@ -150,7 +151,7 @@ pub async fn list(
             "failure": row.failure,
             "submitted_sec": submitted_sec(&input),
             "pin_count": row.pins.as_array().map_or(0, Vec::len),
-            "verdict_state": verdict_state,
+            "verdict_state": verdict_state.as_str(),
         }));
     }
     let next_offset = (page_len == limit).then_some(offset + limit);
@@ -197,10 +198,142 @@ pub async fn report(
 ) -> Result<Json<Value>, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
-    report_json(&bundle_id, s).map(Json)
+    let history = verdict_history(&state, &bundle_id).await?;
+    report_json(&bundle_id, s, history).map(Json)
 }
 
-fn report_json(bundle_id: &str, s: Submission) -> Result<Value, ApiError> {
+/// The state of a submission whose latest Verdict has kind `kind`.
+fn state_of_kind(kind: Option<&str>) -> VerdictState {
+    let log: Vec<(i64, VerdictKind)> = kind
+        .and_then(VerdictKind::parse)
+        .map(|k| (0, k))
+        .into_iter()
+        .collect();
+    state_of(&log)
+}
+
+#[derive(sqlx::FromRow)]
+struct VerdictRow {
+    id: i64,
+    kind: String,
+    reasons: Vec<String>,
+    approved_sec: Option<i64>,
+    note: Option<String>,
+    created_at_ms: i64,
+    reviewer: String,
+}
+
+/// A submission's Verdict log, newest first (the first entry is the one in
+/// force). Notes are for the reviewers and the Fraud Squad only; no export
+/// path reads this.
+async fn verdict_history(state: &AppState, bundle_id: &str) -> Result<Vec<VerdictRow>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT v.id, v.kind, v.reasons, v.approved_sec, v.note, v.created_at_ms,
+                u.display_name AS reviewer
+         FROM verdicts v JOIN users u ON u.id = v.reviewer_user_id
+         WHERE v.bundle_id = $1 ORDER BY v.id DESC",
+    )
+    .bind(bundle_id)
+    .fetch_all(&state.pool)
+    .await?)
+}
+
+fn history_json(rows: &[VerdictRow]) -> Vec<Value> {
+    rows.iter()
+        .map(|v| {
+            json!({
+                "id": v.id,
+                "kind": v.kind,
+                "reasons": v.reasons,
+                "approved_sec": v.approved_sec,
+                "note": v.note,
+                "created_at_ms": v.created_at_ms,
+                "reviewer": v.reviewer,
+            })
+        })
+        .collect()
+}
+
+fn state_of_history(rows: &[VerdictRow]) -> VerdictState {
+    let log: Vec<(i64, VerdictKind)> = rows
+        .iter()
+        .filter_map(|v| Some((v.id, VerdictKind::parse(&v.kind)?)))
+        .collect();
+    state_of(&log)
+}
+
+/// `GET /v1/review/submissions/{id}/verdicts`: the whole log, newest first.
+pub async fn verdicts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    session_viewer(&state, &headers).await?;
+    let s = submission(&state, &bundle_id).await?;
+    let submitted = submitted_sec(&input_of(s.input)?);
+    let history = verdict_history(&state, &bundle_id).await?;
+    Ok(Json(json!({
+        "submitted_sec": submitted,
+        "verdict_state": state_of_history(&history).as_str(),
+        "verdicts": history_json(&history),
+    })))
+}
+
+/// `POST /v1/review/submissions/{id}/verdicts`: appends one Verdict. Needs
+/// the session, the CSRF token and a same-origin request; a reviewer cannot
+/// Verdict their own submission. The log only ever grows.
+pub async fn append_verdict(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let viewer = write_viewer(&state, &headers).await?;
+    let s = submission(&state, &bundle_id).await?;
+    if s.user_id == viewer.user_id {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "self_review"));
+    }
+    let request: VerdictRequest =
+        serde_json::from_slice(&body).map_err(|_| ApiError::unprocessable("bad_verdict"))?;
+    let submitted = submitted_sec(&input_of(s.input)?);
+    let valid = validate(request, submitted, state.config.review.note_max_chars)
+        .map_err(|e| ApiError::unprocessable(e.code()))?;
+    let now = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
+    let reasons: Vec<&str> = valid.reasons.iter().map(|r| r.as_str()).collect();
+    let approved = valid
+        .approved_sec
+        .map(|a| i64::try_from(a).unwrap_or(i64::MAX));
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO verdicts
+             (bundle_id, reviewer_user_id, kind, reasons, approved_sec, note, created_at_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+    )
+    .bind(&bundle_id)
+    .bind(&viewer.user_id)
+    .bind(valid.kind.as_str())
+    .bind(&reasons)
+    .bind(approved)
+    .bind(&valid.note)
+    .bind(now)
+    .fetch_one(&state.pool)
+    .await?;
+    let history = verdict_history(&state, &bundle_id).await?;
+    let mut response = Json(json!({
+        "id": id,
+        "verdict_state": state_of_history(&history).as_str(),
+        "submitted_sec": submitted,
+        "verdicts": history_json(&history),
+    }))
+    .into_response();
+    *response.status_mut() = StatusCode::CREATED;
+    Ok(response)
+}
+
+fn report_json(
+    bundle_id: &str,
+    s: Submission,
+    history: Vec<VerdictRow>,
+) -> Result<Value, ApiError> {
     let input = input_of(s.input)?;
     Ok(json!({
         "bundle_id": bundle_id,
@@ -215,7 +348,8 @@ fn report_json(bundle_id: &str, s: Submission) -> Result<Value, ApiError> {
         "pins": s.pins,
         "flags": s.flags,
         "verification": input.verification,
-        "verdict_state": UNREVIEWED,
+        "verdict_state": state_of_history(&history).as_str(),
+        "verdicts": history_json(&history),
     }))
 }
 
@@ -342,7 +476,8 @@ pub async fn view(
         })
         .collect();
     let series = build_series(&timeline, &stamps);
-    let report = report_json(&bundle_id, s)?;
+    let history = verdict_history(&state, &bundle_id).await?;
+    let report = report_json(&bundle_id, s, history)?;
     Ok(Json(json!({
         "report": report,
         "series": series,

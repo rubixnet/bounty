@@ -603,12 +603,15 @@ impl Github {
 pub struct Review {
     /// How long a reviewer's browser session lasts, in hours (8 by default).
     pub session_lifetime_hours: u64,
+    /// The longest optional Verdict note, in characters (2000 by default).
+    pub note_max_chars: usize,
 }
 
 impl Default for Review {
     fn default() -> Self {
         Self {
             session_lifetime_hours: 8,
+            note_max_chars: 2000,
         }
     }
 }
