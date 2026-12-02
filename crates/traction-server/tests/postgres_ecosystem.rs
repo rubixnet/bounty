@@ -579,10 +579,11 @@ async fn a_linked_public_repo_starts_and_a_fresh_check_does_not_call_github() {
     let rig = gh_rig(&url).await;
     assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
     assert_eq!(stored_check(&rig).await, (false, (T0 + 400_000) as i64));
+    let after_link = installation_repo_reads(&rig); // the link's first fetch
     let started = start_bundle_for(&rig, PROJECT).await;
     assert_eq!(started.status, 200, "{}", started.body);
     assert_eq!(bundle_rows(&rig).await, 1);
-    assert_eq!(installation_repo_reads(&rig), 0);
+    assert_eq!(installation_repo_reads(&rig), after_link);
 }
 
 #[tokio::test]
