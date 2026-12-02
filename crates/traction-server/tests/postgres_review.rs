@@ -163,8 +163,17 @@ async fn anonymous_is_401_and_a_session_whose_role_was_removed_is_403() {
         session: "seeded".into(),
         csrf: "x".repeat(64),
     };
-    let denied = get(&removed, "/v1/review/me", browser.cookies()).await;
-    assert_eq!(denied.status, 403);
+    for path in [
+        "/v1/review/me",
+        "/v1/review/submissions",
+        "/v1/review/submissions/x",
+        "/v1/review/submissions/x/timeline",
+        "/v1/review/submissions/x/frames",
+        "/v1/review/submissions/x/frames/1-00",
+    ] {
+        let denied = get(&removed, path, browser.cookies()).await;
+        assert_eq!(denied.status, 403, "{path}");
+    }
 }
 
 #[tokio::test]

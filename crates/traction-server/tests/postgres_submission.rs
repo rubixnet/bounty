@@ -1680,6 +1680,38 @@ async fn review_get_raw(
     .unwrap()
 }
 
+/// CSP, nosniff and cache-control of a review GET.
+async fn review_get_headers(
+    rig: &Rig,
+    path: &str,
+    cookie: &[(&'static str, String)],
+) -> (String, String, String) {
+    let url = format!("{}/v1/review{path}", rig.server.base);
+    let cookie = cookie[0].1.clone();
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = agent.get(&url).header("cookie", &cookie).call().unwrap();
+        let h = |n: &str| {
+            response
+                .headers()
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        (
+            h("content-security-policy"),
+            h("x-content-type-options"),
+            h("cache-control"),
+        )
+    })
+    .await
+    .unwrap()
+}
+
 async fn framed_submission(rig: &Rig, redact: &[usize]) -> (String, Vec<Shot>) {
     let shots = scheduled_shots();
     let (chain, token) = framed_device(rig, &shots).await;
@@ -1766,6 +1798,62 @@ async fn a_failed_verification_indexes_no_frames() {
         .await
         .unwrap();
     assert_eq!(none, 0);
+
+    // The reviewer still sees the failed bundle, with its failure and no Frames.
+    let cookie = reviewer_cookie(&rig).await;
+    let list = review_get(&rig, "/submissions", &cookie).await;
+    let list: Value = serde_json::from_str(&list.body).unwrap();
+    let rows = list["submissions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["bundle_id"], bad.as_str());
+    assert_eq!(rows[0]["colour"], "red");
+    assert!(rows[0]["failure"].is_string());
+    let index = review_get(&rig, &format!("/submissions/{bad}/frames"), &cookie).await;
+    let index: Value = serde_json::from_str(&index.body).unwrap();
+    assert!(index["frames"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_submissions_list_is_capped_and_pages_deterministically() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let mut ids = vec![];
+    for n in 1..=3 {
+        let (key, token, _) = rig.paired(n).await;
+        let chain = seal_chain(key, 4, honest_buckets);
+        rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+        ids.push(submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await);
+    }
+    let cookie = reviewer_cookie(&rig).await;
+    let page = |q: &'static str| {
+        let (rig, cookie) = (&rig, &cookie);
+        async move {
+            let r = review_get(rig, &format!("/submissions{q}"), cookie).await;
+            assert_eq!(r.status, 200, "{q}: {}", r.body);
+            serde_json::from_str::<Value>(&r.body).unwrap()
+        }
+    };
+    let ids_of = |v: &Value| -> Vec<String> {
+        v["submissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["bundle_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let all = page("").await;
+    assert_eq!(all["limit"], 50);
+    let all_ids = ids_of(&all);
+    assert_eq!(all_ids.len(), 3);
+    let first = page("?limit=2").await;
+    assert_eq!(ids_of(&first), all_ids[..2]);
+    assert_eq!(first["next_offset"], 2);
+    let second = page("?limit=2&offset=2").await;
+    assert_eq!(ids_of(&second), all_ids[2..]);
+    assert!(second["next_offset"].is_null());
+    // The hard maximum and the floor.
+    assert_eq!(page("?limit=100000").await["limit"], 200);
+    assert_eq!(page("?limit=0").await["limit"], 1);
 }
 
 #[tokio::test]
@@ -1858,6 +1946,10 @@ async fn a_frame_is_served_only_after_its_hash_is_rechecked() {
     let (status, content_type, bytes) = review_get_raw(&rig, &path(0), &cookie).await;
     assert_eq!((status, content_type.as_str()), (200, "image/webp"));
     assert_eq!(bytes, shots[0].webp);
+    let headers = review_get_headers(&rig, &path(0), &cookie).await;
+    assert_eq!(headers.0, "default-src 'none'; sandbox");
+    assert_eq!(headers.1, "nosniff");
+    assert_eq!(headers.2, "no-store");
 
     // A user Redaction is a badge, never pixels.
     let redacted = review_get(&rig, &path(1), &cookie).await;

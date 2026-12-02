@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -42,15 +44,32 @@ fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found")
 }
 
-/// Logged seconds put forward in the bundle: Human Active plus Agent
-/// Compute of the stored (anonymized) triage input.
-fn submitted_sec(input: &TriageInput) -> u64 {
+/// Seconds a submission claims: per Project minute, Human Active plus Agent
+/// Compute capped at the 60 s of the minute (the two clocks run in parallel,
+/// so their sum may exceed wall-clock time; 1 wall-clock hour never yields
+/// more than 1 hour). A slot with no minute evidence falls back to the same
+/// cap over its `minutes`. Ticket 11's `approved_sec` is bounded by this.
+pub(crate) fn submitted_sec(input: &TriageInput) -> u64 {
     input
         .slots
         .iter()
-        .map(|s| u64::from(s.human_active_sec) + u64::from(s.agent_compute_sec))
+        .map(|s| {
+            if s.minute_evidence.is_empty() {
+                let sum = u64::from(s.human_active_sec) + u64::from(s.agent_compute_sec);
+                sum.min(u64::from(s.minutes) * 60)
+            } else {
+                s.minute_evidence
+                    .iter()
+                    .map(|m| u64::from(m.time_sec).min(60))
+                    .sum()
+            }
+        })
         .sum()
 }
+
+/// Default and hard maximum page size of the submissions list.
+const DEFAULT_LIMIT: i64 = 50;
+const MAX_LIMIT: i64 = 200;
 
 fn input_of(value: Value) -> Result<TriageInput, ApiError> {
     serde_json::from_value(value)
@@ -61,6 +80,8 @@ fn input_of(value: Value) -> Result<TriageInput, ApiError> {
 pub struct ListQuery {
     colour: Option<String>,
     unreviewed: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -89,6 +110,8 @@ pub async fn list(
     {
         return Err(ApiError::unprocessable("bad_colour"));
     }
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let offset = query.offset.unwrap_or(0).max(0);
     let rows: Vec<ListRow> = sqlx::query_as(
         "SELECT b.id AS bundle_id, b.project_id, b.completed_at_ms, t.colour, t.reasons,
                 t.engine_id, t.failure, t.input, a.pins,
@@ -98,11 +121,15 @@ pub async fn list(
          JOIN submission_audits a ON a.bundle_id = b.id
          LEFT JOIN projects p ON p.user_id = b.user_id AND p.project_id = b.project_id
          WHERE b.status = 'submitted' AND ($1::text IS NULL OR t.colour = $1)
-         ORDER BY b.completed_at_ms DESC, b.id",
+         ORDER BY b.completed_at_ms DESC, b.id
+         LIMIT $2 OFFSET $3",
     )
     .bind(&query.colour)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.pool)
     .await?;
+    let page_len = rows.len() as i64;
     let mut submissions = Vec::new();
     for row in rows {
         // Ticket 11 replaces this with the latest Verdict.
@@ -125,7 +152,10 @@ pub async fn list(
             "verdict_state": verdict_state,
         }));
     }
-    Ok(Json(json!({ "submissions": submissions })))
+    let next_offset = (page_len == limit).then_some(offset + limit);
+    Ok(Json(
+        json!({ "submissions": submissions, "limit": limit, "offset": offset, "next_offset": next_offset }),
+    ))
 }
 
 #[derive(sqlx::FromRow)]
@@ -329,5 +359,57 @@ pub async fn frame(
     h.insert(CONTENT_TYPE, HeaderValue::from_static("image/webp"));
     h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decision::{MinuteEvidence, Slot};
+
+    fn input(slots: Vec<Slot>) -> TriageInput {
+        TriageInput {
+            submission_ref: "r".into(),
+            verification: Default::default(),
+            flags: Default::default(),
+            slots,
+            review: Default::default(),
+            frame_timing: Default::default(),
+            frames: vec![],
+        }
+    }
+
+    #[test]
+    fn a_minute_of_overlapping_human_and_agent_time_claims_at_most_sixty_seconds() {
+        let slot = Slot {
+            minutes: 2,
+            human_active_sec: 100,
+            agent_compute_sec: 100,
+            minute_evidence: vec![
+                MinuteEvidence {
+                    minute_start_ms: 0,
+                    time_sec: 100,
+                    ..Default::default()
+                },
+                MinuteEvidence {
+                    minute_start_ms: 60_000,
+                    time_sec: 40,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(submitted_sec(&input(vec![slot])), 60 + 40);
+        let bare = Slot {
+            minutes: 1,
+            human_active_sec: 50,
+            agent_compute_sec: 50,
+            ..Default::default()
+        };
+        assert_eq!(submitted_sec(&input(vec![bare])), 60);
+    }
 }
