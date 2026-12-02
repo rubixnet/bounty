@@ -137,6 +137,12 @@ pub fn impossible_offline_runs(slots: &[Slot]) -> Vec<MinuteRun> {
     )
 }
 
+/// Runs of adjacent minutes whose signed bucket carries
+/// `injected_hid_detected`; the magnitude is the minutes of the run.
+pub fn injected_runs(slots: &[Slot]) -> Vec<MinuteRun> {
+    runs_of(slots, |m| m.injected_hid.then_some(1), 1, false)
+}
+
 /// `(cloud seconds in offline minutes, all cloud seconds)` of the Project.
 pub fn offline_cloud_seconds(slots: &[Slot]) -> (u64, u64) {
     let mut offline = 0;
@@ -288,7 +294,7 @@ impl HeuristicEngine {
 
 /// `part / whole >= share`, in integers where possible (`whole` of 0 never
 /// reaches a share).
-fn at_least(part: u64, whole: u64, share: f64) -> bool {
+pub(crate) fn at_least(part: u64, whole: u64, share: f64) -> bool {
     whole > 0 && (part as f64) >= (whole as f64) * share
 }
 
@@ -450,6 +456,7 @@ mod tests {
             change_count: change,
             agent_cloud_sec: change.map(|_| 0),
             offline_buffered: false,
+            injected_hid: false,
         }
     }
 
@@ -570,6 +577,7 @@ mod tests {
             change_count: Some(1),
             agent_cloud_sec: Some(cloud),
             offline_buffered: offline,
+            injected_hid: false,
         }
     }
 
@@ -652,6 +660,7 @@ mod tests {
                     change_count: Some(2),
                     agent_cloud_sec: Some(0),
                     offline_buffered: true,
+                    injected_hid: false,
                 })
                 .collect(),
         );
@@ -667,6 +676,7 @@ mod tests {
             change_count: None,
             agent_cloud_sec: None,
             offline_buffered: true,
+            injected_hid: false,
         }]);
         assert!(impossible_offline_runs(&slots).is_empty());
     }

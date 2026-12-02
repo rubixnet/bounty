@@ -202,6 +202,9 @@ pub async fn complete(
 
     let input = evaluate(&state, &device, &project_id, &bytes).await?;
     let triage = decide(state.engine.as_ref(), &input).await;
+    let pins = crate::audit::build_pins(&input, &triage, &state.config.heuristic);
+    let pins_json = serde_json::to_value(&pins)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
     let input_json = serde_json::to_value(&input)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
     let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
@@ -228,6 +231,16 @@ pub async fn complete(
         .bind(&triage.rubric_version)
         .bind(&input.verification.failure)
         .bind(input_json)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO submission_audits (bundle_id, pins, flags, created_at_ms)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&bundle_id)
+        .bind(pins_json)
+        .bind(serde_json::json!({ "repo_visibility_changed": false }))
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
@@ -515,6 +528,7 @@ pub async fn evaluate(
             }),
             agent_cloud_sec: b.agent_cloud_sec,
             offline_buffered: offline_minutes.contains(&b.minute_start_ms),
+            injected_hid: b.injected_hid_detected,
         });
     }
     let marks: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(

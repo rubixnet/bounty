@@ -1300,3 +1300,318 @@ async fn a_sync_that_finds_the_repo_private_after_submission_flags_it_and_change
     assert_eq!(after.input, before.input);
     assert_eq!(bundle_status(&rig, &id).await, "submitted");
 }
+
+// ---- Step 5a, ticket 06: the audit report and its Anomaly Pins ----------
+
+/// A `traction-rules/2` bucket: signed change evidence, no commits.
+fn rules2_bucket(start: u64, mutations: u32, cloud: u32) -> WorkBucket {
+    WorkBucket {
+        ruleset_id: "traction-rules/2".into(),
+        commits_human: 0,
+        file_mutations: Some(mutations),
+        agent_cloud_sec: Some(cloud),
+        ..bucket(start, 40)
+    }
+}
+
+/// Anchors windows `which` in `offline_buffered` mode (a backlog upload).
+async fn anchor_offline(rig: &Rig, token: &str, chain: &Chain, which: std::ops::Range<usize>) {
+    for i in which {
+        let received = T0 + (i as u64 + 1) * WINDOW + 30_000;
+        rig.now.store(received, Ordering::SeqCst);
+        let reply = send_heartbeat(
+            &rig.server,
+            token,
+            &heartbeat_for(
+                chain,
+                i,
+                chain.buckets[i].clone(),
+                SyncMode::OfflineBuffered,
+                received,
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+}
+
+struct Audit {
+    pins: Vec<Value>,
+    flags: Value,
+}
+
+async fn audit(rig: &Rig, bundle_id: &str) -> Audit {
+    let (pins, flags): (Value, Value) =
+        sqlx::query_as("SELECT pins, flags FROM submission_audits WHERE bundle_id = $1")
+            .bind(bundle_id)
+            .fetch_one(&rig.server.pool)
+            .await
+            .expect("a stored audit report");
+    Audit {
+        pins: pins.as_array().unwrap().clone(),
+        flags,
+    }
+}
+
+fn pins_of_kind<'a>(audit: &'a Audit, kind: &str) -> Vec<&'a Value> {
+    audit.pins.iter().filter(|p| p["kind"] == kind).collect()
+}
+
+/// 80 minutes with time but no change except one mutation at minute 30:
+/// runs of 30 and 49 minutes, both at the 30-minute default.
+fn stretch_chain(key: DeviceSigningKey) -> Chain {
+    seal_chain(key, 40, |s| {
+        let first = (s - T0) / 60_000;
+        let m = |minute: u64| u32::from(minute == 30);
+        vec![
+            rules2_bucket(s, m(first), 0),
+            rules2_bucket(s + 60_000, m(first + 1), 0),
+        ]
+    })
+}
+
+#[tokio::test]
+async fn a_green_submission_stores_an_empty_pin_list_and_the_owner_sees_only_submitted() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let bytes = bundle_bytes(&chain, 4, None);
+
+    rig.refresh_link_check().await;
+    let started: BundleStartResponse =
+        serde_json::from_str(&start_bundle(&rig, &token, bytes.len() as u64).await.body).unwrap();
+    assert_eq!(put(started.put_url.clone(), bytes).await.status, 200);
+    let done = complete(&rig, &token, &started.bundle_id).await;
+    assert_eq!(done.status, 200);
+    for secret in [
+        "pins", "verdict", "green", "yellow", "red", "reason", "flag",
+    ] {
+        assert!(!done.body.contains(secret), "{secret} in {}", done.body);
+    }
+    let a = audit(&rig, &started.bundle_id).await;
+    assert!(a.pins.is_empty());
+    assert_eq!(a.flags["repo_visibility_changed"], false);
+}
+
+#[tokio::test]
+async fn offline_cloud_minutes_give_a_pin_and_yellow_never_red() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, |s| {
+        vec![rules2_bucket(s, 1, 20), rules2_bucket(s + 60_000, 1, 20)]
+    });
+    anchor_offline(&rig, &token, &chain, 0..4).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert!(
+        d.reasons
+            .contains(&"impossible_offline_cloud_session".to_owned())
+    );
+    let a = audit(&rig, &id).await;
+    let runs = pins_of_kind(&a, "impossible_offline_cloud_session");
+    assert_eq!(runs.len(), 1, "one run of adjacent minutes: {:?}", a.pins);
+    assert_eq!(runs[0]["severity"], "yellow");
+    assert_eq!(runs[0]["minutes"], 8);
+    assert_eq!(runs[0]["magnitude"], 160);
+    assert!(a.pins.iter().all(|p| p["severity"] != "red"));
+}
+
+#[tokio::test]
+async fn offline_local_model_work_has_no_impossible_session_pin_or_reason() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    // `ollama` and manual time are never in `agent_cloud_sec`.
+    let chain = seal_chain(key, 4, |s| {
+        vec![rules2_bucket(s, 1, 0), rules2_bucket(s + 60_000, 1, 0)]
+    });
+    anchor_offline(&rig, &token, &chain, 0..4).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(d.failure, None, "{:?}", d.reasons);
+    assert!(
+        !d.reasons
+            .contains(&"impossible_offline_cloud_session".to_owned()),
+        "{:?}",
+        d.reasons
+    );
+    let a = audit(&rig, &id).await;
+    assert!(pins_of_kind(&a, "impossible_offline_cloud_session").is_empty());
+    assert!(a.pins.iter().all(|p| p["severity"] != "red"));
+}
+
+#[tokio::test]
+async fn redacted_over_the_threshold_is_a_yellow_pin_never_red() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let shots = scheduled_shots();
+    let (chain, token) = framed_device(&rig, &shots).await;
+    let redact: Vec<usize> = (0..shots.len()).filter(|i| i % 2 == 0).collect();
+    let bundle = framed_bundle(&chain, entries(&shots, &redact));
+    let id = submit(&rig, &token, &archive_of(&bundle, &files(&shots, &redact))).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert!(d.reasons.contains(&"redacted_share".to_owned()));
+    let a = audit(&rig, &id).await;
+    let share = pins_of_kind(&a, "redacted_share");
+    assert_eq!(share.len(), 1);
+    assert_eq!(share[0]["severity"], "yellow");
+    assert!(a.pins.iter().all(|p| p["severity"] != "red"));
+}
+
+#[tokio::test]
+async fn stretches_are_pinned_and_ranked_longest_first() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = stretch_chain(key);
+    rig.anchor(&token, &chain, 0..40, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 40, None)).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert!(d.reasons.contains(&"zero_change_stretch".to_owned()));
+    let a = audit(&rig, &id).await;
+    let stretches = pins_of_kind(&a, "zero_change_stretch");
+    assert_eq!(stretches.len(), 2, "{:?}", a.pins);
+    assert_eq!(stretches[0]["minutes"], 49);
+    assert_eq!(stretches[1]["minutes"], 30);
+    assert_eq!(a.pins[0]["minutes"], 49, "the longest stretch ranks first");
+    assert!(a.pins.iter().all(|p| p["severity"] != "red"));
+}
+
+#[tokio::test]
+async fn a_deterministic_failure_is_one_red_pin_with_its_code_before_any_engine_runs() {
+    let Some(url) = database_url() else { return };
+    let rig = rig_with(&url, Some(Arc::new(Always(Verdict::Green)))).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(
+        (d.verdict.as_str(), d.engine_id.as_str()),
+        ("red", "deterministic")
+    );
+    let a = audit(&rig, &id).await;
+    assert_eq!(a.pins.len(), 1, "{:?}", a.pins);
+    assert_eq!(a.pins[0]["kind"], "chain_failure");
+    assert_eq!(a.pins[0]["severity"], "red");
+    assert_eq!(a.pins[0]["reason_code"], "anchor_missing");
+}
+
+#[tokio::test]
+async fn forged_timeline_marks_change_neither_the_pins_nor_the_colour() {
+    let Some(url) = database_url() else { return };
+    let mut results = Vec::new();
+    for (seed, forge) in [(1u8, false), (2u8, true)] {
+        // A fresh server each time: a second device of one user would overlap.
+        let rig = rig(&url).await;
+        let (key, token, device_id) = rig.paired(seed).await;
+        let chain = stretch_chain(key);
+        rig.anchor(&token, &chain, 0..40, 30_000, 0).await;
+        if forge {
+            // The unsigned marks claim heavy editing in every minute.
+            let user: String = sqlx::query_scalar("SELECT user_id FROM devices WHERE id = $1")
+                .bind(&device_id)
+                .fetch_one(&rig.server.pool)
+                .await
+                .unwrap();
+            for minute in 0..80u64 {
+                sqlx::query(
+                    "INSERT INTO timeline_marks (user_id, device_id, project_id,
+                        minute_start_ms, mutations_manual, mutations_harness, turns_started,
+                        tool_failures, harnesses)
+                     VALUES ($1,$2,$3,$4,99,99,9,0,'{}')
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&user)
+                .bind(&device_id)
+                .bind(PROJECT)
+                .bind(i64::try_from(T0 + minute * 60_000).unwrap())
+                .execute(&rig.server.pool)
+                .await
+                .unwrap();
+            }
+        }
+        let id = submit(&rig, &token, &bundle_bytes(&chain, 40, None)).await;
+        let d = decision(&rig, &id).await;
+        results.push((d.verdict, d.reasons, audit(&rig, &id).await.pins));
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0].0, "yellow");
+}
+
+#[tokio::test]
+async fn the_audit_report_holds_no_prompt_path_file_name_title_cwd_model_or_commit_message() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    // A pin-rich submission: offline cloud time and a long stretch.
+    let chain = seal_chain(key, 20, |s| {
+        vec![rules2_bucket(s, 0, 20), rules2_bucket(s + 60_000, 0, 20)]
+    });
+    anchor_offline(&rig, &token, &chain, 0..20).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 20, None)).await;
+    let a = audit(&rig, &id).await;
+    assert!(a.pins.len() >= 2, "{:?}", a.pins);
+    let text = format!("{}{}", Value::Array(a.pins.clone()), a.flags).to_lowercase();
+    for forbidden in [
+        "demo",
+        "/home/u",
+        "dir:aaaa",
+        "prompt",
+        "cwd",
+        "model_id",
+        "title",
+        "commit_message",
+        "octocat",
+        ".rs",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden} in {text}");
+    }
+    // Every key of a pin is from the closed shape.
+    for pin in &a.pins {
+        for key in pin.as_object().unwrap().keys() {
+            assert!(
+                [
+                    "kind",
+                    "start_ms",
+                    "end_ms",
+                    "severity",
+                    "reason_code",
+                    "minutes",
+                    "magnitude"
+                ]
+                .contains(&key.as_str()),
+                "{key}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_private_sync_sets_the_audit_flag_and_leaves_the_pins_and_colour_alone() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+    assert_eq!(
+        audit(&rig, &id).await.flags["repo_visibility_changed"],
+        false
+    );
+
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    rig.refresh_link_check().await;
+    let synced = sync_project(&rig, &token).await;
+    assert_eq!(synced.status, 200, "{}", synced.body);
+    let a = audit(&rig, &id).await;
+    assert_eq!(a.flags["repo_visibility_changed"], true);
+    assert!(a.pins.is_empty());
+    assert_eq!(decision(&rig, &id).await.verdict, "green");
+}

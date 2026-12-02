@@ -14,6 +14,7 @@
 pub mod aliases;
 pub mod anchors;
 pub mod app;
+pub mod audit;
 pub mod auth;
 pub mod blob;
 pub mod capture_nonce;

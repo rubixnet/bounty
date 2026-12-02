@@ -158,14 +158,24 @@ async fn store_visibility(
         let mut group = aliases.members_of(&target);
         group.push(target);
         group.push(project_id.to_owned());
-        sqlx::query(
+        let stamped: Vec<String> = sqlx::query_scalar(
             "UPDATE bundles SET repo_visibility_changed_at_ms = $3
              WHERE user_id = $1 AND project_id = ANY($2) AND status = 'submitted'
-               AND repo_visibility_changed_at_ms IS NULL",
+               AND repo_visibility_changed_at_ms IS NULL
+             RETURNING id",
         )
         .bind(user_id)
         .bind(&group)
         .bind(now_ms)
+        .fetch_all(&state.pool)
+        .await?;
+        // The reviewer flag is embedded in the audit report.
+        sqlx::query(
+            "UPDATE submission_audits
+             SET flags = jsonb_set(flags, '{repo_visibility_changed}', 'true')
+             WHERE bundle_id = ANY($1)",
+        )
+        .bind(&stamped)
         .execute(&state.pool)
         .await?;
     }

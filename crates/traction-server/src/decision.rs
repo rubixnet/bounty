@@ -178,6 +178,9 @@ pub struct MinuteEvidence {
     pub agent_cloud_sec: Option<u32>,
     /// The server tagged the minute's window `offline_buffered`.
     pub offline_buffered: bool,
+    /// The signed `injected_hid_detected` flag of the minute's bucket.
+    #[serde(default)]
+    pub injected_hid: bool,
 }
 
 /// What the deterministic verification found.
@@ -395,6 +398,7 @@ mod tests {
                 change_count: Some(0),
                 agent_cloud_sec: Some(10),
                 offline_buffered: true,
+                injected_hid: true,
             }],
             ..Slot::default()
         });

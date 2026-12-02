@@ -24,3 +24,9 @@ Acceptance criteria:
 **Verification:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` (Postgres tests need `TRACTION_TEST_DATABASE_URL` + `TRACTION_REQUIRE_DB=1`, Linux CI only per ADR 0006). TDD, red first. No mocks of core mechanics; only external services (GitHub, Jev, Airtable) may be local test HTTP servers. No raw content in any payload, table, report or UI.
 
 ## Comments
+
+- Done. Migration `0009_submission_audits.sql` (one row per bundle: ranked `pins` JSONB, `flags` JSONB). `traction-core::audit` holds `AnomalyPin`, `PinKind`, `PinSeverity` and the pure `rank_pins` (severity, magnitude, earliest start). `traction-server::audit::build_pins` is a pure function of `TriageInput` + `Triage` + `[heuristic]`; `complete` stores pins in the same transaction as the decision. `reason_code` is a stable string (the `decision::reasons` constants and the failure code), not a second enum; only `kind` and `severity` are closed enums.
+- `MinuteEvidence` gained a signed `injected_hid` flag so synthetic-HID runs can be pinned per minute. Below-threshold offline runs and below-share `frame_timing_mismatch` are `info` pins; Jev `jev_*` codes, `frame_skip_share` and `engine_error` get engine-reason pins.
+- `repo_visibility_changed` is embedded in `submission_audits.flags` (false at complete); the `sync` that stamps `bundles` also flips the flag. Colour and pins untouched.
+- Deviation: the Postgres tests live in `postgres_submission.rs` (its rig and sealed-chain helpers are private there) rather than a new `postgres_audit.rs`.
+- Observation (not changed): a rules/2 bucket whose `agent_cloud_sec` exceeds its `agent_compute_sec` made the bundle fail `rows_mismatch`; tests use cloud <= compute.

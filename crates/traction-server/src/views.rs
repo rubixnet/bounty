@@ -120,6 +120,7 @@ pub async fn delete_me(
     }
     let mut tx = state.pool.begin().await?;
     for statement in [
+        "DELETE FROM submission_audits WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
         "DELETE FROM triage_decisions WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
         "DELETE FROM bundles WHERE user_id = $1",
         "DELETE FROM anchors WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",

@@ -3,6 +3,7 @@
 //!
 //! This crate must stay free of OS, I/O and async dependencies.
 
+mod audit;
 mod canonical;
 mod capture_schedule;
 mod chain;
@@ -16,6 +17,7 @@ pub mod sync;
 mod url_policy;
 mod validate;
 
+pub use audit::{AnomalyPin, PinKind, PinSeverity, rank_pins};
 pub use canonical::{CanonicalJsonError, canonical_json};
 pub use capture_schedule::{
     CAPTURE_NONCE_LEN, CAPTURE_NONCE_MAX_AGE_MS, CaptureNonce, CaptureNonceError, SCHEDULE_BASE_MS,
