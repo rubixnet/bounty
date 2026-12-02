@@ -303,17 +303,32 @@ pub async fn project_timeline(
     if !caller.sees_private_of(&user_id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"));
     }
-    if range.from_ms >= range.to_ms || range.to_ms - range.from_ms > MAX_TIMELINE_SPAN_MS {
+    timeline_json(&state, &user_id, &project_id, range.from_ms, range.to_ms)
+        .await
+        .map(Json)
+}
+
+/// One Project's per-minute timeline over `[from_ms, to_ms)`: the body of
+/// the timeline endpoint, shared with the reviewer API (the caller has
+/// already been authorized).
+pub async fn timeline_json(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<Value, ApiError> {
+    if from_ms >= to_ms || to_ms - from_ms > MAX_TIMELINE_SPAN_MS {
         return Err(ApiError::unprocessable("bad_range"));
     }
     let (from, to) = (
-        i64::try_from(range.from_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
-        i64::try_from(range.to_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
+        i64::try_from(from_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
+        i64::try_from(to_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
     );
     let from = minute_of(from);
     // The Project and every Project merged into it (alias-only merge).
-    let aliases = crate::aliases::load(&state.pool, &user_id).await?;
-    let project_id = aliases.resolve(&project_id);
+    let aliases = crate::aliases::load(&state.pool, user_id).await?;
+    let project_id = aliases.resolve(project_id);
     let members = aliases.members_of(&project_id);
 
     // Merge over every Project of the user: the cap is per user and minute.
@@ -323,7 +338,7 @@ pub async fn project_timeline(
          FROM work_buckets
          WHERE user_id = $1 AND minute_start_ms >= $2 AND minute_start_ms < $3",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(from)
     .bind(to)
     .fetch_all(&state.pool)
@@ -339,7 +354,7 @@ pub async fn project_timeline(
          WHERE user_id = $1 AND project_id = ANY($2) AND minute_start_ms >= $3 AND minute_start_ms < $4
          ORDER BY minute_start_ms, device_id",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(&members)
     .bind(from)
     .bind(to)
@@ -352,7 +367,7 @@ pub async fn project_timeline(
          WHERE user_id = $1 AND project_id = ANY($2) AND minute_start_ms >= $3 AND minute_start_ms < $4
          ORDER BY minute_start_ms, device_id",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(&members)
     .bind(from)
     .bind(to)
@@ -363,7 +378,7 @@ pub async fn project_timeline(
          WHERE user_id = $1 AND project_id = ANY($2) AND committed_at_ms >= $3 AND committed_at_ms < $4
          ORDER BY committed_at_ms, oid",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(&members)
     .bind(from)
     .bind(to)
@@ -376,7 +391,7 @@ pub async fn project_timeline(
          WHERE user_id = $1 AND window_start_ms >= $2 AND window_start_ms < $3
          ORDER BY window_start_ms, device_id",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(from - 2 * i64::try_from(MINUTE_MS).unwrap_or(60_000))
     .bind(to)
     .fetch_all(&state.pool)
@@ -488,11 +503,11 @@ pub async fn project_timeline(
             })
         })
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "project_id": project_id,
         "from_ms": from,
         "to_ms": to,
         "timeline_marks_integrity": "unsigned",
         "minutes": minutes,
-    })))
+    }))
 }

@@ -1,0 +1,333 @@
+//! The reviewer read API under `/v1/review/` (spec 5b-1). Every route takes
+//! the browser session ([`session_viewer`]); a device bearer token opens
+//! nothing here.
+//!
+//! - `GET /submissions[?colour=&unreviewed=]`: one row per submitted bundle.
+//! - `GET /submissions/{id}`: the audit report (Triage colour, reasons,
+//!   ranked Anomaly Pins, flags).
+//! - `GET /submissions/{id}/timeline[?from_ms=&to_ms=]`: the existing
+//!   per-minute timeline shape (marks labelled `unsigned`), defaulting to
+//!   the submission's span.
+//! - `GET /submissions/{id}/frames`: the Frame index stored at `complete`.
+//! - `GET /submissions/{id}/frames/{frame_id}`: one Frame. The stored blob is
+//!   re-opened in memory and the Frame hash rechecked against the index
+//!   before a single pixel is served; a tampered or missing blob is `409`
+//!   `frame_unverified` and never the image. Redacted and Expired Frames are
+//!   badges.
+//!
+//! Nothing here returns raw content: no paths, usernames, device ids, Frame
+//! text or notes (Frames carry pixels only, and only after verification).
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use traction_core::{ArchiveLimits, frame_hash_hex, open_bundle};
+
+use crate::app::AppState;
+use crate::decision::TriageInput;
+use crate::error::ApiError;
+use crate::review::session_viewer;
+use crate::views::{MAX_TIMELINE_SPAN_MS, timeline_json};
+
+/// The Verdict state of every submission until the Verdict log (ticket 11).
+const UNREVIEWED: &str = "unreviewed";
+
+fn not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found")
+}
+
+/// Logged seconds put forward in the bundle: Human Active plus Agent
+/// Compute of the stored (anonymized) triage input.
+fn submitted_sec(input: &TriageInput) -> u64 {
+    input
+        .slots
+        .iter()
+        .map(|s| u64::from(s.human_active_sec) + u64::from(s.agent_compute_sec))
+        .sum()
+}
+
+fn input_of(value: Value) -> Result<TriageInput, ApiError> {
+    serde_json::from_value(value)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    colour: Option<String>,
+    unreviewed: Option<bool>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ListRow {
+    bundle_id: String,
+    project_id: String,
+    completed_at_ms: Option<i64>,
+    colour: String,
+    reasons: Vec<String>,
+    engine_id: String,
+    failure: Option<String>,
+    input: Value,
+    pins: Value,
+    project_name: Option<String>,
+}
+
+/// `GET /v1/review/submissions`.
+pub async fn list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    session_viewer(&state, &headers).await?;
+    if let Some(colour) = &query.colour
+        && !["green", "yellow", "red"].contains(&colour.as_str())
+    {
+        return Err(ApiError::unprocessable("bad_colour"));
+    }
+    let rows: Vec<ListRow> = sqlx::query_as(
+        "SELECT b.id AS bundle_id, b.project_id, b.completed_at_ms, t.colour, t.reasons,
+                t.engine_id, t.failure, t.input, a.pins,
+                p.project_name
+         FROM bundles b
+         JOIN triage_decisions t ON t.bundle_id = b.id
+         JOIN submission_audits a ON a.bundle_id = b.id
+         LEFT JOIN projects p ON p.user_id = b.user_id AND p.project_id = b.project_id
+         WHERE b.status = 'submitted' AND ($1::text IS NULL OR t.colour = $1)
+         ORDER BY b.completed_at_ms DESC, b.id",
+    )
+    .bind(&query.colour)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut submissions = Vec::new();
+    for row in rows {
+        // Ticket 11 replaces this with the latest Verdict.
+        let verdict_state = UNREVIEWED;
+        if query.unreviewed == Some(true) && verdict_state != UNREVIEWED {
+            continue;
+        }
+        let input = input_of(row.input)?;
+        submissions.push(json!({
+            "bundle_id": row.bundle_id,
+            "project_id": row.project_id,
+            "project_name": row.project_name,
+            "completed_at_ms": row.completed_at_ms,
+            "colour": row.colour,
+            "reasons": row.reasons,
+            "engine_id": row.engine_id,
+            "failure": row.failure,
+            "submitted_sec": submitted_sec(&input),
+            "pin_count": row.pins.as_array().map_or(0, Vec::len),
+            "verdict_state": verdict_state,
+        }));
+    }
+    Ok(Json(json!({ "submissions": submissions })))
+}
+
+#[derive(sqlx::FromRow)]
+struct Submission {
+    user_id: String,
+    project_id: String,
+    colour: String,
+    reasons: Vec<String>,
+    engine_id: String,
+    rubric_version: String,
+    failure: Option<String>,
+    input: Value,
+    pins: Value,
+    flags: Value,
+    completed_at_ms: Option<i64>,
+}
+
+async fn submission(state: &AppState, bundle_id: &str) -> Result<Submission, ApiError> {
+    let row: Option<Submission> = sqlx::query_as(
+        "SELECT b.user_id, b.project_id, t.colour, t.reasons, t.engine_id, t.rubric_version,
+                t.failure, t.input, a.pins, a.flags, b.completed_at_ms
+         FROM bundles b
+         JOIN triage_decisions t ON t.bundle_id = b.id
+         JOIN submission_audits a ON a.bundle_id = b.id
+         WHERE b.id = $1 AND b.status = 'submitted'",
+    )
+    .bind(bundle_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    row.ok_or_else(not_found)
+}
+
+/// `GET /v1/review/submissions/{id}`.
+pub async fn report(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    session_viewer(&state, &headers).await?;
+    let s = submission(&state, &bundle_id).await?;
+    let input = input_of(s.input)?;
+    Ok(Json(json!({
+        "bundle_id": bundle_id,
+        "project_id": s.project_id,
+        "completed_at_ms": s.completed_at_ms,
+        "colour": s.colour,
+        "reasons": s.reasons,
+        "engine_id": s.engine_id,
+        "rubric_version": s.rubric_version,
+        "failure": s.failure,
+        "submitted_sec": submitted_sec(&input),
+        "pins": s.pins,
+        "flags": s.flags,
+        "verification": input.verification,
+        "verdict_state": UNREVIEWED,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct TimelineQuery {
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+}
+
+/// `GET /v1/review/submissions/{id}/timeline`.
+pub async fn timeline(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+    Query(range): Query<TimelineQuery>,
+) -> Result<Json<Value>, ApiError> {
+    session_viewer(&state, &headers).await?;
+    let s = submission(&state, &bundle_id).await?;
+    let (from, to) = match (range.from_ms, range.to_ms) {
+        (Some(from), Some(to)) => (from, to),
+        _ => {
+            let input = input_of(s.input)?;
+            let minutes = input
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.minute_evidence)
+                .map(|m| m.minute_start_ms);
+            let from = range.from_ms.or_else(|| minutes.clone().min()).unwrap_or(0);
+            let to = range
+                .to_ms
+                .or_else(|| minutes.max().map(|last| last + 60_000))
+                .unwrap_or(from + 60_000);
+            (from, to.min(from.saturating_add(MAX_TIMELINE_SPAN_MS)))
+        }
+    };
+    timeline_json(&state, &s.user_id, &s.project_id, from, to)
+        .await
+        .map(Json)
+}
+
+#[derive(sqlx::FromRow)]
+struct FrameRow {
+    frame_id: String,
+    frame_hash: String,
+    captured_at_ms: i64,
+    trigger: String,
+    state: String,
+}
+
+fn badge(state: &str) -> Option<&'static str> {
+    match state {
+        "redacted" => Some("REDACTED_BY_USER"),
+        "expired" => Some("EXPIRED"),
+        _ => None,
+    }
+}
+
+/// `GET /v1/review/submissions/{id}/frames`.
+pub async fn frames(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    session_viewer(&state, &headers).await?;
+    submission(&state, &bundle_id).await?;
+    let rows: Vec<FrameRow> = sqlx::query_as(
+        "SELECT frame_id, frame_hash, captured_at_ms, trigger, state FROM submission_frames
+         WHERE bundle_id = $1 ORDER BY captured_at_ms, frame_id",
+    )
+    .bind(&bundle_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let frames: Vec<Value> = rows
+        .into_iter()
+        .map(|f| {
+            json!({
+                "frame_id": f.frame_id,
+                "frame_hash": f.frame_hash,
+                "captured_at_ms": f.captured_at_ms,
+                "trigger": f.trigger,
+                "badge": badge(&f.state),
+                "state": f.state,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "frames": frames })))
+}
+
+fn unverified() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "state": "frame_unverified" })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/review/submissions/{id}/frames/{frame_id}`.
+pub async fn frame(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((bundle_id, frame_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    session_viewer(&state, &headers).await?;
+    submission(&state, &bundle_id).await?;
+    let row: Option<FrameRow> = sqlx::query_as(
+        "SELECT frame_id, frame_hash, captured_at_ms, trigger, state FROM submission_frames
+         WHERE bundle_id = $1 AND frame_id = $2",
+    )
+    .bind(&bundle_id)
+    .bind(&frame_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let row = row.ok_or_else(not_found)?;
+    if let Some(badge) = badge(&row.state) {
+        return Ok(Json(json!({ "state": badge })).into_response());
+    }
+    let key: String = sqlx::query_scalar("SELECT blob_key FROM bundles WHERE id = $1")
+        .bind(&bundle_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let bytes = state
+        .blobs
+        .get(&key)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "blob_store"))?;
+    let Some(bytes) = bytes else {
+        return Ok(unverified());
+    };
+    let limits = ArchiveLimits::for_blob_max(state.config.blob.max_bytes);
+    let wanted = row.frame_hash.clone();
+    let id = row.frame_id.clone();
+    // Re-open the bundle in memory and recheck the Frame hash; the pixels
+    // leave this function only when it matches the indexed (verified) hash.
+    let webp = tokio::task::spawn_blocking(move || {
+        let opened = open_bundle(&bytes, &limits).ok()?;
+        let (webp, salt) = opened.frame_files(&id)?;
+        (frame_hash_hex(webp, salt) == wanted).then(|| webp.to_vec())
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    let Some(webp) = webp else {
+        return Ok(unverified());
+    };
+    let mut response = webp.into_response();
+    let h = response.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}

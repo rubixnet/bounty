@@ -19,7 +19,7 @@ use crate::fanout::LiveFanout;
 use crate::partition::Month;
 use crate::rate_limit::RateLimiter;
 use crate::token::{bearer, hash_secret};
-use crate::{aliases, anchors, github_api, live, pairing, review, submission, views};
+use crate::{aliases, anchors, github_api, live, pairing, review, review_api, submission, views};
 
 /// Microseconds since the Unix epoch. Injectable so tests control time.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -110,6 +110,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/review/style.css", get(review::style))
         .route("/v1/review/me", get(review::me))
         .route("/v1/review/logout", post(review::logout))
+        .route("/v1/review/submissions", get(review_api::list))
+        .route("/v1/review/submissions/{id}", get(review_api::report))
+        .route(
+            "/v1/review/submissions/{id}/timeline",
+            get(review_api::timeline),
+        )
+        .route(
+            "/v1/review/submissions/{id}/frames",
+            get(review_api::frames),
+        )
+        .route(
+            "/v1/review/submissions/{id}/frames/{frame_id}",
+            get(review_api::frame),
+        )
         .layer(DefaultBodyLimit::max(cap))
         // The local blob store's upload route carries the whole bundle, so it
         // has its own (64 MB `[blob] max_bytes`) body limit.

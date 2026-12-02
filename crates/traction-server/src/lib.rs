@@ -35,6 +35,7 @@ pub mod partition;
 pub mod provenance;
 pub mod rate_limit;
 pub mod review;
+pub mod review_api;
 pub mod store;
 pub mod submission;
 pub mod token;

@@ -51,6 +51,8 @@ async fn rig_with(url: &str, engine: Option<Arc<dyn DecisionEngine>>) -> Rig {
     let now = Arc::new(AtomicU64::new(T0));
     let blobs = tempfile::tempdir().unwrap();
     let mut config = config_trusting_ci();
+    // The dev user who pairs the devices is also a listed reviewer.
+    config.roles.reviewers = vec![config.auth.dev_sub.clone()];
     config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
     let fake = gh::start().await;
     let app_key = tempfile::tempdir().unwrap();
@@ -1615,4 +1617,323 @@ async fn a_later_private_sync_sets_the_audit_flag_and_leaves_the_pins_and_colour
     assert_eq!(a.flags["repo_visibility_changed"], true);
     assert!(a.pins.is_empty());
     assert_eq!(decision(&rig, &id).await.colour, "green");
+}
+
+// ---- Step 5b: the reviewer read API and the Frame index ------------------
+
+/// A reviewer session for the rig's dev user (listed under `[roles]`).
+async fn reviewer_cookie(rig: &Rig) -> Vec<(&'static str, String)> {
+    let reply = http(
+        "GET",
+        format!("{}/auth/review", rig.server.base),
+        None,
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, 302, "{}", reply.body);
+    let session = reply
+        .set_cookies
+        .iter()
+        .find(|c| c.starts_with("traction_review=") && c.contains("Path=/v1/review;"))
+        .expect("session cookie");
+    let value = session.split(';').next().unwrap().to_owned();
+    vec![("cookie", value)]
+}
+
+async fn review_get(rig: &Rig, path: &str, cookie: &[(&'static str, String)]) -> Reply {
+    http(
+        "GET",
+        format!("{}/v1/review{path}", rig.server.base),
+        None,
+        cookie.to_vec(),
+        None,
+    )
+    .await
+}
+
+/// A raw GET: status, content type and body bytes (for the image route).
+async fn review_get_raw(
+    rig: &Rig,
+    path: &str,
+    cookie: &[(&'static str, String)],
+) -> (u16, String, Vec<u8>) {
+    let url = format!("{}/v1/review{path}", rig.server.base);
+    let cookie = cookie[0].1.clone();
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent.get(&url).header("cookie", &cookie).call().unwrap();
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = response.body_mut().read_to_vec().unwrap();
+        (status, content_type, bytes)
+    })
+    .await
+    .unwrap()
+}
+
+async fn framed_submission(rig: &Rig, redact: &[usize]) -> (String, Vec<Shot>) {
+    let shots = scheduled_shots();
+    let (chain, token) = framed_device(rig, &shots).await;
+    let bundle = framed_bundle(&chain, entries(&shots, redact));
+    let id = submit(rig, &token, &archive_of(&bundle, &files(&shots, redact))).await;
+    (id, shots)
+}
+
+#[tokio::test]
+async fn every_review_read_route_is_reviewer_session_gated() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (id, shots) = framed_submission(&rig, &[]).await;
+    let frame = &shots[0].record.frame_id;
+    let paths = [
+        "/submissions".to_owned(),
+        format!("/submissions/{id}"),
+        format!("/submissions/{id}/timeline"),
+        format!("/submissions/{id}/frames"),
+        format!("/submissions/{id}/frames/{frame}"),
+    ];
+    let (_, device_token, _) = rig.paired(2).await;
+    for path in &paths {
+        let anon = review_get(&rig, path, &[]).await;
+        assert_eq!(anon.status, 401, "{path}");
+        // A valid device bearer token (of a listed reviewer) opens nothing.
+        let device = http(
+            "GET",
+            format!("{}/v1/review{path}", rig.server.base),
+            Some(device_token.clone()),
+            vec![],
+            None,
+        )
+        .await;
+        assert_eq!(device.status, 401, "{path}");
+    }
+    let cookie = reviewer_cookie(&rig).await;
+    for path in &paths {
+        let ok = review_get(&rig, path, &cookie).await;
+        assert_eq!(ok.status, 200, "{path}: {}", ok.body);
+    }
+}
+
+#[tokio::test]
+async fn the_frame_index_is_stored_at_complete_from_the_verified_bundle() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (id, shots) = framed_submission(&rig, &[1]).await;
+    let rows: Vec<(String, String, i64, String, String)> = sqlx::query_as(
+        "SELECT frame_id, frame_hash, captured_at_ms, trigger, state FROM submission_frames
+         WHERE bundle_id = $1 ORDER BY captured_at_ms",
+    )
+    .bind(&id)
+    .fetch_all(&rig.server.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), shots.len());
+    for (row, shot) in rows.iter().zip(&shots) {
+        assert_eq!(row.0, shot.record.frame_id);
+        assert_eq!(row.1, shot.record.frame_hash);
+        assert_eq!(row.2, shot.record.captured_at_ms as i64);
+        assert_eq!(row.3, "scheduled");
+    }
+    assert_eq!(rows[1].4, "redacted");
+    assert_eq!(rows[0].4, "available");
+}
+
+#[tokio::test]
+async fn a_failed_verification_indexes_no_frames() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let bad = submit(
+        &rig,
+        &token,
+        &bundle_bytes(&chain, 4, Some(vec![bucket(T0, 60)])),
+    )
+    .await;
+    assert_ne!(decision(&rig, &bad).await.failure, None);
+    let none: i64 = sqlx::query_scalar("SELECT count(*) FROM submission_frames")
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(none, 0);
+}
+
+#[tokio::test]
+async fn the_list_report_timeline_and_index_read_back_without_raw_content() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (id, shots) = framed_submission(&rig, &[1]).await;
+    let cookie = reviewer_cookie(&rig).await;
+
+    let list = review_get(&rig, "/submissions", &cookie).await;
+    let list: Value = serde_json::from_str(&list.body).unwrap();
+    let rows = list["submissions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["bundle_id"], id.as_str());
+    assert_eq!(row["colour"], "green");
+    assert_eq!(row["verdict_state"], "unreviewed");
+    assert_eq!(row["pin_count"], 0);
+    assert!(row["reasons"].is_array());
+    // The honest fixture: 4 windows x 2 minutes, Human Active 40 + 30 and 20 s of
+    // Agent Compute per minute.
+    assert_eq!(row["submitted_sec"], WINDOWS * (70 + 2 * 20));
+
+    // Filters: colour, unreviewed.
+    for (query, count) in [
+        ("?colour=green", 1),
+        ("?colour=red", 0),
+        ("?colour=yellow", 0),
+        ("?unreviewed=true", 1),
+        ("?colour=green&unreviewed=true", 1),
+        ("?unreviewed=false", 1),
+    ] {
+        let r = review_get(&rig, &format!("/submissions{query}"), &cookie).await;
+        assert_eq!(r.status, 200, "{query}: {}", r.body);
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(v["submissions"].as_array().unwrap().len(), count, "{query}");
+    }
+    let bad = review_get(&rig, "/submissions?colour=purple", &cookie).await;
+    assert_eq!(bad.status, 422);
+
+    let report = review_get(&rig, &format!("/submissions/{id}"), &cookie).await;
+    let report: Value = serde_json::from_str(&report.body).unwrap();
+    assert_eq!(report["colour"], "green");
+    assert!(report["pins"].is_array());
+    assert_eq!(report["flags"]["repo_visibility_changed"], false);
+    assert_eq!(report["verdict_state"], "unreviewed");
+    assert!(report["engine_id"].is_string());
+
+    let timeline = review_get(&rig, &format!("/submissions/{id}/timeline"), &cookie).await;
+    let timeline: Value = serde_json::from_str(&timeline.body).unwrap();
+    assert_eq!(timeline["timeline_marks_integrity"], "unsigned");
+    assert_eq!(timeline["minutes"].as_array().unwrap().len(), 8);
+
+    let index = review_get(&rig, &format!("/submissions/{id}/frames"), &cookie).await;
+    let index: Value = serde_json::from_str(&index.body).unwrap();
+    let frames = index["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), shots.len());
+    assert_eq!(frames[0]["state"], "available");
+    assert_eq!(frames[1]["state"], "redacted");
+    assert_eq!(frames[1]["badge"], "REDACTED_BY_USER");
+    assert_eq!(frames[0]["frame_hash"], shots[0].record.frame_hash.as_str());
+    assert_eq!(frames[0]["trigger"], "scheduled");
+
+    // Canary: nothing from the heartbeat's Project metadata (paths, OS
+    // username) appears in any review payload.
+    for path in [
+        "/submissions".to_owned(),
+        format!("/submissions/{id}"),
+        format!("/submissions/{id}/timeline"),
+        format!("/submissions/{id}/frames"),
+    ] {
+        let r = review_get(&rig, &path, &cookie).await;
+        for canary in ["/home/u/demo", "~/demo", "os_username"] {
+            assert!(!r.body.contains(canary), "{path} leaks {canary}");
+        }
+    }
+    let unknown = review_get(&rig, "/submissions/nope", &cookie).await;
+    assert_eq!(unknown.status, 404);
+}
+
+#[tokio::test]
+async fn a_frame_is_served_only_after_its_hash_is_rechecked() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (id, shots) = framed_submission(&rig, &[1]).await;
+    let cookie = reviewer_cookie(&rig).await;
+    let path = |n: usize| format!("/submissions/{id}/frames/{}", shots[n].record.frame_id);
+
+    // Verified: the stored pixels, as an image.
+    let (status, content_type, bytes) = review_get_raw(&rig, &path(0), &cookie).await;
+    assert_eq!((status, content_type.as_str()), (200, "image/webp"));
+    assert_eq!(bytes, shots[0].webp);
+
+    // A user Redaction is a badge, never pixels.
+    let redacted = review_get(&rig, &path(1), &cookie).await;
+    assert_eq!(redacted.status, 200);
+    let v: Value = serde_json::from_str(&redacted.body).unwrap();
+    assert_eq!(v["state"], "REDACTED_BY_USER");
+
+    let missing = review_get(&rig, &format!("/submissions/{id}/frames/1-00"), &cookie).await;
+    assert_eq!(missing.status, 404);
+
+    // Tampering with the stored blob (a well-formed archive of the same
+    // bundle whose Frame 0 pixels are another image) is `frame_unverified`.
+    let stored = rig
+        ._blobs
+        .path()
+        .join(format!("bundles/{id}.traction-bundle"));
+    let honest = std::fs::read(&stored).unwrap();
+    let opened = traction_core::open_bundle(
+        &honest,
+        &traction_core::ArchiveLimits::for_blob_max(64 << 20),
+    )
+    .unwrap();
+    let swapped: Vec<(String, Vec<u8>, Vec<u8>)> = shots
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(i, s)| {
+            let webp = if i == 0 {
+                WEBPS[1].to_vec()
+            } else {
+                s.webp.clone()
+            };
+            (s.record.frame_id.clone(), webp, s.salt.clone())
+        })
+        .collect();
+    std::fs::write(&stored, archive_of(&opened.bundle, &swapped)).unwrap();
+    let (status, content_type, bytes) = review_get_raw(&rig, &path(0), &cookie).await;
+    assert_eq!(status, 409);
+    assert!(
+        content_type.starts_with("application/json"),
+        "{content_type}"
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["state"], "frame_unverified");
+    assert!(!bytes.windows(4).any(|w| w == b"RIFF"), "no image bytes");
+    // The other Frames of that blob still verify on their own hash.
+    let (status, _, bytes) = review_get_raw(&rig, &path(2), &cookie).await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, shots[2].webp);
+
+    // A missing blob is `frame_unverified` too.
+    std::fs::remove_file(&stored).unwrap();
+    let (status, _, bytes) = review_get_raw(&rig, &path(0), &cookie).await;
+    assert_eq!(status, 409);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["state"], "frame_unverified");
+}
+
+#[tokio::test]
+async fn an_expired_frame_is_a_badge_not_pixels() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (id, shots) = framed_submission(&rig, &[]).await;
+    sqlx::query("UPDATE submission_frames SET state = 'expired' WHERE frame_id = $1")
+        .bind(&shots[0].record.frame_id)
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    let cookie = reviewer_cookie(&rig).await;
+    let r = review_get(
+        &rig,
+        &format!("/submissions/{id}/frames/{}", shots[0].record.frame_id),
+        &cookie,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["state"], "EXPIRED");
 }

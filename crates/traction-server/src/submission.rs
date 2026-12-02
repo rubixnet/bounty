@@ -45,8 +45,8 @@ use traction_core::sync::{
     BundleCompleteResponse, BundleStartRequest, BundleStartResponse, validate_project_id,
 };
 use traction_core::{
-    ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameRecord, TRACTION_RULES_1,
-    VerifyingKeyHex, WorkBucket, open_bundle, verify_opened,
+    ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameEntry, FrameRecord,
+    RedactionReason, TRACTION_RULES_1, VerifyingKeyHex, WorkBucket, open_bundle, verify_opened,
 };
 
 use crate::app::{AppState, Device, authenticate};
@@ -200,7 +200,8 @@ pub async fn complete(
         return Err(ApiError::new(StatusCode::CONFLICT, "size_mismatch"));
     }
 
-    let input = evaluate(&state, &device, &project_id, &bytes).await?;
+    let mut frame_index = Vec::new();
+    let input = evaluate(&state, &device, &project_id, &bytes, &mut frame_index).await?;
     let triage = decide(state.engine.as_ref(), &input).await;
     let pins = crate::audit::build_pins(&input, &triage, &state.config.heuristic);
     let pins_json = serde_json::to_value(&pins)
@@ -244,6 +245,27 @@ pub async fn complete(
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
+        // The Frame index of a verified bundle (a failed one lists none).
+        for entry in &frame_index {
+            let state = match entry.reason {
+                Some(RedactionReason::User) => "redacted",
+                Some(RedactionReason::Expired) => "expired",
+                None => "available",
+            };
+            sqlx::query(
+                "INSERT INTO submission_frames
+                    (bundle_id, frame_id, frame_hash, captured_at_ms, trigger, state)
+                 VALUES ($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(&bundle_id)
+            .bind(&entry.record.frame_id)
+            .bind(&entry.record.frame_hash)
+            .bind(to_i64(entry.record.captured_at_ms))
+            .bind(entry.record.trigger.as_str())
+            .bind(state)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     tx.commit().await?;
     Ok(done())
@@ -296,6 +318,7 @@ pub async fn evaluate(
     device: &Device,
     project_id: &str,
     bytes: &[u8],
+    frame_index: &mut Vec<FrameEntry>,
 ) -> Result<TriageInput, ApiError> {
     let submission_ref = random_hex(8);
     let width = TRACTION_RULES_1.activity_rollup_ms;
@@ -601,6 +624,7 @@ pub async fn evaluate(
         .map(|(_, webp)| webp.to_vec())
         .collect();
 
+    frame_index.extend(bundle.frames.iter().cloned());
     let chain = &report.chain;
     Ok(TriageInput {
         submission_ref,
