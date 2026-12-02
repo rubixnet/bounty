@@ -21,3 +21,5 @@ Acceptance criteria:
 **Verification:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` (Postgres tests need `TRACTION_TEST_DATABASE_URL` + `TRACTION_REQUIRE_DB=1`, Linux CI only per ADR 0006). TDD, red first. No mocks of core mechanics; only external services (GitHub, Jev, Airtable) may be local test HTTP servers. No raw content in any payload, table, report or UI.
 
 ## Comments
+
+Built `tests/common/review_fixtures.rs` (A real struggle, B scripted loop; raw events, presence and commits seeded into each real daemon DB, then real finalizer under traction-rules/2, real sync/Anchors, `submit_project`) and `tests/review_proxy.rs`. B top pin is impossible_offline_cloud_session (also zero_change_stretch); A has no red pin. Added `docs/walkthrough-step-5.md` with an empty result table. Deviation: events go straight into the daemon SQLite tables (as e2e_daemon.rs does), not via the HTTP bus. Live OpenCode loop deferred to ticket 18.

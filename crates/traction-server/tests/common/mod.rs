@@ -10,6 +10,7 @@
 pub mod airtable;
 pub mod github;
 pub mod idp;
+pub mod review_fixtures;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
