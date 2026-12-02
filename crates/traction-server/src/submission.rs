@@ -282,6 +282,7 @@ fn failed(code: &str, submission_ref: String) -> TriageInput {
         slots: Vec::new(),
         review: ReviewContext::Submitted,
         frame_timing: FrameTiming::default(),
+        frame_static: Default::default(),
         // A failed bundle never sends a Frame anywhere.
         frames: Vec::new(),
     }
@@ -624,6 +625,26 @@ pub async fn evaluate(
         .map(|(_, webp)| webp.to_vec())
         .collect();
 
+    // The static and duplicate Frame check: every verified, unredacted Frame
+    // of the bundle, in memory; only the counts survive.
+    let to_check: Vec<crate::frame_static::VerifiedFrame<'_>> = bundle
+        .frames
+        .iter()
+        .filter(|f| !f.redacted)
+        .filter_map(|f| {
+            opened.frame_files(&f.record.frame_id).map(|(webp, _)| {
+                crate::frame_static::VerifiedFrame {
+                    frame_hash: &f.record.frame_hash,
+                    webp,
+                }
+            })
+        })
+        .collect();
+    let frame_static = crate::frame_static::check(
+        &to_check,
+        state.config.heuristic.static_frame_max_luma_stddev,
+    );
+
     frame_index.extend(bundle.frames.iter().cloned());
     let chain = &report.chain;
     Ok(TriageInput {
@@ -644,6 +665,7 @@ pub async fn evaluate(
         slots: slots.into_values().collect(),
         review: ReviewContext::Submitted,
         frame_timing,
+        frame_static,
         frames,
     })
 }

@@ -173,6 +173,15 @@ pub struct Heuristic {
     /// this share of the scheduled Frames that name a Capture Nonce (never
     /// Red on its own; below it the code is informational).
     pub frame_timing_mismatch_share: f64,
+    /// Yellow: near-uniform or duplicate Frames at or above this share of the
+    /// checked Frames (attack 3, a forked daemon shipping blank or frozen
+    /// screens). Never Red on its own.
+    pub static_frame_share: f64,
+    /// The check needs at least this many decodable Frames before it can fire.
+    pub static_frame_min_frames: u32,
+    /// A Frame is near-uniform when its luma standard deviation (0..=255) is
+    /// at or below this.
+    pub static_frame_max_luma_stddev: f64,
 }
 
 impl Default for Heuristic {
@@ -186,6 +195,9 @@ impl Default for Heuristic {
             redacted_yellow_pct: 25.0,
             impossible_offline_share: 0.10,
             frame_timing_mismatch_share: 0.10,
+            static_frame_share: 0.50,
+            static_frame_min_frames: 4,
+            static_frame_max_luma_stddev: 2.0,
         }
     }
 }
@@ -205,6 +217,7 @@ impl Heuristic {
                 "frame_timing_mismatch_share",
                 self.frame_timing_mismatch_share,
             ),
+            ("static_frame_share", self.static_frame_share),
         ] {
             if !unit(v) {
                 return Err(format!("`heuristic.{name}` must be in 0..=1"));
@@ -218,6 +231,15 @@ impl Heuristic {
         }
         if !(self.impossible_offline_share > 0.0 && self.impossible_offline_share <= 1.0) {
             return Err("`heuristic.impossible_offline_share` must be in (0, 1]".into());
+        }
+        if self.static_frame_share == 0.0 {
+            return Err("`heuristic.static_frame_share` must be in (0, 1]".into());
+        }
+        if self.static_frame_min_frames == 0 {
+            return Err("`heuristic.static_frame_min_frames` must be positive".into());
+        }
+        if !(0.0..=64.0).contains(&self.static_frame_max_luma_stddev) {
+            return Err("`heuristic.static_frame_max_luma_stddev` must be in 0..=64".into());
         }
         Ok(())
     }
@@ -920,6 +942,9 @@ mod tests {
         assert_eq!(h.zero_change_stretch_minutes, 30);
         assert_eq!(h.redacted_yellow_pct, 25.0);
         assert_eq!(h.impossible_offline_share, 0.10);
+        assert_eq!(h.static_frame_share, 0.50);
+        assert_eq!(h.static_frame_min_frames, 4);
+        assert_eq!(h.static_frame_max_luma_stddev, 2.0);
     }
 
     #[test]
@@ -940,6 +965,11 @@ mod tests {
             "impossible_offline_share = 1.5",
             "red_late_share = 2",
             "long_run_minutes = 90",
+            "static_frame_share = 0",
+            "static_frame_share = 1.5",
+            "static_frame_min_frames = 0",
+            "static_frame_max_luma_stddev = -1",
+            "static_frame_max_luma_stddev = 65",
         ] {
             assert!(
                 Config::parse(&format!("[heuristic]\n{bad}\n")).is_err(),

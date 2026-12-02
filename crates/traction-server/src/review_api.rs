@@ -702,6 +702,7 @@ mod tests {
             slots,
             review: Default::default(),
             frame_timing: Default::default(),
+            frame_static: Default::default(),
             frames: vec![],
         }
     }

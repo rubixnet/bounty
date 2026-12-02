@@ -1,0 +1,127 @@
+//! The static and duplicate Frame check (Step 5c, red-team attack 3): a forked
+//! daemon can sign a perfectly consistent chain and still ship blank, black
+//! or frozen screens. This is a pure function over verified Frame pixels,
+//! computed in memory at `complete`: decoded pixels are summarised into counts
+//! and dropped. Nothing but the counts of [`FrameStatic`] leaves this module.
+//!
+//! - **Near-uniform**: the luma standard deviation of the whole image is at or
+//!   below `[heuristic] static_frame_max_luma_stddev`.
+//! - **Duplicate**: the decoded pixels are identical to an earlier Frame's. The
+//!   `frame_hash` is salted per Frame, so it never repeats for a fresh
+//!   capture; a repeated `frame_hash` (the same record shipped twice) is a
+//!   duplicate too.
+
+use std::collections::HashSet;
+use std::io::Cursor;
+
+use image_webp::WebPDecoder;
+use sha2::{Digest, Sha256};
+
+use crate::decision::FrameStatic;
+use crate::transcode::MAX_SOURCE_PIXELS;
+
+/// One verified Frame as the check sees it: its signed hash and its WebP.
+pub struct VerifiedFrame<'a> {
+    pub frame_hash: &'a str,
+    pub webp: &'a [u8],
+}
+
+/// Luma standard deviation (0..=255 scale) of RGB or RGBA pixels, in integer
+/// maths. `None` for no pixels.
+pub fn luma_stddev(pixels: &[u8], channels: usize) -> Option<f64> {
+    let (mut n, mut sum, mut sum_sq) = (0u64, 0u64, 0u64);
+    for px in pixels.chunks_exact(channels) {
+        let luma = (u64::from(px[0]) * 77 + u64::from(px[1]) * 150 + u64::from(px[2]) * 29) >> 8;
+        n += 1;
+        sum += luma;
+        sum_sq += luma * luma;
+    }
+    if n == 0 {
+        return None;
+    }
+    let mean = sum as f64 / n as f64;
+    Some((sum_sq as f64 / n as f64 - mean * mean).max(0.0).sqrt())
+}
+
+/// Counts the near-uniform and duplicate Frames of `frames`. A Frame that does
+/// not decode is not counted (the Jev path reports it as a skipped frame).
+pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64) -> FrameStatic {
+    let mut out = FrameStatic::default();
+    let mut seen_pixels: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_hashes: HashSet<&str> = HashSet::new();
+    for frame in frames {
+        let Ok(mut decoder) = WebPDecoder::new(Cursor::new(frame.webp)) else {
+            continue;
+        };
+        let (width, height) = decoder.dimensions();
+        if decoder.is_animated() || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
+            continue;
+        }
+        let channels = if decoder.has_alpha() { 4 } else { 3 };
+        let Some(size) = decoder.output_buffer_size() else {
+            continue;
+        };
+        let mut pixels = vec![0u8; size];
+        if decoder.read_image(&mut pixels).is_err() {
+            continue;
+        }
+        out.checked_frames += 1;
+        let uniform = luma_stddev(&pixels, channels).is_some_and(|s| s <= max_luma_stddev);
+        let digest: [u8; 32] = Sha256::digest(&pixels).into();
+        let duplicate = !seen_pixels.insert(digest) | !seen_hashes.insert(frame.frame_hash);
+        out.uniform_frames += u32::from(uniform);
+        out.duplicate_frames += u32::from(duplicate);
+        out.static_frames += u32::from(uniform || duplicate);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &[u8] = include_bytes!("../tests/data/frames/normal_1280x800.webp");
+
+    #[test]
+    fn a_flat_image_has_no_spread_and_a_busy_one_does() {
+        let flat = [0x20u8, 0x20, 0x20].repeat(64);
+        assert_eq!(luma_stddev(&flat, 3), Some(0.0));
+        let busy: Vec<u8> = (0..64u8).flat_map(|i| [i * 4, i * 3, i * 2]).collect();
+        assert!(luma_stddev(&busy, 3).unwrap() > 20.0);
+        assert_eq!(luma_stddev(&[], 3), None);
+    }
+
+    #[test]
+    fn a_real_screenshot_is_static_only_when_repeated() {
+        let frame = |hash| VerifiedFrame {
+            frame_hash: hash,
+            webp: FIXTURE,
+        };
+        let one = check(&[frame("a")], 2.0);
+        assert_eq!((one.checked_frames, one.static_frames), (1, 0));
+        let twice = check(&[frame("a"), frame("b")], 2.0);
+        assert_eq!(
+            (
+                twice.checked_frames,
+                twice.duplicate_frames,
+                twice.static_frames
+            ),
+            (2, 1, 1)
+        );
+        // The same signed hash twice is a duplicate even with other pixels.
+        let same_hash = check(&[frame("a"), frame("a")], 2.0);
+        assert_eq!(same_hash.duplicate_frames, 1);
+    }
+
+    #[test]
+    fn garbage_bytes_are_skipped_not_counted() {
+        let out = check(
+            &[VerifiedFrame {
+                frame_hash: "a",
+                webp: b"not a webp",
+            }],
+            2.0,
+        );
+        assert_eq!(out, FrameStatic::default());
+    }
+}

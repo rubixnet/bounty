@@ -71,6 +71,10 @@ pub mod reasons {
     /// `[heuristic] frame_timing_mismatch_share`, informational below).
     pub const FRAME_TIMING_MISMATCH: &str = "frame_timing_mismatch";
     /// Informational: scheduled Frames from local jitter (no nonce).
+    /// Yellow (5c): near-uniform or duplicate Frames at or above
+    /// `[heuristic] static_frame_share` of the checked Frames (and at least
+    /// `static_frame_min_frames`); never Red on its own.
+    pub const STATIC_FRAMES: &str = "static_frames";
     pub const LOCAL_JITTER_FRAMES: &str = "local_jitter_frames";
     /// Informational: an `expired` claim on a Frame younger than 45 days
     /// (counted as a user redaction).
@@ -223,6 +227,20 @@ pub struct FrameTiming {
     pub local_jitter_frames: u32,
 }
 
+/// Counts from the static and duplicate Frame check ([`crate::frame_static`]):
+/// value-free, the only thing kept of the pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameStatic {
+    /// Verified, unredacted Frames that decoded.
+    pub checked_frames: u32,
+    /// Of those, near-uniform images.
+    pub uniform_frames: u32,
+    /// Of those, repeats of an earlier Frame's pixels or `frame_hash`.
+    pub duplicate_frames: u32,
+    /// Frames that are uniform or a duplicate (each counted once).
+    pub static_frames: u32,
+}
+
 /// Anchor-derived flags, counted over the submitted Project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorFlags {
@@ -255,6 +273,8 @@ pub struct TriageInput {
     pub review: ReviewContext,
     #[serde(default)]
     pub frame_timing: FrameTiming,
+    #[serde(default)]
+    pub frame_static: FrameStatic,
     /// Verified, unredacted WebP Frames of the submission's timeline, sampled
     /// evenly up to `[jev] max_frames` (S3). Never serialized, so never
     /// stored with the decision; empty for a failed bundle.
@@ -348,6 +368,7 @@ mod tests {
             slots: vec![],
             review: ReviewContext::Submitted,
             frame_timing: Default::default(),
+            frame_static: Default::default(),
             frames: vec![],
         }
     }

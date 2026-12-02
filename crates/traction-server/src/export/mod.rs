@@ -210,6 +210,7 @@ mod tests {
             slots: vec![slot],
             review: Default::default(),
             frame_timing: Default::default(),
+            frame_static: Default::default(),
             frames: vec![],
         };
         input.verification.failure = failure.map(str::to_owned);

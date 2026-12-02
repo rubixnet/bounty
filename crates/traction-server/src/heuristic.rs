@@ -284,6 +284,16 @@ impl HeuristicEngine {
                 info.push(reasons::FRAME_TIMING_MISMATCH.to_owned());
             }
         }
+        let st = &input.frame_static;
+        if st.checked_frames >= c.static_frame_min_frames
+            && at_least(
+                u64::from(st.static_frames),
+                u64::from(st.checked_frames),
+                c.static_frame_share,
+            )
+        {
+            yellow.push(reasons::STATIC_FRAMES.to_owned());
+        }
         if timing.local_jitter_frames > 0 {
             info.push(reasons::LOCAL_JITTER_FRAMES.to_owned());
         }
@@ -375,6 +385,7 @@ mod tests {
             slots: (0..3).map(honest_slot).collect(),
             review: crate::decision::ReviewContext::Submitted,
             frame_timing: Default::default(),
+            frame_static: Default::default(),
             frames: Vec::new(),
         }
     }

@@ -538,7 +538,7 @@ An Anomaly Pin (`traction-core::audit::AnomalyPin`, canonical lower-snake JSON):
 
 ```text
 { "kind": "chain_failure" | "redacted_share" | "impossible_offline_cloud_session"
-        | "synthetic_hid" | "zero_change_stretch" | "engine_reason",
+        | "synthetic_hid" | "zero_change_stretch" | "static_frames" | "engine_reason",
   "start_ms": u64, "end_ms": u64 (exclusive; 0..0 when the bundle has no minutes),
   "severity": "info" | "yellow" | "red",
   "reason_code": "<stable code>",
@@ -555,8 +555,9 @@ An Anomaly Pin (`traction-core::audit::AnomalyPin`, canonical lower-snake JSON):
 | `impossible_offline_cloud_session` | server `offline_buffered` AND signed `agent_cloud_sec > 0` | yellow when the Project's offline share of `agent_cloud_sec` is at or above `impossible_offline_share`, else info; never red | run of minutes (magnitude: cloud seconds) |
 | `synthetic_hid` | signed `injected_hid_detected` minutes | red or yellow by `red_injected_share` of the injected minutes' signed time (an injected minute credits no Human Active Time, so its whole `human + agent` time counts) | run of minutes |
 | `zero_change_stretch` | signed `file_mutations`, `commits_human`, `commits_agent` vs `human_active_sec`, `agent_compute_sec` | yellow | stretch of at least `zero_change_stretch_minutes` (magnitude: minutes) |
+| `static_frames` | decoded verified Frame pixels, in memory only (`frame_static`): near-uniform images (luma stddev at or below `static_frame_max_luma_stddev`) and repeats of an earlier Frame's pixels or `frame_hash` | yellow | static Frames at or above `static_frame_share` of at least `static_frame_min_frames` checked Frames (magnitude: static Frames) |
 | `engine_reason` | a colour-changing reason with no stretch of its own: `clock_skew`, `key_discontinuity`, `late_anchor`, `frame_timing_mismatch` (info below its share), `multi_device_overlap`, `self_built`, `low_credit_ratio`, `unanchored_tail`, `offline_buffered`, and Jev `jev_*` / `frame_skip_share` / `engine_error` codes | by the engine's colour for it | submission |
 
 **`HeuristicEngine` (`heuristic/2`).** Pure function of `TriageInput`, zero network. New reason codes: `zero_change_stretch` (Yellow), `impossible_offline_cloud_session` (Yellow), `redacted_share` (Yellow), `repo_visibility_changed` (flag only, never changes the colour). `long_run_without_marks` is retired (`docs/adr/0008`). `JevEngine` is unchanged: it can only escalate and is still skipped when Red.
 
-**`[heuristic]` thresholds** (server config, never the core Ruleset): `zero_change_stretch_minutes` (default 30, must be positive), `redacted_yellow_pct` (25.0, in (0, 100]), `impossible_offline_share` (0.10, in (0, 1]), alongside the existing `red_injected_share`, `red_late_share`, `multi_device_overlap_share`, `yellow_credit_ratio` and `frame_timing_mismatch_share`. Unknown keys are refused, so a stale `long_run_*` key is a config error. `[github] check_staleness_sec` (900) bounds how old a stored visibility check may be at upload start.
+**`[heuristic]` thresholds** (server config, never the core Ruleset): `zero_change_stretch_minutes` (default 30, must be positive), `redacted_yellow_pct` (25.0, in (0, 100]), `impossible_offline_share` (0.10, in (0, 1]), `static_frame_share` (0.50, in (0, 1]), `static_frame_min_frames` (4, positive), `static_frame_max_luma_stddev` (2.0, in 0..=64), alongside the existing `red_injected_share`, `red_late_share`, `multi_device_overlap_share`, `yellow_credit_ratio` and `frame_timing_mismatch_share`. Unknown keys are refused, so a stale `long_run_*` key is a config error. `[github] check_staleness_sec` (900) bounds how old a stored visibility check may be at upload start.

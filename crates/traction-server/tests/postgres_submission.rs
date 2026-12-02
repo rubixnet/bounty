@@ -827,6 +827,26 @@ const NONCE_KEY: [u8; 32] = [0x42; 32];
 const NONCE_ISSUED: u64 = T0 - 600_000;
 const WINDOWS: u64 = 4;
 
+/// A real, distinct, non-uniform screen per index: an honest daemon never
+/// captures the same pixels twice, and the static Frame check (5c) would
+/// rightly flag fixtures that did.
+fn varied_webp(n: usize) -> Vec<u8> {
+    let (w, h) = (1280usize, 800usize);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.extend_from_slice(&[
+                (x * 255 / w) as u8,
+                (y * 255 / h) as u8,
+                ((x ^ y) as u8).wrapping_add((n as u8).wrapping_mul(37)),
+            ]);
+        }
+    }
+    webp::Encoder::from_rgb(&rgb, w as u32, h as u32)
+        .encode(80.0)
+        .to_vec()
+}
+
 /// One Frame: its signed record and files.
 #[derive(Clone)]
 struct Shot {
@@ -844,7 +864,7 @@ fn scheduled_shots() -> Vec<Shot> {
         if t >= T0 {
             let captured = t + 2_500;
             let n = shots.len();
-            let webp = WEBPS[n % 2].to_vec();
+            let webp = varied_webp(n);
             let salt = vec![n as u8 + 1; 16];
             shots.push(Shot {
                 record: FrameRecord {

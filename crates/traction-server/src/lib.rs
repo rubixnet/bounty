@@ -25,6 +25,7 @@ pub mod export;
 pub mod fanout;
 pub mod flamegraph;
 pub mod frame_schedule;
+pub mod frame_static;
 pub mod github;
 pub mod github_api;
 pub mod heuristic;

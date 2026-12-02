@@ -96,6 +96,7 @@ fn input() -> Value {
         slots: vec![slot],
         review: Default::default(),
         frame_timing: Default::default(),
+        frame_static: Default::default(),
         frames: vec![],
     })
     .unwrap()

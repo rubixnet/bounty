@@ -156,6 +156,16 @@ pub fn build_pins(input: &TriageInput, triage: &Triage, c: &Heuristic) -> Vec<An
         ));
     }
 
+    // Static Frames (attack 3): one pin, ranked by the number of static Frames.
+    if fired(reasons::STATIC_FRAMES) {
+        pins.push(whole(
+            PinKind::StaticFrames,
+            PinSeverity::Yellow,
+            reasons::STATIC_FRAMES,
+            Some(u64::from(input.frame_static.static_frames)),
+        ));
+    }
+
     // Colour-changing engine reasons with no stretch of their own.
     let flags = &input.flags;
     let timing = &input.frame_timing;
@@ -262,6 +272,7 @@ mod tests {
             }],
             review: Default::default(),
             frame_timing: Default::default(),
+            frame_static: Default::default(),
             frames: vec![],
         }
     }
@@ -278,6 +289,35 @@ mod tests {
         let (triage, pins) = pins_of(&input_of((0..40).map(evidence).collect()));
         assert_eq!(triage.colour, TriageColour::Green, "{:?}", triage.reasons);
         assert!(pins.is_empty());
+    }
+
+    #[test]
+    fn static_frames_over_the_share_are_one_yellow_pin_and_below_it_nothing() {
+        let mut input = input_of((0..40).map(evidence).collect());
+        input.frame_static = crate::decision::FrameStatic {
+            checked_frames: 8,
+            static_frames: 4,
+            duplicate_frames: 4,
+            uniform_frames: 0,
+        };
+        let (triage, pins) = pins_of(&input);
+        assert_eq!(triage.colour, TriageColour::Yellow);
+        let pin = pins
+            .iter()
+            .find(|p| p.kind == PinKind::StaticFrames)
+            .expect("a static frames pin");
+        assert_eq!(pin.reason_code, reasons::STATIC_FRAMES);
+        assert_eq!(pin.severity, PinSeverity::Yellow);
+        assert_eq!(pin.magnitude, Some(4));
+        // Below the share, and below the minimum count, it stays silent.
+        input.frame_static.static_frames = 3;
+        assert!(pins_of(&input).1.is_empty());
+        input.frame_static = crate::decision::FrameStatic {
+            checked_frames: 3,
+            static_frames: 3,
+            ..Default::default()
+        };
+        assert!(pins_of(&input).1.is_empty());
     }
 
     #[test]

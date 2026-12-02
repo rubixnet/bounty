@@ -20,6 +20,8 @@ pub enum PinKind {
     SyntheticHid,
     /// A Zero-Change Stretch.
     ZeroChangeStretch,
+    /// Near-uniform or duplicate Frames over the configured share (Yellow).
+    StaticFrames,
     /// A colour-changing reason code of the engine with no stretch of its own
     /// (`clock_skew`, `key_discontinuity`, `late_anchor`, ...).
     EngineReason,

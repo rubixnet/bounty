@@ -107,6 +107,7 @@ fn green_input() -> TriageInput {
         slots: (0..3).map(honest_slot).collect(),
         review: ReviewContext::Submitted,
         frame_timing: Default::default(),
+        frame_static: Default::default(),
         frames: Vec::new(),
     }
 }
