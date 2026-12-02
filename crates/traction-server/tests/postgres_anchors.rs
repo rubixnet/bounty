@@ -670,6 +670,10 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
             any::<u32>(),
         ),
         "[0-9a-f]{64}",
+        // `None`: a `traction-rules/1` row ("no evidence"); `Some`: the
+        // `traction-rules/2` change evidence, any counts (the store keeps
+        // exactly what it is given).
+        proptest::option::of((any::<u32>(), any::<u32>())),
     )
         .prop_map(
             |(
@@ -678,10 +682,15 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
                 (inj, auto, tier, lim),
                 (s1, s2, s3, s4, vs, cr),
                 hash,
+                evidence,
             )| WorkBucket {
                 project_id: format!("git:{hash}"),
                 minute_start_ms: minute,
-                ruleset_id: "traction-rules/1".into(),
+                ruleset_id: if evidence.is_some() {
+                    "traction-rules/2".into()
+                } else {
+                    "traction-rules/1".into()
+                },
                 agent_compute_sec: a,
                 idle_autonomous_sec: i,
                 human_active_sec: h,
@@ -700,8 +709,8 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
                 },
                 verified_struggle: vs,
                 struggle_credit_sec: cr,
-                file_mutations: None,
-                agent_cloud_sec: None,
+                file_mutations: evidence.map(|(m, _)| m),
+                agent_cloud_sec: evidence.map(|(_, c)| c),
             },
         );
     let rollup_strategy = (

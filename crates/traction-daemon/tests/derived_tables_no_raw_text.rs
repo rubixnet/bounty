@@ -110,6 +110,25 @@ fn canary_text_never_reaches_the_derived_tables() {
     ] {
         assert!(count(&db, table) > 0, "{table} was not populated");
     }
+    // Signed change evidence is two integers per bucket, never text.
+    let (sealed_rules2, text_cells): (i64, i64) = db
+        .query_row(
+            "SELECT count(*) FILTER (WHERE ruleset_id = 'traction-rules/2'),
+                    count(*) FILTER (WHERE typeof(file_mutations) NOT IN ('integer', 'null')
+                                        OR typeof(agent_cloud_sec) NOT IN ('integer', 'null'))
+             FROM work_bucket",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(sealed_rules2 > 0, "no traction-rules/2 bucket was sealed");
+    assert_eq!(text_cells, 0);
+    let mutations: i64 = db
+        .query_row("SELECT sum(file_mutations) FROM work_bucket", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(mutations >= 1, "the real file mutation was not counted");
     let project = common::registered_projects(&db)[0].project_id.clone();
     drop(db);
 

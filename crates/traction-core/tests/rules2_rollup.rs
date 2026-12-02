@@ -151,12 +151,18 @@ fn rules2_counts_the_cloud_session_but_not_the_local_one_in_one_minute() {
         NetworkClass::LocalModel,
     );
     for e in &mut local {
-        e.project_id = Some("git:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        e.project_id =
+            Some("git:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
     }
     events.extend(local);
     let b = run(&TRACTION_RULES_2, &events);
     let cloud = b.iter().find(|b| b.project_id == P).unwrap();
-    let local = b.iter().find(|b| b.project_id == "git:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    let local = b
+        .iter()
+        .find(|b| {
+            b.project_id == "git:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        })
+        .unwrap();
     assert_eq!(cloud.agent_compute_sec, 20);
     assert_eq!(cloud.agent_cloud_sec, Some(20));
     assert_eq!(local.agent_compute_sec, 20);

@@ -253,10 +253,7 @@ fn turns<'a>(
             match e.event_type {
                 EventType::PromptSubmit if open.is_none() => {
                     let cloud = e.network_class == NetworkClass::CloudApi;
-                    open = e
-                        .project_id
-                        .as_deref()
-                        .map(|p| (p, e.timestamp_ms, cloud));
+                    open = e.project_id.as_deref().map(|p| (p, e.timestamp_ms, cloud));
                 }
                 EventType::TurnEnd | EventType::StopFailure | EventType::SessionEnd => {
                     if let Some((p, s, cloud)) = open.take() {
@@ -389,11 +386,7 @@ pub fn work_buckets(rules: &Ruleset, input: &RollupInput<'_>) -> Vec<WorkBucket>
             continue;
         }
         for sec in start.div_ceil(1000)..end.div_ceil(1000) {
-            *active
-                .entry(sec)
-                .or_default()
-                .entry(t.project)
-                .or_default() |= t.cloud;
+            *active.entry(sec).or_default().entry(t.project).or_default() |= t.cloud;
         }
     }
     for (sec, projects) in &active {

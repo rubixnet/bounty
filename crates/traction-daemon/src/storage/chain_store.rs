@@ -405,7 +405,8 @@ pub fn load_sealed_rows(conn: &Connection, from: u64, to: u64) -> rusqlite::Resu
                 idle_autonomous_sec, human_active_sec, permission_wait_ms, commits_human,
                 commits_agent, injected_hid_detected, auto_approver_suspected,
                 telemetry_tier, tier_limited, axis_steering, axis_specificity,
-                axis_friction, axis_comfort_delta, verified_struggle, struggle_credit_sec
+                axis_friction, axis_comfort_delta, verified_struggle, struggle_credit_sec,
+                file_mutations, agent_cloud_sec
          FROM work_bucket WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
          ORDER BY minute_start_ms, project_id",
     )?;
@@ -433,8 +434,8 @@ pub fn load_sealed_rows(conn: &Connection, from: u64, to: u64) -> rusqlite::Resu
                 },
                 verified_struggle: row.get(17)?,
                 struggle_credit_sec: row.get(18)?,
-                file_mutations: None,
-                agent_cloud_sec: None,
+                file_mutations: row.get(19)?,
+                agent_cloud_sec: row.get(20)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

@@ -62,6 +62,8 @@ pub struct BucketRow {
     axis_comfort_delta: i64,
     verified_struggle: i64,
     struggle_credit_sec: i64,
+    file_mutations: Option<i64>,
+    agent_cloud_sec: Option<i64>,
 }
 
 impl BucketRow {
@@ -88,8 +90,8 @@ impl BucketRow {
             },
             verified_struggle: to_u32(self.verified_struggle)?,
             struggle_credit_sec: to_u32(self.struggle_credit_sec)?,
-            file_mutations: None,
-            agent_cloud_sec: None,
+            file_mutations: self.file_mutations.map(to_u32).transpose()?,
+            agent_cloud_sec: self.agent_cloud_sec.map(to_u32).transpose()?,
         })
     }
 }
@@ -177,8 +179,9 @@ pub async fn insert_bucket_timed(
             commits_human, commits_agent, injected_hid_detected, auto_approver_suspected,
             telemetry_tier, tier_limited, axis_steering, axis_specificity, axis_friction,
             axis_comfort_delta, verified_struggle, struggle_credit_sec,
-            late_anchor, offline_buffered)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+            late_anchor, offline_buffered, file_mutations, agent_cloud_sec)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
+                 $24,$25)
          ON CONFLICT DO NOTHING",
     )
     .bind(user_id)
@@ -204,6 +207,8 @@ pub async fn insert_bucket_timed(
     .bind(i64::from(b.struggle_credit_sec))
     .bind(timing.late_anchor)
     .bind(timing.offline_buffered)
+    .bind(b.file_mutations.map(i64::from))
+    .bind(b.agent_cloud_sec.map(i64::from))
     .execute(conn)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -219,7 +224,7 @@ pub async fn fetch_buckets(
                 human_active_sec, permission_wait_ms, commits_human, commits_agent,
                 injected_hid_detected, auto_approver_suspected, telemetry_tier, tier_limited,
                 axis_steering, axis_specificity, axis_friction, axis_comfort_delta,
-                verified_struggle, struggle_credit_sec
+                verified_struggle, struggle_credit_sec, file_mutations, agent_cloud_sec
          FROM work_buckets WHERE device_id = $1 ORDER BY minute_start_ms, project_id",
     )
     .bind(device_id)

@@ -63,6 +63,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_12,
     MIGRATION_13,
     MIGRATION_14,
+    MIGRATION_15,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -462,6 +463,17 @@ const MIGRATION_12: &str = "
         harnesses         TEXT NOT NULL,
         PRIMARY KEY (project_id, minute_start_ms)
     ) STRICT, WITHOUT ROWID;
+";
+
+/// Step 5a: signed change evidence (`traction-rules/2`). Counts only, no
+/// text. NULL on a `traction-rules/1` row means "no evidence", never zero.
+/// `work_bucket` keeps its append-only triggers; the columns are written
+/// with the rest of the row.
+const MIGRATION_15: &str = "
+    ALTER TABLE work_bucket ADD COLUMN file_mutations INTEGER
+        CHECK (file_mutations IS NULL OR file_mutations >= 0);
+    ALTER TABLE work_bucket ADD COLUMN agent_cloud_sec INTEGER
+        CHECK (agent_cloud_sec IS NULL OR agent_cloud_sec BETWEEN 0 AND 60);
 ";
 
 /// Step 3c (S3): user Redactions (spec choice A). One row per Frame the user
@@ -1446,9 +1458,9 @@ fn insert_rollup_rows(conn: &Connection, batch: &RollupBatch) -> rusqlite::Resul
                   commits_human, commits_agent, injected_hid_detected,
                   auto_approver_suspected, telemetry_tier, tier_limited,
                   axis_steering, axis_specificity, axis_friction, axis_comfort_delta,
-                  verified_struggle, struggle_credit_sec)
+                  verified_struggle, struggle_credit_sec, file_mutations, agent_cloud_sec)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19)",
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         )?
         .execute(params![
             b.project_id,
@@ -1470,6 +1482,8 @@ fn insert_rollup_rows(conn: &Connection, batch: &RollupBatch) -> rusqlite::Resul
             b.struggle_axes.comfort_delta,
             b.verified_struggle,
             b.struggle_credit_sec,
+            b.file_mutations,
+            b.agent_cloud_sec,
         ])?;
     }
     replace_baseline(conn, &batch.baseline)?;

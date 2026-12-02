@@ -23,7 +23,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use traction_core::sync::timeline_marks;
 use traction_core::{
     CommitObservation, MINUTE_MS, PresenceMinute, RollupInput, Ruleset, TRACTION_RULES_1,
-    TractionEvent, fold_baseline, rollup,
+    TRACTION_RULES_2, TractionEvent, fold_baseline, rollup,
 };
 
 use crate::clock::now_ms;
@@ -100,7 +100,7 @@ pub fn spawn(
                         continue;
                     }
                 };
-                let rules = &TRACTION_RULES_1;
+                let rules = &SEALING_RULES;
                 let settle_ms = u64::try_from(settings.settle.as_millis()).unwrap_or(u64::MAX);
                 let current = match cursor {
                     Some(known) => known,
@@ -142,13 +142,17 @@ pub fn spawn(
     Ok(FinalizerThread { stop, handle })
 }
 
+/// The Ruleset new Work Buckets are sealed under (it carries the signed
+/// change evidence); older sealed rows keep their own Ruleset ID.
+const SEALING_RULES: Ruleset = TRACTION_RULES_2;
+
 /// Finalizes everything settled at `now_ms` in the database under
 /// `data_dir`, batch by batch, returning how many batches were written.
 /// For a stopped daemon only (it opens its own writing connection): the
 /// catch-up pass the integration tests use to inspect derived tables.
 #[doc(hidden)]
 pub fn finalize_settled(data_dir: &Path, now_ms: u64) -> rusqlite::Result<usize> {
-    let rules = &TRACTION_RULES_1;
+    let rules = &SEALING_RULES;
     let mut conn = storage::open(data_dir)?;
     let loaded = signing_key::load_or_create(data_dir).map_err(storage::user_error)?;
     let mut sealer = Sealer::open(&conn, loaded)?;
@@ -173,8 +177,12 @@ fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
 
 /// The minute-aligned time every earlier minute is finalized through, as
 /// stored for `rules`.
+///
+/// A Ruleset with no cursor of its own resumes where the furthest earlier
+/// one ended: minutes already sealed (under their own Ruleset ID) are never
+/// rolled up again when a newer build starts sealing under a newer Ruleset.
 pub fn read_cursor(conn: &Connection, rules: &Ruleset) -> rusqlite::Result<Option<u64>> {
-    let value: Option<i64> = conn
+    let own: Option<i64> = conn
         .query_row(
             "SELECT finalized_through_ms FROM rollup_cursor WHERE ruleset_id = ?1",
             [rules.ruleset_id],
@@ -185,6 +193,14 @@ pub fn read_cursor(conn: &Connection, rules: &Ruleset) -> rusqlite::Result<Optio
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other),
         })?;
+    let value = match own {
+        Some(v) => Some(v),
+        None => conn.query_row(
+            "SELECT max(finalized_through_ms) FROM rollup_cursor",
+            [],
+            |r| r.get(0),
+        )?,
+    };
     Ok(value.and_then(|v| u64::try_from(v).ok()))
 }
 
@@ -1547,5 +1563,160 @@ mod tests {
             )
             .unwrap();
         assert_eq!(genesis.0, 0);
+    }
+
+    /// An event with explicit harness and network class (`None` harness:
+    /// manual work), for the change-evidence tests.
+    fn net_event(
+        n: u32,
+        ts: u64,
+        kind: &str,
+        harness: Option<(&str, &str)>,
+        project: &str,
+    ) -> WriteOp {
+        let manual = harness.is_none();
+        let value = serde_json::json!({
+            "schema_version": 1,
+            "event_id": format!("019a7c2e-8b4d-7000-8000-{n:012x}"),
+            "timestamp_ms": ts,
+            "harness_id": harness.map(|(h, _)| h),
+            "session_id": harness.map(|(h, _)| format!("session-{h}")),
+            "parent_orchestrator_id": null,
+            "event_type": kind,
+            "end_reason": null,
+            "cwd": null,
+            "project_id": project,
+            "model_id": null,
+            "network_class": harness.map_or("manual", |(_, net)| net),
+            "attribution_source": if manual { "file_watcher" } else { "harness_hook" },
+            "metrics_only": {},
+        });
+        let event: TractionEvent = serde_json::from_value(value).expect("event");
+        WriteOp::Event(Box::new(EventRow::try_from(event).expect("row")))
+    }
+
+    fn finalize_rules2(conn: &mut Connection, cursor: Option<u64>, now: u64) -> Option<u64> {
+        let batch = finalize_range(conn, &TRACTION_RULES_2, cursor, now + LAG, 120_000).unwrap()?;
+        let through = batch.through_ms;
+        apply_batch(conn, &[WriteOp::Rollup(Box::new(batch))]).unwrap();
+        Some(through)
+    }
+
+    fn evidence_ops() -> Vec<WriteOp> {
+        let cloud = Some(("claude-code", "cloud_api"));
+        let local = Some(("opencode", "local_model"));
+        let (alpha, beta) = ("p", "q");
+        let mut ops = vec![
+            net_event(1, T0, "PROMPT_SUBMIT", cloud, alpha),
+            net_event(2, T0 + 30_000, "TURN_END", cloud, alpha),
+            net_event(3, T0 + 1_000, "FILE_MUTATION", cloud, alpha),
+            net_event(4, T0 + 2_000, "FILE_MUTATION", None, alpha),
+            net_event(5, T0 + 3_000, "FILE_MUTATION", None, alpha),
+            net_event(6, T0 + MIN, "PROMPT_SUBMIT", local, beta),
+            net_event(7, T0 + MIN + 40_000, "TURN_END", local, beta),
+            net_event(8, T0 + MIN + 41_000, "FILE_MUTATION", local, beta),
+        ];
+        ops.extend((0..8).map(|i| idle_minute(T0 + i * MIN)));
+        ops
+    }
+
+    fn columns(conn: &Connection, project: &str, minute: u64) -> (Option<i64>, Option<i64>) {
+        conn.query_row(
+            "SELECT file_mutations, agent_cloud_sec FROM work_bucket
+             WHERE project_id = ?1 AND minute_start_ms = ?2",
+            params![project, i64::try_from(minute).unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rules2_buckets_store_and_reload_the_change_evidence_exactly() {
+        let (_dir, mut conn) = open();
+        apply_batch(&mut conn, &evidence_ops()).unwrap();
+
+        finalize_rules2(&mut conn, None, T0 + 10 * MIN).unwrap();
+
+        // Counts every mutation whatever its attribution; cloud seconds only
+        // for the cloud_api Harness; the local-model minute contributes zero.
+        assert_eq!(columns(&conn, "p", T0), (Some(3), Some(30)));
+        assert_eq!(columns(&conn, "q", T0 + MIN), (Some(1), Some(0)));
+        let (compute, ruleset): (i64, String) = conn
+            .query_row(
+                "SELECT agent_compute_sec, ruleset_id FROM work_bucket
+                 WHERE project_id = 'q'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((compute, ruleset.as_str()), (40, "traction-rules/2"));
+
+        let rows = storage::load_sealed_rows(&conn, 0, FAR).unwrap();
+        let p = rows.work_buckets.iter().find(|b| b.project_id == "p");
+        let p = p.unwrap();
+        assert_eq!((p.file_mutations, p.agent_cloud_sec), (Some(3), Some(30)));
+        assert!(rows.work_buckets.iter().all(|b| {
+            b.file_mutations.is_some()
+                && b.agent_cloud_sec.is_some_and(|c| c <= b.agent_compute_sec)
+        }));
+        // The reloaded rows verify against the chain sealed from the batch.
+        verify(&conn).unwrap();
+    }
+
+    #[test]
+    fn rules1_rows_store_null_and_reload_as_no_evidence() {
+        let (_dir, mut conn) = open();
+        apply_batch(&mut conn, &evidence_ops()).unwrap();
+
+        finalize(&mut conn, None, T0 + 10 * MIN).unwrap();
+
+        assert_eq!(columns(&conn, "p", T0), (None, None));
+        let rows = storage::load_sealed_rows(&conn, 0, FAR).unwrap();
+        assert!(
+            rows.work_buckets
+                .iter()
+                .all(|b| b.file_mutations.is_none() && b.agent_cloud_sec.is_none())
+        );
+        verify(&conn).unwrap();
+    }
+
+    #[test]
+    fn rules2_resumes_after_the_rules1_cursor_and_the_mixed_chain_verifies() {
+        let (_dir, mut conn) = open();
+        apply_batch(&mut conn, &evidence_ops()).unwrap();
+        let first = finalize(&mut conn, None, T0 + 10 * MIN).unwrap();
+        let before = links(&conn);
+        assert!(!before.is_empty());
+
+        // A newly installed build seals under rules/2: it starts where the
+        // rules/1 cursor ended, never re-rolling sealed minutes.
+        let cursor = read_cursor(&conn, &TRACTION_RULES_2).unwrap();
+        assert_eq!(cursor, Some(first));
+        let more: Vec<WriteOp> = vec![
+            net_event(
+                20,
+                T0 + 12 * MIN,
+                "PROMPT_SUBMIT",
+                Some(("claude-code", "cloud_api")),
+                "p",
+            ),
+            net_event(
+                21,
+                T0 + 12 * MIN + 20_000,
+                "TURN_END",
+                Some(("claude-code", "cloud_api")),
+                "p",
+            ),
+            net_event(22, T0 + 12 * MIN + 5_000, "FILE_MUTATION", None, "p"),
+        ];
+        apply_batch(&mut conn, &more).unwrap();
+        let more_presence: Vec<WriteOp> = (8..16).map(|i| idle_minute(T0 + i * MIN)).collect();
+        apply_batch(&mut conn, &more_presence).unwrap();
+        finalize_rules2(&mut conn, cursor, T0 + 20 * MIN).unwrap();
+
+        assert_eq!(&links(&conn)[..before.len()], before.as_slice());
+        assert_eq!(columns(&conn, "p", T0), (None, None));
+        assert_eq!(columns(&conn, "p", T0 + 12 * MIN), (Some(1), Some(20)));
+        verify(&conn).unwrap();
     }
 }
