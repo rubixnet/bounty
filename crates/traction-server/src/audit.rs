@@ -299,6 +299,7 @@ mod tests {
             static_frames: 4,
             duplicate_frames: 4,
             uniform_frames: 0,
+            skipped_frames: 0,
         };
         let (triage, pins) = pins_of(&input);
         assert_eq!(triage.colour, TriageColour::Yellow);

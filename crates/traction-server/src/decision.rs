@@ -239,6 +239,10 @@ pub struct FrameStatic {
     pub duplicate_frames: u32,
     /// Frames that are uniform or a duplicate (each counted once).
     pub static_frames: u32,
+    /// Frames the check could not examine (over the pixel budget, oversize,
+    /// animated or undecodable): a reviewer sees when the check was truncated.
+    #[serde(default)]
+    pub skipped_frames: u32,
 }
 
 /// Anchor-derived flags, counted over the submitted Project.

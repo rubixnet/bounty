@@ -44,11 +44,13 @@ pub fn luma_stddev(pixels: &[u8], channels: usize) -> Option<f64> {
 }
 
 /// Counts the near-uniform and duplicate Frames of `frames`. A Frame that does
-/// not decode is not counted (the Jev path reports it as a skipped frame).
+/// not decode, is animated, oversize or over budget is counted only in
+/// `skipped_frames`.
 ///
 /// The work is bounded: each Frame's header pixels are charged to
-/// `pixel_budget` before it is decoded, and the first Frame that would
-/// overspend it ends the check. The shares are then measured over the Frames
+/// `pixel_budget` before it is decoded, and a Frame that would overspend it
+/// is skipped (counted in `skipped_frames`) while later, smaller Frames are
+/// still checked. The shares are then measured over the Frames
 /// actually checked (`checked_frames`), so a bundle of thousands of huge
 /// Frames can never make this a CPU or memory bomb.
 pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u64) -> FrameStatic {
@@ -58,22 +60,30 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u
     let mut seen_hashes: HashSet<&str> = HashSet::new();
     for frame in frames {
         let Ok(mut decoder) = WebPDecoder::new(Cursor::new(frame.webp)) else {
+            out.skipped_frames += 1;
             continue;
         };
         let (width, height) = decoder.dimensions();
         if decoder.is_animated() || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
+            out.skipped_frames += 1;
             continue;
         }
-        spent = spent.saturating_add(u64::from(width) * u64::from(height));
-        if spent > pixel_budget {
-            break;
+        let cost = u64::from(width) * u64::from(height);
+        // Skip, never stop: one oversize legal Frame early in the sample must
+        // not hide the blank Frames after it (header parsing is cheap).
+        if spent.saturating_add(cost) > pixel_budget {
+            out.skipped_frames += 1;
+            continue;
         }
+        spent += cost;
         let channels = if decoder.has_alpha() { 4 } else { 3 };
         let Some(size) = decoder.output_buffer_size() else {
+            out.skipped_frames += 1;
             continue;
         };
         let mut pixels = vec![0u8; size];
         if decoder.read_image(&mut pixels).is_err() {
+            out.skipped_frames += 1;
             continue;
         }
         out.checked_frames += 1;
@@ -135,7 +145,44 @@ mod tests {
             2.0,
             BUDGET,
         );
-        assert_eq!(out, FrameStatic::default());
+        assert_eq!(
+            out,
+            FrameStatic {
+                skipped_frames: 1,
+                ..FrameStatic::default()
+            }
+        );
+    }
+
+    fn blank_webp(side: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image_webp::WebPEncoder::new(&mut out)
+            .encode(
+                &vec![0x30u8; (side * side * 3) as usize],
+                side,
+                side,
+                image_webp::ColorType::Rgb8,
+            )
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn an_oversize_frame_first_does_not_hide_later_blank_frames() {
+        let blank = blank_webp(64);
+        let hashes: Vec<String> = (0..5).map(|i| format!("b{i}")).collect();
+        let mut frames = vec![VerifiedFrame {
+            frame_hash: "big",
+            webp: FIXTURE,
+        }];
+        frames.extend(hashes.iter().map(|h| VerifiedFrame {
+            frame_hash: h,
+            webp: &blank,
+        }));
+        // The 1280x800 Frame overspends the budget; the blanks still count.
+        let out = check(&frames, 2.0, 100_000);
+        assert_eq!(out.skipped_frames, 1);
+        assert_eq!((out.checked_frames, out.static_frames), (5, 5));
     }
 
     #[test]
