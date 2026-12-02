@@ -625,25 +625,43 @@ pub async fn evaluate(
         .map(|(_, webp)| webp.to_vec())
         .collect();
 
-    // The static and duplicate Frame check: every verified, unredacted Frame
-    // of the bundle, in memory; only the counts survive.
-    let to_check: Vec<crate::frame_static::VerifiedFrame<'_>> = bundle
+    // The static and duplicate Frame check: verified, unredacted Frames in
+    // memory, sampled evenly up to `static_frame_max_checked` and bounded by a
+    // decoded-pixel budget; only the counts survive. Decoding runs off the
+    // async executor.
+    let candidates: Vec<(&str, &[u8])> = bundle
         .frames
         .iter()
         .filter(|f| !f.redacted)
         .filter_map(|f| {
-            opened.frame_files(&f.record.frame_id).map(|(webp, _)| {
-                crate::frame_static::VerifiedFrame {
-                    frame_hash: &f.record.frame_hash,
-                    webp,
-                }
-            })
+            opened
+                .frame_files(&f.record.frame_id)
+                .map(|(webp, _)| (f.record.frame_hash.as_str(), webp))
         })
         .collect();
-    let frame_static = crate::frame_static::check(
-        &to_check,
+    let owned: Vec<(String, Vec<u8>)> = sample_evenly(
+        candidates,
+        state.config.heuristic.static_frame_max_checked as usize,
+    )
+    .into_iter()
+    .map(|(hash, webp)| (hash.to_owned(), webp.to_vec()))
+    .collect();
+    let (max_stddev, budget) = (
         state.config.heuristic.static_frame_max_luma_stddev,
+        state.config.heuristic.static_frame_pixel_budget,
     );
+    let frame_static = tokio::task::spawn_blocking(move || {
+        let to_check: Vec<crate::frame_static::VerifiedFrame<'_>> = owned
+            .iter()
+            .map(|(hash, webp)| crate::frame_static::VerifiedFrame {
+                frame_hash: hash,
+                webp,
+            })
+            .collect();
+        crate::frame_static::check(&to_check, max_stddev, budget)
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "frame_check"))?;
 
     frame_index.extend(bundle.frames.iter().cloned());
     let chain = &report.chain;

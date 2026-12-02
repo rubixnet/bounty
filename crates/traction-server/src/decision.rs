@@ -70,11 +70,11 @@ pub mod reasons {
     /// nonce never issued to the device (S3; Yellow at or above
     /// `[heuristic] frame_timing_mismatch_share`, informational below).
     pub const FRAME_TIMING_MISMATCH: &str = "frame_timing_mismatch";
-    /// Informational: scheduled Frames from local jitter (no nonce).
     /// Yellow (5c): near-uniform or duplicate Frames at or above
     /// `[heuristic] static_frame_share` of the checked Frames (and at least
     /// `static_frame_min_frames`); never Red on its own.
     pub const STATIC_FRAMES: &str = "static_frames";
+    /// Informational: scheduled Frames from local jitter (no nonce).
     pub const LOCAL_JITTER_FRAMES: &str = "local_jitter_frames";
     /// Informational: an `expired` claim on a Frame younger than 45 days
     /// (counted as a user redaction).

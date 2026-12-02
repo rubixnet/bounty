@@ -45,7 +45,14 @@ pub fn luma_stddev(pixels: &[u8], channels: usize) -> Option<f64> {
 
 /// Counts the near-uniform and duplicate Frames of `frames`. A Frame that does
 /// not decode is not counted (the Jev path reports it as a skipped frame).
-pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64) -> FrameStatic {
+///
+/// The work is bounded: each Frame's header pixels are charged to
+/// `pixel_budget` before it is decoded, and the first Frame that would
+/// overspend it ends the check. The shares are then measured over the Frames
+/// actually checked (`checked_frames`), so a bundle of thousands of huge
+/// Frames can never make this a CPU or memory bomb.
+pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u64) -> FrameStatic {
+    let mut spent = 0u64;
     let mut out = FrameStatic::default();
     let mut seen_pixels: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_hashes: HashSet<&str> = HashSet::new();
@@ -56,6 +63,10 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64) -> FrameStatic 
         let (width, height) = decoder.dimensions();
         if decoder.is_animated() || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
             continue;
+        }
+        spent = spent.saturating_add(u64::from(width) * u64::from(height));
+        if spent > pixel_budget {
+            break;
         }
         let channels = if decoder.has_alpha() { 4 } else { 3 };
         let Some(size) = decoder.output_buffer_size() else {
@@ -80,6 +91,7 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64) -> FrameStatic 
 mod tests {
     use super::*;
 
+    const BUDGET: u64 = 100_000_000;
     const FIXTURE: &[u8] = include_bytes!("../tests/data/frames/normal_1280x800.webp");
 
     #[test]
@@ -97,9 +109,9 @@ mod tests {
             frame_hash: hash,
             webp: FIXTURE,
         };
-        let one = check(&[frame("a")], 2.0);
+        let one = check(&[frame("a")], 2.0, BUDGET);
         assert_eq!((one.checked_frames, one.static_frames), (1, 0));
-        let twice = check(&[frame("a"), frame("b")], 2.0);
+        let twice = check(&[frame("a"), frame("b")], 2.0, BUDGET);
         assert_eq!(
             (
                 twice.checked_frames,
@@ -109,7 +121,7 @@ mod tests {
             (2, 1, 1)
         );
         // The same signed hash twice is a duplicate even with other pixels.
-        let same_hash = check(&[frame("a"), frame("a")], 2.0);
+        let same_hash = check(&[frame("a"), frame("a")], 2.0, BUDGET);
         assert_eq!(same_hash.duplicate_frames, 1);
     }
 
@@ -121,7 +133,26 @@ mod tests {
                 webp: b"not a webp",
             }],
             2.0,
+            BUDGET,
         );
         assert_eq!(out, FrameStatic::default());
+    }
+
+    #[test]
+    fn the_pixel_budget_bounds_how_many_frames_are_decoded() {
+        let hashes: Vec<String> = (0..50).map(|i| format!("h{i}")).collect();
+        let frames: Vec<VerifiedFrame<'_>> = hashes
+            .iter()
+            .map(|h| VerifiedFrame {
+                frame_hash: h,
+                webp: FIXTURE,
+            })
+            .collect();
+        // 1280x800 each: a budget of 3.5 frames decodes exactly 3.
+        let out = check(&frames, 2.0, 1280 * 800 * 7 / 2);
+        assert_eq!(out.checked_frames, 3);
+        // The shares cover only the checked Frames: 2 duplicates of the first.
+        assert_eq!((out.duplicate_frames, out.static_frames), (2, 2));
+        assert_eq!(check(&frames, 2.0, 0).checked_frames, 0);
     }
 }

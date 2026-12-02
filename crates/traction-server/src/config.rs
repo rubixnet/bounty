@@ -182,6 +182,11 @@ pub struct Heuristic {
     /// A Frame is near-uniform when its luma standard deviation (0..=255) is
     /// at or below this.
     pub static_frame_max_luma_stddev: f64,
+    /// At most this many Frames (sampled evenly) are decoded by the check.
+    pub static_frame_max_checked: u32,
+    /// Decoded-pixel budget of the check per bundle; the check stops once the
+    /// next Frame would overspend it.
+    pub static_frame_pixel_budget: u64,
 }
 
 impl Default for Heuristic {
@@ -198,6 +203,8 @@ impl Default for Heuristic {
             static_frame_share: 0.50,
             static_frame_min_frames: 4,
             static_frame_max_luma_stddev: 2.0,
+            static_frame_max_checked: 64,
+            static_frame_pixel_budget: 128_000_000,
         }
     }
 }
@@ -240,6 +247,12 @@ impl Heuristic {
         }
         if !(0.0..=64.0).contains(&self.static_frame_max_luma_stddev) {
             return Err("`heuristic.static_frame_max_luma_stddev` must be in 0..=64".into());
+        }
+        if self.static_frame_max_checked == 0 {
+            return Err("`heuristic.static_frame_max_checked` must be positive".into());
+        }
+        if self.static_frame_pixel_budget == 0 {
+            return Err("`heuristic.static_frame_pixel_budget` must be positive".into());
         }
         Ok(())
     }
@@ -945,6 +958,8 @@ mod tests {
         assert_eq!(h.static_frame_share, 0.50);
         assert_eq!(h.static_frame_min_frames, 4);
         assert_eq!(h.static_frame_max_luma_stddev, 2.0);
+        assert_eq!(h.static_frame_max_checked, 64);
+        assert_eq!(h.static_frame_pixel_budget, 128_000_000);
     }
 
     #[test]
@@ -970,6 +985,8 @@ mod tests {
             "static_frame_min_frames = 0",
             "static_frame_max_luma_stddev = -1",
             "static_frame_max_luma_stddev = 65",
+            "static_frame_max_checked = 0",
+            "static_frame_pixel_budget = 0",
         ] {
             assert!(
                 Config::parse(&format!("[heuristic]\n{bad}\n")).is_err(),
