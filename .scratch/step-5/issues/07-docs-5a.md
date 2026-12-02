@@ -26,3 +26,5 @@ Acceptance criteria:
 
 - Done (docs only, no code). `docs/steps.md`: four scope deviations at the top of Step 5 (no Exit Gate box ticked). `GLOSSARY.md`: Anomaly Pin, Zero-Change Stretch, Impossible Offline Cloud Session. `docs/protocol.md`: `traction-rules/2` and its coexistence rule, `file_mutations` / `agent_cloud_sec`, eligibility codes (`not_linked`, `repo_not_public`, `github_unavailable`), `submission_audits` report, pin shape and table, `[heuristic]` / `[github]` keys. `docs/adr/0008-zero-change-stretch-from-signed-fields.md`. `docs/roadmap.md` 5a-5c rows and the order `5a -> 1d -> 5b -> 5c`.
 - Stop: human sign-off on slice 5a is required before 5b. Evidence for the sign-off is the slice-5a tickets 01-06 comments and CI on all 3 OSes (Postgres tests Linux only, ADR 0006). The spec has no Comments section; this note stands in for it.
+
+- 2026-12-02: Human sign-off on slice 5a approved (502 vs 503 at start/complete, repo_visibility_changed stamped on start/complete/sync, long_run_without_marks retired per ADR 0008, initial heuristic thresholds). Proceeding to 5b.
