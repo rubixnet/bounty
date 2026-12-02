@@ -181,6 +181,16 @@ impl Rig {
         }
     }
 
+    /// The rig clock moves forward as windows are anchored; a real linked
+    /// Project is re-checked on use, so re-stamp the stored check as fresh.
+    async fn refresh_link_check(&self) {
+        sqlx::query("UPDATE linked_repos SET checked_at_ms = $1")
+            .bind(i64::try_from(self.server.state.now_ms()).unwrap())
+            .execute(&self.server.pool)
+            .await
+            .unwrap();
+    }
+
     async fn paired(&self, seed: u8) -> (DeviceSigningKey, String, String) {
         let key = device_key(seed);
         let (token, device_id) =
@@ -276,6 +286,7 @@ async fn complete(rig: &Rig, token: &str, id: &str) -> Reply {
 
 /// The whole upload flow; returns the bundle id.
 async fn submit(rig: &Rig, token: &str, bytes: &[u8]) -> String {
+    rig.refresh_link_check().await;
     let started = start_bundle(rig, token, bytes.len() as u64).await;
     assert_eq!(started.status, 200, "{}", started.body);
     let started: BundleStartResponse = serde_json::from_str(&started.body).unwrap();

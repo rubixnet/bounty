@@ -641,7 +641,7 @@ async fn a_stale_check_is_redone_live_with_the_installation_token() {
 }
 
 #[tokio::test]
-async fn a_stale_check_that_cannot_reach_github_fails_closed_and_retryable() {
+async fn a_stale_check_that_cannot_reach_github_fails_closed() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     let Some(url) = database_url() else { return };
