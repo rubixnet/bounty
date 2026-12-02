@@ -192,6 +192,12 @@
 ## Step 5: Fraud Squad & Reviewer Audit System (YSWS Readiness)
 **Objective:** Give Hack Club reviewers and Fraud Squad an audit workflow that validates or deflates a 30-hour project in under 2 minutes, then red-team every attack vector.
 
+> **Scope deviations recorded 2026-12-02** (spec `.scratch/step-5/spec.md`, grill decisions in `.scratch/step-5/notes.md`). Order is `3b -> 3c -> 5a -> 1d -> 5b -> 5c`.
+> 1. **"Zero-AST-delta stretches" (Build 2) becomes the Zero-Change Stretch.** Traction has no AST or diff-size signal and, by the Zero Raw Content invariant, must not grow one. The signal is a run of at least `[heuristic] zero_change_stretch_minutes` consecutive minutes of Logged Human or Agent time with no signed change evidence, computed from signed Work Bucket fields only (`file_mutations`, `commits_human`, `commits_agent`, added by `traction-rules/2`; never Timeline Marks, `docs/adr/0008`).
+> 2. **"Shadow Diff / AST Velocity" (flamegraph track 2) becomes Change Velocity:** file-mutation and commit counts per minute, never diff text or AST data. "Diff stats" in the Frame Scrubber are those counts.
+> 3. **"Exit-code context" in the Frame Scrubber is the count of `TOOL_FAIL` Timeline Marks** (unsigned, labelled so). Exit codes themselves are never stored.
+> 4. **Postgres-backed tests run on Linux only** (Step 4 deviation 1, `docs/adr/0006`). Everything not needing a database runs on all 3 OSes.
+
 ### Build
 1. **Submission Eligibility:** A Project can be submitted to a YSWS program only when linked to a **public (open-source) GitHub repo**. Private and unlinked Projects keep full tracking and owner-visible stats but cannot be submitted (see `docs/adr/0002`).
 2. **Automated Audit Verification Pipeline:**

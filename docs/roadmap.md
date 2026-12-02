@@ -60,9 +60,11 @@ Step 4 is one spec in five tracer-bullet slices (`.scratch/step-4/spec.md`, tick
 
 | Sub-step | Scope |
 |---|---|
-| **5a: Audit Pipeline + Eligibility** | Public Linked Repo required for submission, chain/anchor verification on upload, anomaly flags. |
-| **5b: Reviewer View** | 4-track flamegraph, frame scrubber, verdicts, `ProjectDbExporter`. Session Audit Strip: a time-aligned strip overlaying the activity rollup buckets (window-switch rate, app-category share, cadence entropy, HID-injection ratio, `telemetry_tier`) against `FILE_MUTATION`s, Git commits and Harness turns, so a reviewer can tell a debugging loop from unanchored browsing or synthetic input at a glance. A minimal reviewer UI is allowed here; the Hack Club design seam is not. |
-| **5c: Red Team** | All 4 attacks automated against the live stack, plus a timed walkthrough that a reviewer finishes in under 2 minutes. |
+| **5a: Audit Pipeline + Eligibility** | Specced in `.scratch/step-5/spec.md`. Submission Eligibility refused at `POST /v1/bundles` (`not_linked`, `repo_not_public`) and re-checked live at `complete` (fails closed), `repo_visibility_changed` reviewer flag; signed change evidence (`file_mutations`, `agent_cloud_sec`) under `traction-rules/2`; `HeuristicEngine` `heuristic/2` (Zero-Change Stretch, Impossible Offline Cloud Session, `% redacted`) with thresholds in `[heuristic]`; the ranked audit report of Anomaly Pins stored at `complete`. Records the four Step 5 scope deviations in `docs/steps.md`. |
+| **5b: Reviewer View** | Specced in `.scratch/step-5/spec.md`. 4-track flamegraph, frame scrubber, verdicts, `ProjectDbExporter`. Session Audit Strip: a time-aligned strip overlaying the activity rollup buckets (window-switch rate, app-category share, cadence entropy, HID-injection ratio, `telemetry_tier`) against `FILE_MUTATION`s, Git commits and Harness turns, so a reviewer can tell a debugging loop from unanchored browsing or synthetic input at a glance. A minimal reviewer UI is allowed here; the Hack Club design seam is not. |
+| **5c: Red Team** | Specced in `.scratch/step-5/spec.md`. All 4 attacks automated against the live stack (attack 1 needs 1d), plus a timed walkthrough that a reviewer finishes in under 2 minutes. |
+
+Order: `3b -> 3c -> 5a -> 1d -> 5b -> 5c` (1d lands between 5a and 5b; 1e before Step 6). Gate-proving happens only at human sign-off; no Step 5 Exit Gate box is ticked by a sub-step.
 
 Future polish (Step 5, not Step 1b): `traction doctor` (checks daemon, token, hooks, plugin and tailers, and reports what is wrong) and a clean `traction uninstall` that removes hooks, plugin registration, auto-start entries and local data without touching anything Traction did not write.
 

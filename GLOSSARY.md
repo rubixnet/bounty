@@ -112,6 +112,18 @@ _Avoid_: Login (that is only the command), registration, linking (linking attach
 An unsigned, content-free per-Project, per-minute count record (file mutations by origin, turns started, tool failures, the Harness IDs seen) synced beside the Work Buckets but outside the Chain Link. Always labelled `unsigned`: it helps a reviewer line up activity and is never proof.
 _Avoid_: Event, heartbeat, activity log
 
+**Anomaly Pin**:
+A ranked, time-bounded finding on a submission, computed by the audit pipeline at `complete`: a closed `kind`, a time range, a severity (`info`, `yellow`, `red`), a stable reason code, a minute count and an optional integer magnitude. Value-free (no free text). Shown to reviewers, never to the owner. Not a ban and not a Triage colour.
+_Avoid_: Fraud flag, red flag, suspicious stretch
+
+**Zero-Change Stretch**:
+A run of at least `[heuristic] zero_change_stretch_minutes` consecutive Project minutes, each with Human Active Time or Agent Compute Time and no signed change evidence (`file_mutations`, `commits_human` and `commits_agent` all zero). A minute with no time breaks the run, and so does a `traction-rules/1` minute (its change evidence is absent, not zero). Computed from signed Work Bucket fields only, never Timeline Marks. Yellow and a pin, never Red.
+_Avoid_: AST-delta-zero, idle stretch, dead time
+
+**Impossible Offline Cloud Session**:
+An `offline_buffered` minute (server timing flag) that holds signed `agent_cloud_sec`: Agent Compute Time from a Harness whose network class is `cloud_api`. A cloud model cannot run with no network, so a share of the Project's cloud seconds at or above `[heuristic] impossible_offline_share` is Yellow plus a pin, never Red alone. Local-model and manual offline time are never in `agent_cloud_sec` and stay clean.
+_Avoid_: Fake offline AI, offline anomaly
+
 **Triage**:
 A `DecisionEngine`'s routing of a submitted Audit Bundle: Green (fast-track human confirmation), Yellow (fail-closed human review) or Red (anomaly pin). Never a ban and never an automatic approval.
 _Avoid_: Verdict (that is the human reviewer's), score, ban

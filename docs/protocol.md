@@ -173,7 +173,11 @@ A pure, deterministic function in `traction-core` (`rollup`, `work_buckets`, `ac
 
 ### Ruleset
 
-One `Ruleset` struct, one `const TRACTION_RULES_1` (`ruleset_id = "traction-rules/1"`). Nothing else in the workspace defines these numbers; changing any means a new ID. Every Work Bucket and Activity Rollup records its `ruleset_id`.
+One `Ruleset` struct and two consts, `TRACTION_RULES_1` (`ruleset_id = "traction-rules/1"`) and `TRACTION_RULES_2` (`"traction-rules/2"`), listed in `KNOWN_RULESETS` and looked up with `ruleset_by_id`. Nothing else in the workspace defines these numbers; changing any means a new ID. Every Work Bucket and Activity Rollup records its `ruleset_id`.
+
+**`traction-rules/2`** (Step 5a) is `traction-rules/1` with every number above unchanged, plus signed change evidence: `carries_change_evidence = true` and `file_mutations_per_minute_max = 10000` (rules/1: `false` and `0`). The daemon seals new windows under rules/2.
+
+**Coexistence rule.** A sealed row keeps verifying under the Ruleset ID it was sealed with. The two new Work Bucket fields are `Option`s skipped on serialization when absent, so a rules/1 row's canonical JSON and row digest are byte-identical to what was sealed. `validate_*` requires both fields present on a rules/2 bucket and absent on a rules/1 bucket. Absent means "no evidence", never zero: it can never yield a Zero-Change Stretch or any pin. Chains mixing rules/1 and rules/2 rows verify, and the finalizer resumes after the earlier Ruleset's cursor so sealed minutes are never re-rolled.
 
 | Field | Value | Meaning |
 |---|---|---|
@@ -208,7 +212,10 @@ The persona pass marks (`PERSONA_MARKS_1`, per mille of a 60-minute wall clock) 
 
 ### Work Bucket (Project x minute)
 
-`project_id`, `minute_start_ms`, `ruleset_id`, `agent_compute_sec`, `idle_autonomous_sec`, `human_active_sec`, `permission_wait_ms`, `commits_human`, `commits_agent`, `injected_hid_detected`, `auto_approver_suspected`, `telemetry_tier`, `tier_limited`, `struggle_axes` (`steering`, `specificity`, `friction`, `comfort_delta`, each 0 to 1000), `verified_struggle` (0 to 1000), `struggle_credit_sec`.
+`project_id`, `minute_start_ms`, `ruleset_id`, `agent_compute_sec`, `idle_autonomous_sec`, `human_active_sec`, `permission_wait_ms`, `commits_human`, `commits_agent`, `injected_hid_detected`, `auto_approver_suspected`, `telemetry_tier`, `tier_limited`, `struggle_axes` (`steering`, `specificity`, `friction`, `comfort_delta`, each 0 to 1000), `verified_struggle` (0 to 1000), `struggle_credit_sec`, and, under `traction-rules/2` only, `file_mutations` and `agent_cloud_sec`.
+
+- **`file_mutations`** (rules/2): the count of every `FILE_MUTATION` recorded for the Project in the minute, whatever its attribution (Manual Work and Harness edits alike), saturating at `file_mutations_per_minute_max`. Counts only. A minute with a mutation and no other time still yields a bucket. Absent under rules/1.
+- **`agent_cloud_sec`** (rules/2): the part of `agent_compute_sec` that came from Harnesses whose `network_class` is `cloud_api` (a turn takes the class of its opening event; a second counts as cloud when any open turn in that Project is `cloud_api`). Never above `agent_compute_sec` (`validate_*` rejects it, and a bundle that breaks it fails `rows_mismatch`). Local-model Harnesses (`ollama`) and manual time contribute zero. Absent under rules/1.
 
 - **`agent_compute_sec`**: union of open turn intervals per Project per minute. A turn opens at `PROMPT_SUBMIT` and closes at `TURN_END`, `STOP_FAILURE` or `SESSION_END` (the last two close every open interval of their session at their timestamp), or at its last event once `stale_turn_timeout_ms` passes. Subagents and parallel sessions never add time. A second belongs to an interval when its start lies inside it, so a minute-aligned 10 minute turn is exactly 600 s. Device-wide, a second with `k` active Projects is split `1/k` each (rounded down), so the sum over Projects never exceeds 60 s per minute.
 - **Verified human presence** (a minute): `active_subslots >= min_active_subslots` (or, on a tier that reports no input counts at all, `idle_sec <= degraded_idle_max_sec`), not `injected_hid_detected`, and some foreground time in `ide`/`terminal`/`browser`/`ai_desktop`. The category clause is skipped when the tier is `idle_only`/`none` or `category_sec` is `null`, and the bucket sets `tier_limited`. A verified minute assigned to a Project is 60 `human_active_sec`.
@@ -230,7 +237,7 @@ The persona pass marks (`PERSONA_MARKS_1`, per mille of a 60-minute wall clock) 
 ### Tables (append-only, except `struggle_baseline` and `rollup_cursor`)
 
 - `commit_observation (project_id, commit_oid, observed_ms)`, key `(project_id, commit_oid, observed_ms)`.
-- `work_bucket`, key `(project_id, minute_start_ms, ruleset_id)`, one column per Work Bucket field.
+- `work_bucket`, key `(project_id, minute_start_ms, ruleset_id)`, one column per Work Bucket field (`file_mutations` and `agent_cloud_sec` are nullable: `NULL` is a rules/1 row with no evidence).
 - `activity_rollup`, key `(window_start_ms, ruleset_id)`.
 - `struggle_baseline (day, friction_hist, specificity_hist)`: the local comfort baseline (see "Struggle signals and credit"). The one table exempt from append-only: a day's row is upserted as days are finalized and days past `baseline_window_days` are pruned. It holds 10-bin histogram counts only, never events or timestamps.
 - `rollup_cursor (ruleset_id, finalized_through_ms)`: the finalizer's bookmark, the only mutable table of the three-clock output, written in the same transaction as the rows it covers.
@@ -510,3 +517,46 @@ A path ending in `.json` gets the bare JSON instead (`.traction-bundle.json`: th
 - **Report.** `frame_count`, `redacted_user_pct` and `expired_pct` (percent of `frame_count`) are computed from the entries, never from the manifest's counts. A `reason: "expired"` entry on a Frame captured less than 45 days (`VAULT_RETENTION`) before `exported_at_ms` is counted as a user redaction, with the advisory `expired_claim_too_young`.
 - **Archive hardening** (the same `traction-core` reader for the CLI and the server): decompression stops at `max_bytes × 4` (`ARCHIVE_DECOMPRESSION_FACTOR`; `max_bytes` is `[blob] max_bytes` on the server, 64 MiB in the CLI, so 256 MiB), at most `1 + 2 × 16 384` entries (`ARCHIVE_MAX_ENTRIES`), a zstd window of at most 8 MiB, and no bytes after the zstd frame or the tar's end. Only regular files named exactly `bundle.json` or `frames/<frame_id>.webp|salt` (the `frame_id` grammar checked) are allowed: no links, directories, PAX/GNU headers, prefixes, absolute paths, `..` or duplicates. Anything else is `malformed_bundle`.
 - **Server.** `complete` unpacks the archive in memory under those caps, runs the core verifier against the pinned keys and stored Anchors, and stores `frame_count`, `redacted_user_pct` (as `redacted_owner_pct` in the anonymized input) and `expired_pct` with the verification summary. It then rechecks every scheduled Frame against the Capture Nonces issued to the device (`frame_timing_mismatch` when the `nonce_id` was never issued to it, `scheduled_at_ms` is not on the schedule from any `t₀` within `max_clock_skew_ms` of issuance, or `captured_at_ms` is before the slot or more than `[anchor_policy] capture_timing_tolerance_ms` (100 s) after it); `HeuristicEngine` makes it Yellow at or above `[heuristic] frame_timing_mismatch_share` (10 %) of nonce-scheduled Frames, informational below, never Red. Local-jitter Frames are counted (`local_jitter_frames`), never flagged. Finally the verified, unredacted WebP Frames of the Project's own windows are sampled evenly by capture time up to `[jev] max_frames` into `JevEngine`'s input; a failed bundle carries none and Jev never runs on Red.
+
+### Submission Eligibility errors (Step 5a, `docs/adr/0002`)
+
+`POST /v1/bundles` (upload start) refuses an ineligible Project before any blob is written. The Project, or one merged into it by alias, must have a Linked Repo whose stored visibility check is public and no older than `[github] check_staleness_sec` (default 900); an older check is redone live with the installation token and stored (`linked_repos.repo_private`, `checked_at_ms`; `sync` refreshes them). Ineligible is never a Triage colour.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `not_linked` | 422 | The Project has no Linked Repo. |
+| `repo_not_public` | 422 | The Linked Repo is private. |
+| `github_unavailable` | 502 at start, 503 with `Retry-After` at `complete` | GitHub could not answer (or a `github_rate_limited` / `github_not_configured` variant). The check fails closed: never a silent pass. At `complete` the bundle stays `pending`. |
+
+`POST /v1/bundles/{id}/complete` always re-asks GitHub (the stored check is not trusted there) and refuses `repo_not_public` when the repo has since gone private. A later `sync` that finds the repo private after a submission was accepted stamps `bundles.repo_visibility_changed_at_ms` and sets `flags.repo_visibility_changed = true` on the submission's audit row: a reviewer flag only. Nothing is revoked, the Triage colour and pins are unchanged, and the owner never sees it. The daemon `submit` command prints the codes as readable messages.
+
+### Audit report and Anomaly Pins (Step 5a)
+
+At `complete` the server stores one `submission_audits` row per bundle, in the same transaction as its Triage decision (`bundle_id`, `pins` JSONB, `flags` JSONB, `created_at_ms`). It is a pure function of the anonymized `TriageInput`, the engine's `Triage` and the `[heuristic]` thresholds; unsigned Timeline Marks never reach it (ADR 0005). Never shown to the owner. A Green submission with nothing to flag stores `pins: []`.
+
+An Anomaly Pin (`traction-core::audit::AnomalyPin`, canonical lower-snake JSON):
+
+```text
+{ "kind": "chain_failure" | "redacted_share" | "impossible_offline_cloud_session"
+        | "synthetic_hid" | "zero_change_stretch" | "engine_reason",
+  "start_ms": u64, "end_ms": u64 (exclusive; 0..0 when the bundle has no minutes),
+  "severity": "info" | "yellow" | "red",
+  "reason_code": "<stable code>",
+  "minutes": u32,
+  "magnitude": u64 (optional; ranking weight, integer only) }
+```
+
+`kind` and `severity` are closed enums; `reason_code` is a stable string (a `decision::reasons` constant or a verification failure code). There is no free-text slot, so a pin cannot carry a prompt, path, window title or commit message. Ranking (`rank_pins`): severity (highest first), then magnitude (largest first, absent is zero), then earliest start, then kind and reason code for a total order.
+
+| Pin | Source | Severity | Per |
+|---|---|---|---|
+| `chain_failure` | verification failure code (`anchor_missing`, `anchor_mismatch`, `rows_mismatch`, `tip_mismatch`, ...) | red | the failure (the only pin; Red before any engine runs) |
+| `redacted_share` | `% redacted` (user Redactions only; Expired Frames counted apart) at or above `[heuristic] redacted_yellow_pct` | yellow, never red | submission |
+| `impossible_offline_cloud_session` | server `offline_buffered` AND signed `agent_cloud_sec > 0` | yellow when the Project's offline share of `agent_cloud_sec` is at or above `impossible_offline_share`, else info; never red | run of minutes (magnitude: cloud seconds) |
+| `synthetic_hid` | signed `injected_hid_detected` minutes | red or yellow by the unchanged `red_injected_share` rule | run of minutes |
+| `zero_change_stretch` | signed `file_mutations`, `commits_human`, `commits_agent` vs `human_active_sec`, `agent_compute_sec` | yellow | stretch of at least `zero_change_stretch_minutes` (magnitude: minutes) |
+| `engine_reason` | a colour-changing reason with no stretch of its own: `clock_skew`, `key_discontinuity`, `late_anchor`, `frame_timing_mismatch` (info below its share), `multi_device_overlap`, `self_built`, `low_credit_ratio`, `unanchored_tail`, `offline_buffered`, and Jev `jev_*` / `frame_skip_share` / `engine_error` codes | by the engine's colour for it | submission |
+
+**`HeuristicEngine` (`heuristic/2`).** Pure function of `TriageInput`, zero network. New reason codes: `zero_change_stretch` (Yellow), `impossible_offline_cloud_session` (Yellow), `redacted_share` (Yellow), `repo_visibility_changed` (flag only, never changes the colour). `long_run_without_marks` is retired (`docs/adr/0008`). `JevEngine` is unchanged: it can only escalate and is still skipped when Red.
+
+**`[heuristic]` thresholds** (server config, never the core Ruleset): `zero_change_stretch_minutes` (default 30, must be positive), `redacted_yellow_pct` (25.0, in (0, 100]), `impossible_offline_share` (0.10, in (0, 1]), alongside the existing `red_injected_share`, `red_late_share`, `multi_device_overlap_share`, `yellow_credit_ratio` and `frame_timing_mismatch_share`. Unknown keys are refused, so a stale `long_run_*` key is a config error. `[github] check_staleness_sec` (900) bounds how old a stored visibility check may be at upload start.
