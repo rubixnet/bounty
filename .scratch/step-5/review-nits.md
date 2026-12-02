@@ -23,3 +23,15 @@ Non-blocking items raised by independent reviewers. Moved here from the session 
 - T14: fixtures set server `max_anchor_lag_ms` = 48 h (disables `late_anchor` for them); a server clock seam would keep the real lag policy under test.
 - T14: fixtures insert raw events into daemon SQLite (e2e_daemon precedent); the local HTTP bus and adapter parsing aren't exercised by them.
 - T14: Project A carries a yellow `self_built` pin (dev build).
+- T15: a Vault Frame swap via the honest exporter becomes a user redaction (Yellow `redacted_share`), never Red; optional daemon-side `vault_hash_failed` marker would let the server tell it apart.
+- T15: `unanchored_tail` is Yellow with no size cap (ADR 0004 checks links > 0); a cap would be a new policy decision.
+- T15: backdated-frame case asserts `part=frames` only via local `verify_database`; server code is `payload_hash_mismatch`.
+- T16: the Linux X11 xdotool attack test has only been compiled by eye on macOS; first real run is in CI (needs xvfb + `TRACTION_REQUIRE_X11=1`).
+- T16: X11 test has no explicit timeout around `xdotool` (loop is wall-clock bounded ~3 min; a hang falls to the CI job timeout).
+- T16: the real X11 daemon test doesn't assert pins/colour (server test covers it with seeded Presence Minute rows).
+- T16: no prompt-free real jiggler on macOS/Windows; those tests emit `reason=no_prompt_free_injector` skips.
+- T17: static-frame thresholds (share 0.50, min 4 frames, luma stddev <= 2.0) untuned against real idle desktops; flat desktops can trip it (Yellow only).
+- T17: `skipped_frames` is reported in `TriageInput.frame_static` but raises no pin when much of the sample is skipped.
+- T17: a panic in the `spawn_blocking` frame check fails the whole submission with 500 `frame_check`.
+- T17: budget-evasion regression test was written with the fix, not seen red first.
+- Env: macOS screen-capture daemon tests (`capture::grab::macos::...`) flaked once on this machine; they pass on rerun.
