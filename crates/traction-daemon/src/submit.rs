@@ -125,11 +125,7 @@ impl Server {
             SUBMIT_TIMEOUT,
         )?;
         if started.status != 200 {
-            return Err(format!(
-                "the server refused the submission ({}){}",
-                started.status,
-                error_code(&started.body)
-            ));
+            return Err(refusal_message(started.status, &started.body));
         }
         let started: BundleStartResponse = serde_json::from_slice(&started.body)
             .map_err(|_| "the server's answer was not understood".to_owned())?;
@@ -155,6 +151,29 @@ impl Server {
         let done: BundleCompleteResponse = serde_json::from_slice(&done.body)
             .map_err(|_| "the server's answer was not understood".to_owned())?;
         Ok(done.bundle_id)
+    }
+}
+
+/// What `POST /v1/bundles` refusing means for the user. The two Submission
+/// Eligibility codes (ADR 0002) get a sentence saying what to do; anything
+/// else keeps the generic status and code.
+fn refusal_message(status: u16, body: &[u8]) -> String {
+    let code = serde_json::from_slice::<traction_core::sync::ErrorBody>(body)
+        .map(|e| e.error)
+        .unwrap_or_default();
+    match (status, code.as_str()) {
+        (422, "not_linked") => "this Project is not linked to a GitHub repository, so it cannot \
+            be submitted; tracking is unaffected. Link it to a public repository you can push \
+            to, then submit again"
+            .to_owned(),
+        (422, "repo_not_public") => "this Project's GitHub repository is private, so it cannot \
+            be submitted; tracking is unaffected. Make the repository public (or link a \
+            public one), then submit again"
+            .to_owned(),
+        _ => format!(
+            "the server refused the submission ({status}){}",
+            error_code(body)
+        ),
     }
 }
 
@@ -340,6 +359,28 @@ mod tests {
         assert_eq!(
             run_submit(args(&["--review", "--project", "x", "--port", "nan"])).unwrap_err(),
             USAGE
+        );
+    }
+
+    #[test]
+    fn eligibility_refusals_are_explained_and_other_refusals_keep_their_code() {
+        let not_linked = refusal_message(422, br#"{"error":"not_linked"}"#);
+        assert!(not_linked.contains("not linked"), "{not_linked}");
+        let private = refusal_message(422, br#"{"error":"repo_not_public"}"#);
+        assert!(private.contains("private"), "{private}");
+        assert!(private.contains("public"), "{private}");
+        // Not an eligibility code, or not a 422: the generic message.
+        assert_eq!(
+            refusal_message(422, br#"{"error":"bad_length"}"#),
+            "the server refused the submission (422): bad_length"
+        );
+        assert_eq!(
+            refusal_message(500, br#"{"error":"not_linked"}"#),
+            "the server refused the submission (500): not_linked"
+        );
+        assert_eq!(
+            refusal_message(502, b"<html>"),
+            "the server refused the submission (502)"
         );
     }
 

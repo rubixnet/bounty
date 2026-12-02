@@ -63,6 +63,11 @@ pub struct GithubState {
     /// When set, page 1's `rel="next"` link starts with this instead of the
     /// server's own address (a look-alike origin the client must not follow).
     pub next_link_base: Mutex<Option<String>>,
+    /// What the repo document's `private` field says (the recorded document
+    /// says `false`).
+    pub repo_private: Mutex<bool>,
+    /// Reply `503` to this many upcoming repo-document requests.
+    pub repo_unavailable: Mutex<u32>,
 }
 
 pub struct FakeGithub {
@@ -157,13 +162,26 @@ async fn repo(
     record(&state, &format!("/repos/{owner}/{name}"), "", &headers);
     let push = match bearer(&headers).as_str() {
         USER_TOKEN => true,
-        READONLY_USER_TOKEN => false,
+        // The installation token reads the repo too (metadata permission).
+        READONLY_USER_TOKEN | INSTALLATION_TOKEN => false,
         _ => return unauthorized(),
     };
+    {
+        let mut down = state.repo_unavailable.lock().unwrap();
+        if *down > 0 {
+            *down -= 1;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"message": "Service Unavailable"})),
+            )
+                .into_response();
+        }
+    }
     if format!("{owner}/{name}") != REPO {
         return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
     }
     let mut doc: Value = serde_json::from_str(REPO_DOC).unwrap();
+    doc["private"] = json!(*state.repo_private.lock().unwrap());
     doc["permissions"] = json!({
         "admin": false, "maintain": false, "push": push, "triage": push, "pull": true
     });
@@ -318,6 +336,8 @@ pub async fn start() -> FakeGithub {
         installed: Mutex::new(true),
         reset_at: Mutex::new(0),
         next_link_base: Mutex::new(None),
+        repo_private: Mutex::new(false),
+        repo_unavailable: Mutex::new(0),
     });
     let app = axum::Router::new()
         .route("/user", get(user))

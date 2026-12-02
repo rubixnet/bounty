@@ -24,3 +24,5 @@ Acceptance criteria:
 **Verification:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` (Postgres tests need `TRACTION_TEST_DATABASE_URL` + `TRACTION_REQUIRE_DB=1`, Linux CI only per ADR 0006). TDD, red first. No mocks of core mechanics; only external services (GitHub, Jev, Airtable) may be local test HTTP servers. No raw content in any payload, table, report or UI.
 
 ## Comments
+
+- 5a-1 built: migration 0006_repo_visibility.sql; RepoAccess.private (required, fails closed); [github] check_staleness_sec (900); link/sync store repo_private + checked_at_ms; POST /v1/bundles calls github_api::ensure_submittable (aliases resolved, stale check redone live with the installation token, live failure fails closed as github_unavailable); daemon refusal_message explains both codes. Postgres tests live in postgres_ecosystem.rs; submission and e2e suites now link a public repo first.

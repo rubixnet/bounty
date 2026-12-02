@@ -76,6 +76,8 @@ pub async fn start(
     let device = authenticate(&state, &headers).await?;
     validate_project_id(&request.project_id)
         .map_err(|_| ApiError::unprocessable("invalid_project_id"))?;
+    // Submission Eligibility (ADR 0002): refused before anything is presigned.
+    crate::github_api::ensure_submittable(&state, &device.user_id, &request.project_id).await?;
     let now_ms = state.now_ms();
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM bundles

@@ -68,6 +68,8 @@ pub struct RepoAccess {
     pub id: i64,
     pub full_name: String,
     pub push: bool,
+    /// Whether the repo is private (GitHub's `private` field).
+    pub private: bool,
 }
 
 /// One commit, reduced to what is stored.
@@ -84,6 +86,8 @@ pub struct CommitRecord {
 struct RepoWire {
     id: i64,
     full_name: String,
+    /// Required: a document without it is `Malformed`, never "public".
+    private: bool,
     #[serde(default)]
     permissions: Option<PermissionsWire>,
 }
@@ -379,8 +383,9 @@ impl GithubClient {
         serde_json::from_slice(&body).map_err(|_| GithubError::Malformed)
     }
 
-    /// `GET /repos/{owner}/{name}` with the user's token: whether it has
-    /// push access. A repo the token cannot see is `NotFound`.
+    /// `GET /repos/{owner}/{name}` with a token: whether it has push access
+    /// and whether the repo is private (an installation token reads
+    /// visibility too). A repo the token cannot see is `NotFound`.
     pub fn repo_access(
         &self,
         user_token: &str,
@@ -394,6 +399,7 @@ impl GithubClient {
             id: repo.id,
             full_name: repo.full_name,
             push: repo.permissions.is_some_and(|p| p.push),
+            private: repo.private,
         })
     }
 

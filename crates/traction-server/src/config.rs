@@ -522,6 +522,9 @@ pub struct Github {
     pub per_page: u32,
     /// Most pages one fetch follows; bounds a huge repo's first fetch.
     pub max_pages: u32,
+    /// A stored visibility check older than this is redone live at
+    /// `POST /v1/bundles` (Submission Eligibility, ADR 0002).
+    pub check_staleness_sec: u64,
 }
 
 impl Default for Github {
@@ -533,6 +536,7 @@ impl Default for Github {
             private_key_file: None,
             per_page: 100,
             max_pages: 30,
+            check_staleness_sec: 15 * 60,
         }
     }
 }

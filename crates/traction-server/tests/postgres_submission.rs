@@ -181,12 +181,42 @@ impl Rig {
         }
     }
 
+    /// The rig clock moves forward as windows are anchored; a real linked
+    /// Project is re-checked on use, so re-stamp the stored check as fresh.
+    async fn refresh_link_check(&self) {
+        sqlx::query("UPDATE linked_repos SET checked_at_ms = $1")
+            .bind(i64::try_from(self.server.state.now_ms()).unwrap())
+            .execute(&self.server.pool)
+            .await
+            .unwrap();
+    }
+
     async fn paired(&self, seed: u8) -> (DeviceSigningKey, String, String) {
         let key = device_key(seed);
         let (token, device_id) =
             pair_with_build(&self.server, &key, None, Some(build_statement(&ci_key()))).await;
+        link_public_repo(&self.server, &device_id).await;
         (key, token, device_id)
     }
+}
+
+/// Submission Eligibility (ADR 0002) needs the Project linked to a public
+/// repo: the `linked_repos` row the link call stores (that call is tested in
+/// `postgres_ecosystem.rs` against a recorded GitHub), freshly checked.
+async fn link_public_repo(server: &TestServer, device_id: &str) {
+    sqlx::query(
+        "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
+                                   installation_id, linked_at_ms, repo_private, checked_at_ms)
+         SELECT user_id, $2, 1296269, 'octocat/Hello-World', 4242, $3, FALSE, $3
+         FROM devices WHERE id = $1
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(device_id)
+    .bind(PROJECT)
+    .bind(i64::try_from(server.state.now_ms()).unwrap())
+    .execute(&server.pool)
+    .await
+    .unwrap();
 }
 
 fn bundle_bytes(chain: &Chain, upto: usize, buckets: Option<Vec<WorkBucket>>) -> Vec<u8> {
@@ -256,6 +286,7 @@ async fn complete(rig: &Rig, token: &str, id: &str) -> Reply {
 
 /// The whole upload flow; returns the bundle id.
 async fn submit(rig: &Rig, token: &str, bytes: &[u8]) -> String {
+    rig.refresh_link_check().await;
     let started = start_bundle(rig, token, bytes.len() as u64).await;
     assert_eq!(started.status, 200, "{}", started.body);
     let started: BundleStartResponse = serde_json::from_str(&started.body).unwrap();
@@ -680,7 +711,8 @@ async fn the_r2_store_round_trips_a_bundle_through_minio_and_delete_me_removes_i
     config.blob.r2_secret_access_key_env = "TRACTION_TEST_MINIO_SECRET_KEY".into();
     // The real clock: MinIO checks the presigned timestamp against its own.
     let server = start(&url, config, None).await;
-    let (token, _) = pair(&server, &device_key(1), None).await;
+    let (token, device_id) = pair(&server, &device_key(1), None).await;
+    link_public_repo(&server, &device_id).await;
     let rig = Rig {
         server,
         now: Arc::new(AtomicU64::new(0)),
@@ -746,7 +778,8 @@ async fn a_self_built_device_is_yellow_never_red_and_a_ci_signed_one_is_green() 
 
     let dev_rig = rig(&url).await;
     let key_dev = device_key(2);
-    let (token_dev, _) = pair(&dev_rig.server, &key_dev, None).await; // no statement
+    let (token_dev, dev_id) = pair(&dev_rig.server, &key_dev, None).await; // no statement
+    link_public_repo(&dev_rig.server, &dev_id).await;
     let chain_dev = seal_chain(key_dev, 4, honest_buckets);
     dev_rig
         .anchor(&token_dev, &chain_dev, 0..4, 30_000, 0)
