@@ -220,12 +220,12 @@ pub async fn complete(
     .await?;
     if moved.rows_affected() == 1 {
         sqlx::query(
-            "INSERT INTO triage_decisions (bundle_id, verdict, reasons, engine_id,
+            "INSERT INTO triage_decisions (bundle_id, colour, reasons, engine_id,
                 rubric_version, failure, input, decided_at_ms)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
         )
         .bind(&bundle_id)
-        .bind(triage.verdict.as_str())
+        .bind(triage.colour.as_str())
         .bind(&triage.reasons)
         .bind(&triage.engine_id)
         .bind(&triage.rubric_version)

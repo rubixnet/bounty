@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::decision::Verdict;
+use crate::decision::TriageColour;
 
 /// Words that mark a key as holding a secret.
 const SECRET_WORDS: [&str; 6] = [
@@ -64,6 +64,7 @@ pub struct Config {
     pub blob: Blob,
     pub github: Github,
     pub provenance: Provenance,
+    pub review: Review,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,9 +270,9 @@ pub struct NoulRubric {
     pub instructions: String,
     pub criteria_true: String,
     pub criteria_false: String,
-    pub colour_yes: Verdict,
-    pub colour_unsettled: Verdict,
-    pub colour_no: Verdict,
+    pub colour_yes: TriageColour,
+    pub colour_unsettled: TriageColour,
+    pub colour_no: TriageColour,
 }
 
 /// A per-window choice, its options' colours and its companion "does any
@@ -282,14 +283,14 @@ pub struct ChoiceRubric {
     pub name: String,
     pub instructions: String,
     pub options: BTreeMap<String, String>,
-    pub option_colours: BTreeMap<String, Verdict>,
+    pub option_colours: BTreeMap<String, TriageColour>,
     pub fits_instructions: String,
     pub fits_true: String,
     pub fits_false: String,
     /// The companion `noul` says no option fits.
-    pub colour_nothing_fits: Verdict,
+    pub colour_nothing_fits: TriageColour,
     /// The companion `noul` is between the thresholds.
-    pub colour_fit_unsettled: Verdict,
+    pub colour_fit_unsettled: TriageColour,
 }
 
 /// A per-window score; its rules read the full level distribution.
@@ -308,7 +309,7 @@ pub struct ScoreRubric {
 pub struct ScoreRule {
     pub levels: Vec<usize>,
     pub min_mass: f64,
-    pub colour: Verdict,
+    pub colour: TriageColour,
     pub reason: String,
 }
 
@@ -596,6 +597,22 @@ impl Github {
     }
 }
 
+/// The reviewer UI session (spec 5b-1).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Review {
+    /// How long a reviewer's browser session lasts, in hours (8 by default).
+    pub session_lifetime_hours: u64,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Self {
+            session_lifetime_hours: 8,
+        }
+    }
+}
+
 /// Soft build provenance (spec S3b, Q18): the CI public keys a build
 /// statement may be signed with. Public keys may be written inline.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -753,8 +770,17 @@ mod tests {
     }
 
     #[test]
+    fn the_review_session_defaults_to_eight_hours_and_is_tunable() {
+        assert_eq!(Config::parse("").unwrap().review.session_lifetime_hours, 8);
+        let tuned = Config::parse("[review]\nsession_lifetime_hours = 2\n").unwrap();
+        assert_eq!(tuned.review.session_lifetime_hours, 2);
+        assert!(Config::parse("[review]\nother = 1\n").is_err());
+    }
+
+    #[test]
     fn all_seven_sections_parse() {
-        let text = "[anchor_policy]\n[heuristic]\n[jev]\n[auth]\n[roles]\n[blob]\n[github]\n";
+        let text =
+            "[anchor_policy]\n[heuristic]\n[jev]\n[auth]\n[roles]\n[blob]\n[github]\n[review]\n";
         assert!(Config::parse(text).is_ok());
     }
 
@@ -916,7 +942,7 @@ mod tests {
             .insert("other".into(), "Anything else".into());
         choice
             .option_colours
-            .insert("other".into(), Verdict::Yellow);
+            .insert("other".into(), TriageColour::Yellow);
         assert!(jev.validate().unwrap_err().contains("other"));
     }
 

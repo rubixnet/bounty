@@ -126,7 +126,11 @@ _Avoid_: Fake offline AI, offline anomaly
 
 **Triage**:
 A `DecisionEngine`'s routing of a submitted Audit Bundle: Green (fast-track human confirmation), Yellow (fail-closed human review) or Red (anomaly pin). Never a ban and never an automatic approval.
-_Avoid_: Verdict (that is the human reviewer's), score, ban
+_Avoid_: Verdict (that is the human reviewer's), score, ban. In code the enum is `TriageColour`.
+
+**Verdict**:
+The human reviewer's decision on a submission: approve, deflate (with the hours approved) or flag, with a closed-enum reason code and an optional note. Appended to a log, latest wins, and never changes a Work Bucket, a Triage colour or Logged Hours. Not an engine output.
+_Avoid_: Triage colour, decision (when the engine is meant), ruling
 
 **Chain Link**:
 The local, signed, hash-chained record of one sealed 120-second window: a header (sequence number, previous link's hash, key and window) and a payload of per-Project row digests, signed with the Device Signing Key. Not an Anchor (that is the tip sent to the server).

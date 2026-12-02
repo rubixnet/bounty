@@ -12,7 +12,7 @@
 use traction_core::{AnomalyPin, PinKind, PinSeverity, rank_pins};
 
 use crate::config::Heuristic;
-use crate::decision::{Triage, TriageInput, Verdict, reasons};
+use crate::decision::{Triage, TriageColour, TriageInput, reasons};
 use crate::heuristic::{
     MinuteRun, at_least, impossible_offline_runs, injected_runs, zero_change_stretches,
 };
@@ -223,7 +223,7 @@ pub fn build_pins(input: &TriageInput, triage: &Triage, c: &Heuristic) -> Vec<An
         if !(jev || code == reasons::ENGINE_ERROR || code == reasons::FRAME_SKIP_SHARE) {
             continue;
         }
-        let severity = if jev && triage.verdict == Verdict::Red && !explained_red {
+        let severity = if jev && triage.colour == TriageColour::Red && !explained_red {
             PinSeverity::Red
         } else {
             PinSeverity::Yellow
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn honest_work_has_no_pins() {
         let (triage, pins) = pins_of(&input_of((0..40).map(evidence).collect()));
-        assert_eq!(triage.verdict, Verdict::Green, "{:?}", triage.reasons);
+        assert_eq!(triage.colour, TriageColour::Green, "{:?}", triage.reasons);
         assert!(pins.is_empty());
     }
 
@@ -289,7 +289,7 @@ mod tests {
         let mut input = input_of(vec![]);
         input.verification.failure = Some("anchor_mismatch".into());
         let triage = crate::decision::Triage {
-            verdict: Verdict::Red,
+            colour: TriageColour::Red,
             reasons: vec!["deterministic_failure".into(), "anchor_mismatch".into()],
             engine_id: "deterministic".into(),
             rubric_version: "verification/1".into(),
@@ -312,7 +312,7 @@ mod tests {
         let mut input = input_of(minutes);
         input.slots[0].injected_human_active_sec = 1;
         let (triage, pins) = pins_of(&input);
-        assert_eq!(triage.verdict, Verdict::Yellow, "{:?}", triage.reasons);
+        assert_eq!(triage.colour, TriageColour::Yellow, "{:?}", triage.reasons);
         let stretches: Vec<&AnomalyPin> = pins
             .iter()
             .filter(|p| p.kind == PinKind::ZeroChangeStretch)

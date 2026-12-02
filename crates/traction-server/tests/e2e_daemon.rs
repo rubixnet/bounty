@@ -383,9 +383,9 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
         .await
         .unwrap()
         .expect("traction submit succeeds");
-    let (verdict, reasons, engine, failure): (String, Vec<String>, String, Option<String>) =
+    let (colour, reasons, engine, failure): (String, Vec<String>, String, Option<String>) =
         sqlx::query_as(
-            "SELECT verdict, reasons, engine_id, failure FROM triage_decisions WHERE bundle_id = $1",
+            "SELECT colour, reasons, engine_id, failure FROM triage_decisions WHERE bundle_id = $1",
         )
         .bind(&id)
         .fetch_one(&server.pool)
@@ -393,7 +393,7 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
         .unwrap();
     assert_eq!(failure, None, "{reasons:?}");
     assert_eq!(engine, "heuristic");
-    assert_eq!(verdict, "yellow", "{reasons:?}");
+    assert_eq!(colour, "yellow", "{reasons:?}");
     assert!(
         reasons.contains(&"offline_buffered".to_owned()),
         "{reasons:?}"

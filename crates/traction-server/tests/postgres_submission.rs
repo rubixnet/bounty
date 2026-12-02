@@ -27,7 +27,7 @@ use traction_core::{
 };
 use traction_server::config::Config;
 use traction_server::decision::{
-    BoxFuture, DecisionEngine, EngineError, Triage, TriageInput, Verdict,
+    BoxFuture, DecisionEngine, EngineError, Triage, TriageColour, TriageInput,
 };
 
 const T0: u64 = 1_800_000_000_000;
@@ -266,6 +266,7 @@ async fn put(url: String, body: Vec<u8>) -> Reply {
             status: response.status().as_u16(),
             retry_after: None,
             set_cookie: None,
+            set_cookies: vec![],
             location: None,
             body: response.body_mut().read_to_string().unwrap_or_default(),
         }
@@ -316,7 +317,7 @@ async fn submit(rig: &Rig, token: &str, bytes: &[u8]) -> String {
 }
 
 struct Decision {
-    verdict: String,
+    colour: String,
     reasons: Vec<String>,
     engine_id: String,
     failure: Option<String>,
@@ -324,14 +325,14 @@ struct Decision {
 }
 
 async fn decision(rig: &Rig, bundle_id: &str) -> Decision {
-    let (verdict, reasons, engine_id, failure, input): (
+    let (colour, reasons, engine_id, failure, input): (
         String,
         Vec<String>,
         String,
         Option<String>,
         Value,
     ) = sqlx::query_as(
-        "SELECT verdict, reasons, engine_id, failure, input FROM triage_decisions
+        "SELECT colour, reasons, engine_id, failure, input FROM triage_decisions
          WHERE bundle_id = $1",
     )
     .bind(bundle_id)
@@ -339,7 +340,7 @@ async fn decision(rig: &Rig, bundle_id: &str) -> Decision {
     .await
     .expect("a stored decision");
     Decision {
-        verdict,
+        colour,
         reasons,
         engine_id,
         failure,
@@ -358,7 +359,7 @@ async fn an_honest_bundle_verifies_and_is_green_from_the_heuristic_engine() {
     let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig, &id).await;
     assert_eq!(
-        (d.verdict.as_str(), d.engine_id.as_str(), d.failure),
+        (d.colour.as_str(), d.engine_id.as_str(), d.failure),
         ("green", "heuristic", None),
         "{:?}",
         d.reasons
@@ -406,7 +407,7 @@ async fn a_backdated_tip_is_late_anchor_red_when_common_and_yellow_when_rare() {
     rig_a.anchor(&token, &chain, 0..4, 25 * 60_000, 0).await;
     let id = submit(&rig_a, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig_a, &id).await;
-    assert_eq!(d.verdict, "red", "{:?}", d.reasons);
+    assert_eq!(d.colour, "red", "{:?}", d.reasons);
     assert!(d.reasons.contains(&"late_anchor".to_owned()));
     assert_eq!(d.engine_id, "heuristic");
 
@@ -418,7 +419,7 @@ async fn a_backdated_tip_is_late_anchor_red_when_common_and_yellow_when_rare() {
     rig_b.anchor(&token, &chain, 39..40, 25 * 60_000, 0).await;
     let id = submit(&rig_b, &token, &bundle_bytes(&chain, 40, None)).await;
     let d = decision(&rig_b, &id).await;
-    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert_eq!(d.colour, "yellow", "{:?}", d.reasons);
     assert_eq!(d.reasons, ["late_anchor"]);
 }
 
@@ -433,7 +434,7 @@ async fn a_cut_tail_is_red_because_an_anchor_is_missing_from_the_bundle() {
     // accepts it, the stored Anchors for seq 2 and 3 do not appear in it.
     let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("anchor_missing"));
     assert_eq!(d.engine_id, "deterministic");
 }
@@ -460,7 +461,7 @@ async fn rows_that_differ_from_the_live_sync_are_red() {
     }
     let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("rows_mismatch"));
 }
 
@@ -479,7 +480,7 @@ async fn a_rewritten_chain_with_the_same_key_fails_against_the_stored_anchors() 
     });
     let id = submit(&rig, &token, &bundle_bytes(&rewritten, 4, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("anchor_mismatch"));
 }
 
@@ -494,7 +495,7 @@ async fn a_changed_frame_digest_is_red() {
     chain.links[1].payload.frame_digest = "1".repeat(64);
     let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert_eq!(d.engine_id, "deterministic");
     assert!(d.failure.is_some(), "a verification failure code is stored");
 }
@@ -514,21 +515,21 @@ async fn two_device_clock_skew_is_yellow_with_clock_skew_and_multi_device_overla
         .await;
     let id = submit(&rig, &token_a, &bundle_bytes(&chain_a, 4, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "yellow", "{:?} {:?}", d.reasons, d.failure);
+    assert_eq!(d.colour, "yellow", "{:?} {:?}", d.reasons, d.failure);
     assert_eq!(d.reasons, ["clock_skew", "multi_device_overlap"]);
 }
 
-struct Always(Verdict);
+struct Always(TriageColour);
 
 impl DecisionEngine for Always {
     fn engine_id(&self) -> &'static str {
         "always"
     }
     fn triage<'a>(&'a self, _: &'a TriageInput) -> BoxFuture<'a, Result<Triage, EngineError>> {
-        let verdict = self.0;
+        let colour = self.0;
         Box::pin(async move {
             Ok(Triage {
-                verdict,
+                colour,
                 reasons: vec![],
                 engine_id: "always".into(),
                 rubric_version: "t".into(),
@@ -540,7 +541,7 @@ impl DecisionEngine for Always {
 #[tokio::test]
 async fn a_deterministic_failure_stays_red_whatever_the_engine_returns() {
     let Some(url) = database_url() else { return };
-    let rig = rig_with(&url, Some(Arc::new(Always(Verdict::Green)))).await;
+    let rig = rig_with(&url, Some(Arc::new(Always(TriageColour::Green)))).await;
     let (key, token, _) = rig.paired(1).await;
     let chain = seal_chain(key, 4, honest_buckets);
     rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
@@ -549,7 +550,7 @@ async fn a_deterministic_failure_stays_red_whatever_the_engine_returns() {
     let honest = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig, &honest).await;
     assert_eq!(
-        (d.verdict.as_str(), d.engine_id.as_str()),
+        (d.colour.as_str(), d.engine_id.as_str()),
         ("green", "always")
     );
 
@@ -557,7 +558,7 @@ async fn a_deterministic_failure_stays_red_whatever_the_engine_returns() {
     let cut = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
     let d = decision(&rig, &cut).await;
     assert_eq!(
-        (d.verdict.as_str(), d.engine_id.as_str()),
+        (d.colour.as_str(), d.engine_id.as_str()),
         ("red", "deterministic")
     );
 }
@@ -571,14 +572,14 @@ async fn garbage_and_foreign_bundles_are_red_not_errors() {
     rig.anchor(&token, &chain, 0..2, 30_000, 0).await;
     let id = submit(&rig, &token, b"{\"not\":\"a bundle\"}").await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("malformed_bundle"));
 
     // A bundle signed by a key the device never pinned.
     let stranger = seal_chain(device_key(9), 2, honest_buckets);
     let id = submit(&rig, &token, &bundle_bytes(&stranger, 2, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert!(d.failure.is_some());
 }
 
@@ -590,7 +591,7 @@ async fn a_device_with_no_anchors_cannot_be_checked_and_is_red() {
     let chain = seal_chain(key, 2, honest_buckets);
     let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "red");
+    assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("no_anchors"));
 }
 
@@ -604,7 +605,7 @@ async fn windows_sealed_after_the_newest_anchor_are_yellow_not_tampering() {
     rig.anchor(&token, &chain, 0..3, 30_000, 0).await;
     let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "yellow", "{:?} {:?}", d.reasons, d.failure);
+    assert_eq!(d.colour, "yellow", "{:?} {:?}", d.reasons, d.failure);
     assert_eq!(d.reasons, ["unanchored_tail"]);
 }
 
@@ -797,7 +798,7 @@ async fn a_self_built_device_is_yellow_never_red_and_a_ci_signed_one_is_green() 
     ci_rig.anchor(&token_ci, &chain_ci, 0..4, 30_000, 0).await;
     let id = submit(&ci_rig, &token_ci, &bundle_bytes(&chain_ci, 4, None)).await;
     let ci = decision(&ci_rig, &id).await;
-    assert_eq!((ci.verdict.as_str(), ci.reasons.len()), ("green", 0));
+    assert_eq!((ci.colour.as_str(), ci.reasons.len()), ("green", 0));
 
     let dev_rig = rig(&url).await;
     let key_dev = device_key(2);
@@ -809,7 +810,7 @@ async fn a_self_built_device_is_yellow_never_red_and_a_ci_signed_one_is_green() 
         .await;
     let id = submit(&dev_rig, &token_dev, &bundle_bytes(&chain_dev, 4, None)).await;
     let dev = decision(&dev_rig, &id).await;
-    assert_eq!(dev.verdict, "yellow", "{:?} {:?}", dev.reasons, dev.failure);
+    assert_eq!(dev.colour, "yellow", "{:?} {:?}", dev.reasons, dev.failure);
     assert_eq!(dev.reasons, ["self_built"]);
 }
 
@@ -941,7 +942,7 @@ async fn a_framed_archive_is_green_with_frame_figures_and_an_honest_schedule() {
     let id = submit(&rig, &token, &archive_of(&bundle, &files(&shots, &[1]))).await;
     let d = decision(&rig, &id).await;
     assert_eq!(
-        (d.verdict.as_str(), d.failure),
+        (d.colour.as_str(), d.failure),
         ("green", None),
         "{:?}",
         d.reasons
@@ -1047,7 +1048,7 @@ async fn frame_tampering_is_caught_by_the_servers_verification() {
     for (code, bytes) in cases {
         let id = submit(&rig, &token, &bytes).await;
         let d = decision(&rig, &id).await;
-        assert_eq!(d.verdict, "red", "{code}");
+        assert_eq!(d.colour, "red", "{code}");
         assert_eq!(d.engine_id, "deterministic", "{code}");
         assert_eq!(d.failure.as_deref(), Some(code));
         assert_eq!(d.input["frame_timing"]["scheduled_frames"], 0, "{code}");
@@ -1089,7 +1090,7 @@ async fn off_schedule_late_and_unknown_nonce_frames_are_yellow_never_red() {
     for (what, tamper) in cases {
         let d = schedule_case(&url, tamper).await;
         assert_eq!(d.failure, None, "{what}: the bundle itself verifies");
-        assert_eq!(d.verdict, "yellow", "{what}: {:?}", d.reasons);
+        assert_eq!(d.colour, "yellow", "{what}: {:?}", d.reasons);
         assert!(
             d.reasons.contains(&"frame_timing_mismatch".to_owned()),
             "{what}"
@@ -1142,7 +1143,7 @@ async fn verified_frames_reach_jev_with_the_danger_zone_header_and_none_on_red()
     swapped[0] = (a.0, b.1, b.2);
     swapped[1] = (b.0, a.1, a.2);
     let id = submit(&rig, &token, &archive_of(&honest, &swapped)).await;
-    assert_eq!(decision(&rig, &id).await.verdict, "red");
+    assert_eq!(decision(&rig, &id).await.colour, "red");
     assert_eq!(
         fake.seen().len(),
         before,
@@ -1243,7 +1244,7 @@ async fn a_repo_made_private_after_upload_start_is_refused_at_complete_and_retri
     let done = complete(&rig, &token, &id).await;
     assert_eq!(done.status, 200, "{}", done.body);
     assert_eq!(bundle_status(&rig, &id).await, "submitted");
-    assert_eq!(decision(&rig, &id).await.verdict, "green");
+    assert_eq!(decision(&rig, &id).await.colour, "green");
 }
 
 #[tokio::test]
@@ -1280,7 +1281,7 @@ async fn a_sync_that_finds_the_repo_private_after_submission_flags_it_and_change
     rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
     let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let before = decision(&rig, &id).await;
-    assert_eq!(before.verdict, "green");
+    assert_eq!(before.colour, "green");
     assert!(!visibility_flagged(&rig, &id).await);
 
     // A sync that still finds it public sets nothing.
@@ -1293,7 +1294,7 @@ async fn a_sync_that_finds_the_repo_private_after_submission_flags_it_and_change
 
     // The colour, reasons and engine are untouched and nothing is revoked.
     let after = decision(&rig, &id).await;
-    assert_eq!(after.verdict, before.verdict);
+    assert_eq!(after.colour, before.colour);
     assert_eq!(after.reasons, before.reasons);
     assert_eq!(after.engine_id, before.engine_id);
     assert_eq!(after.failure, before.failure);
@@ -1406,7 +1407,7 @@ async fn offline_cloud_minutes_give_a_pin_and_yellow_never_red() {
     anchor_offline(&rig, &token, &chain, 0..4).await;
     let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert_eq!(d.colour, "yellow", "{:?}", d.reasons);
     assert!(
         d.reasons
             .contains(&"impossible_offline_cloud_session".to_owned())
@@ -1454,7 +1455,7 @@ async fn redacted_over_the_threshold_is_a_yellow_pin_never_red() {
     let bundle = framed_bundle(&chain, entries(&shots, &redact));
     let id = submit(&rig, &token, &archive_of(&bundle, &files(&shots, &redact))).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert_eq!(d.colour, "yellow", "{:?}", d.reasons);
     assert!(d.reasons.contains(&"redacted_share".to_owned()));
     let a = audit(&rig, &id).await;
     let share = pins_of_kind(&a, "redacted_share");
@@ -1472,7 +1473,7 @@ async fn stretches_are_pinned_and_ranked_longest_first() {
     rig.anchor(&token, &chain, 0..40, 30_000, 0).await;
     let id = submit(&rig, &token, &bundle_bytes(&chain, 40, None)).await;
     let d = decision(&rig, &id).await;
-    assert_eq!(d.verdict, "yellow", "{:?}", d.reasons);
+    assert_eq!(d.colour, "yellow", "{:?}", d.reasons);
     assert!(d.reasons.contains(&"zero_change_stretch".to_owned()));
     let a = audit(&rig, &id).await;
     let stretches = pins_of_kind(&a, "zero_change_stretch");
@@ -1486,14 +1487,14 @@ async fn stretches_are_pinned_and_ranked_longest_first() {
 #[tokio::test]
 async fn a_deterministic_failure_is_one_red_pin_with_its_code_before_any_engine_runs() {
     let Some(url) = database_url() else { return };
-    let rig = rig_with(&url, Some(Arc::new(Always(Verdict::Green)))).await;
+    let rig = rig_with(&url, Some(Arc::new(Always(TriageColour::Green)))).await;
     let (key, token, _) = rig.paired(1).await;
     let chain = seal_chain(key, 4, honest_buckets);
     rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
     let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
     let d = decision(&rig, &id).await;
     assert_eq!(
-        (d.verdict.as_str(), d.engine_id.as_str()),
+        (d.colour.as_str(), d.engine_id.as_str()),
         ("red", "deterministic")
     );
     let a = audit(&rig, &id).await;
@@ -1539,7 +1540,7 @@ async fn forged_timeline_marks_change_neither_the_pins_nor_the_colour() {
         }
         let id = submit(&rig, &token, &bundle_bytes(&chain, 40, None)).await;
         let d = decision(&rig, &id).await;
-        results.push((d.verdict, d.reasons, audit(&rig, &id).await.pins));
+        results.push((d.colour, d.reasons, audit(&rig, &id).await.pins));
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0].0, "yellow");
@@ -1613,5 +1614,5 @@ async fn a_later_private_sync_sets_the_audit_flag_and_leaves_the_pins_and_colour
     let a = audit(&rig, &id).await;
     assert_eq!(a.flags["repo_visibility_changed"], true);
     assert!(a.pins.is_empty());
-    assert_eq!(decision(&rig, &id).await.verdict, "green");
+    assert_eq!(decision(&rig, &id).await.colour, "green");
 }

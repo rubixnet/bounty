@@ -34,6 +34,7 @@ pub mod pairing;
 pub mod partition;
 pub mod provenance;
 pub mod rate_limit;
+pub mod review;
 pub mod store;
 pub mod submission;
 pub mod token;

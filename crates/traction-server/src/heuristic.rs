@@ -37,8 +37,8 @@
 
 use crate::config::Heuristic;
 use crate::decision::{
-    BoxFuture, DecisionEngine, EngineError, MinuteEvidence, Slot, Triage, TriageInput, Verdict,
-    reasons,
+    BoxFuture, DecisionEngine, EngineError, MinuteEvidence, Slot, Triage, TriageColour,
+    TriageInput, reasons,
 };
 
 /// Version of the rule set; bump when a rule changes.
@@ -273,18 +273,18 @@ impl HeuristicEngine {
             info.push(reasons::TIER_LIMITED_SHARE.to_owned());
         }
 
-        let verdict = if !red.is_empty() {
-            Verdict::Red
+        let colour = if !red.is_empty() {
+            TriageColour::Red
         } else if !yellow.is_empty() {
-            Verdict::Yellow
+            TriageColour::Yellow
         } else {
-            Verdict::Green
+            TriageColour::Green
         };
         let mut all = red;
         all.extend(yellow);
         all.extend(info);
         Triage {
-            verdict,
+            colour,
             reasons: all,
             engine_id: ENGINE_ID.into(),
             rubric_version: RUBRIC_VERSION.into(),
@@ -357,24 +357,24 @@ mod tests {
         }
     }
 
-    fn verdict_of(input: &TriageInput) -> (Verdict, Vec<String>) {
+    fn verdict_of(input: &TriageInput) -> (TriageColour, Vec<String>) {
         let triage = engine().evaluate(input);
         assert_eq!(triage.engine_id, "heuristic");
         assert_eq!(triage.rubric_version, RUBRIC_VERSION);
-        (triage.verdict, triage.reasons)
+        (triage.colour, triage.reasons)
     }
 
     #[test]
     fn honest_work_is_green_with_no_reasons() {
-        assert_eq!(verdict_of(&green_input()), (Verdict::Green, vec![]));
+        assert_eq!(verdict_of(&green_input()), (TriageColour::Green, vec![]));
     }
 
     #[test]
     fn a_deterministic_failure_is_red() {
         let mut input = green_input();
         input.verification.failure = Some("tip_mismatch".into());
-        let (verdict, reasons) = verdict_of(&input);
-        assert_eq!(verdict, Verdict::Red);
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Red);
         assert!(reasons.contains(&"tip_mismatch".to_owned()));
     }
 
@@ -383,10 +383,10 @@ mod tests {
         let mut input = green_input();
         // 1800 s of Human Active Time in total; 10% is 180 s.
         input.slots[0].injected_human_active_sec = 180;
-        assert_eq!(verdict_of(&input).0, Verdict::Red);
+        assert_eq!(verdict_of(&input).0, TriageColour::Red);
         input.slots[0].injected_human_active_sec = 179;
-        let (verdict, reasons) = verdict_of(&input);
-        assert_eq!(verdict, Verdict::Yellow);
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Yellow);
         assert_eq!(reasons, ["injected_hid_detected"]);
     }
 
@@ -396,12 +396,12 @@ mod tests {
         input.flags.late_anchor_windows = 1; // 1 of 20 realtime windows = 5%
         assert_eq!(
             verdict_of(&input),
-            (Verdict::Red, vec!["late_anchor".into()])
+            (TriageColour::Red, vec!["late_anchor".into()])
         );
         input.flags.realtime_windows = 21;
         assert_eq!(
             verdict_of(&input),
-            (Verdict::Yellow, vec!["late_anchor".into()])
+            (TriageColour::Yellow, vec!["late_anchor".into()])
         );
     }
 
@@ -428,8 +428,8 @@ mod tests {
         for (code, edit) in cases {
             let mut input = green_input();
             edit(&mut input);
-            let (verdict, reasons) = verdict_of(&input);
-            assert_eq!(verdict, Verdict::Yellow, "{code}");
+            let (colour, reasons) = verdict_of(&input);
+            assert_eq!(colour, TriageColour::Yellow, "{code}");
             assert_eq!(reasons, [code], "{code}");
         }
     }
@@ -438,14 +438,14 @@ mod tests {
     fn the_overlap_share_and_credit_ratio_boundaries() {
         let mut input = green_input();
         input.flags.multi_device_overlap_minutes = 4; // 4/45 < 10%
-        assert_eq!(verdict_of(&input).0, Verdict::Green);
+        assert_eq!(verdict_of(&input).0, TriageColour::Green);
         input.flags.multi_device_overlap_minutes = 5; // 5/45 >= 10%
-        assert_eq!(verdict_of(&input).0, Verdict::Yellow);
+        assert_eq!(verdict_of(&input).0, TriageColour::Yellow);
         let mut input = green_input();
         for s in &mut input.slots {
             s.struggle_credit_sec = 91; // just above 15%
         }
-        assert_eq!(verdict_of(&input).0, Verdict::Green);
+        assert_eq!(verdict_of(&input).0, TriageColour::Green);
     }
 
     /// One minute of evidence at index `i` (minutes since the epoch).
@@ -555,7 +555,7 @@ mod tests {
         assert!(zero_change_stretches(&slots, 30).is_empty());
         let mut input = green_input();
         input.slots = slots;
-        assert_eq!(verdict_of(&input).0, Verdict::Green);
+        assert_eq!(verdict_of(&input).0, TriageColour::Green);
     }
 
     #[test]
@@ -564,10 +564,10 @@ mod tests {
         input.slots = slots_of((0..30).map(|i| minute(i, 40, Some(0))).collect());
         assert_eq!(
             verdict_of(&input),
-            (Verdict::Yellow, vec!["zero_change_stretch".into()])
+            (TriageColour::Yellow, vec!["zero_change_stretch".into()])
         );
         input.slots = slots_of((0..29).map(|i| minute(i, 40, Some(0))).collect());
-        assert_eq!(verdict_of(&input).0, Verdict::Green);
+        assert_eq!(verdict_of(&input).0, TriageColour::Green);
     }
 
     fn cloud_minute(i: u64, cloud: u32, offline: bool) -> MinuteEvidence {
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(
             verdict_of(&input),
             (
-                Verdict::Yellow,
+                TriageColour::Yellow,
                 vec!["impossible_offline_cloud_session".into()]
             )
         );
@@ -639,13 +639,13 @@ mod tests {
             ]);
             verdict_of(&input).0
         };
-        assert_eq!(at(100), Verdict::Yellow);
-        assert_eq!(at(99), Verdict::Green);
+        assert_eq!(at(100), TriageColour::Yellow);
+        assert_eq!(at(99), TriageColour::Green);
         // Everything offline is still only Yellow.
-        assert_eq!(with_offline(900).0, Verdict::Yellow);
+        assert_eq!(with_offline(900).0, TriageColour::Yellow);
         let mut input = green_input();
         input.slots = slots_of(vec![cloud_minute(0, 600, true)]);
-        assert_eq!(verdict_of(&input).0, Verdict::Yellow);
+        assert_eq!(verdict_of(&input).0, TriageColour::Yellow);
     }
 
     #[test]
@@ -667,8 +667,8 @@ mod tests {
         assert!(impossible_offline_runs(&slots).is_empty());
         let mut input = green_input();
         input.slots = slots;
-        let (verdict, why) = verdict_of(&input);
-        assert_eq!(verdict, Verdict::Green, "{why:?}");
+        let (colour, why) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Green, "{why:?}");
         // Rules/1 rows (absent evidence) are not offline cloud either.
         let slots = slots_of(vec![MinuteEvidence {
             minute_start_ms: 0,
@@ -696,7 +696,7 @@ mod tests {
         assert_eq!(offline_cloud_seconds(&slots), (5, 1000));
         let mut input = green_input();
         input.slots = slots;
-        assert_eq!(verdict_of(&input).0, Verdict::Green, "0.5% < 10%");
+        assert_eq!(verdict_of(&input).0, TriageColour::Green, "0.5% < 10%");
     }
 
     #[test]
@@ -710,12 +710,16 @@ mod tests {
         };
         assert_eq!(
             with(25.0, 0.0),
-            (Verdict::Yellow, vec!["redacted_share".into()])
+            (TriageColour::Yellow, vec!["redacted_share".into()])
         );
-        assert_eq!(with(24.9, 0.0).0, Verdict::Green);
-        assert_eq!(with(100.0, 0.0).0, Verdict::Yellow, "never Red");
-        assert_eq!(with(0.0, 100.0).0, Verdict::Green, "expired counted apart");
-        assert_eq!(with(10.0, 90.0).0, Verdict::Green);
+        assert_eq!(with(24.9, 0.0).0, TriageColour::Green);
+        assert_eq!(with(100.0, 0.0).0, TriageColour::Yellow, "never Red");
+        assert_eq!(
+            with(0.0, 100.0).0,
+            TriageColour::Green,
+            "expired counted apart"
+        );
+        assert_eq!(with(10.0, 90.0).0, TriageColour::Green);
     }
 
     #[test]
@@ -740,13 +744,13 @@ mod tests {
         for s in &mut input.slots {
             s.tier_limited_minutes = 15;
         }
-        let (verdict, reasons) = verdict_of(&input);
-        assert_eq!(verdict, Verdict::Green);
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Green);
         assert_eq!(reasons, ["tier_limited_share"]);
         // And it does not hide or soften a Yellow either.
         input.flags.clock_skew = true;
-        let (verdict, reasons) = verdict_of(&input);
-        assert_eq!(verdict, Verdict::Yellow);
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Yellow);
         assert_eq!(reasons, ["clock_skew", "tier_limited_share"]);
     }
 
@@ -755,8 +759,8 @@ mod tests {
         let mut input = green_input();
         input.flags.late_anchor_windows = 5;
         input.flags.clock_skew = true;
-        let (verdict, reasons) = verdict_of(&input);
-        assert_eq!(verdict, Verdict::Red);
+        let (colour, reasons) = verdict_of(&input);
+        assert_eq!(colour, TriageColour::Red);
         assert_eq!(reasons, ["late_anchor", "clock_skew"]);
     }
 
@@ -765,7 +769,7 @@ mod tests {
         let mut input = green_input();
         input.slots = vec![];
         input.flags.active_minutes = 0;
-        assert_eq!(verdict_of(&input).0, Verdict::Green);
+        assert_eq!(verdict_of(&input).0, TriageColour::Green);
     }
 
     /// Zero network: the engine completes when polled outside any runtime
@@ -780,7 +784,7 @@ mod tests {
         let mut future = Box::pin(engine.triage(&input));
         let mut cx = Context::from_waker(Waker::noop());
         match future.as_mut().poll(&mut cx) {
-            Poll::Ready(Ok(triage)) => assert_eq!(triage.verdict, Verdict::Green),
+            Poll::Ready(Ok(triage)) => assert_eq!(triage.colour, TriageColour::Green),
             other => panic!("the engine must finish on its first poll: {other:?}"),
         }
         let source = include_str!("heuristic.rs");
@@ -808,17 +812,17 @@ mod tests {
             };
             verdict_of(&input)
         };
-        let (verdict, why) = with(1, 10);
-        assert_eq!(verdict, Verdict::Yellow);
+        let (colour, why) = with(1, 10);
+        assert_eq!(colour, TriageColour::Yellow);
         assert!(why.contains(&reasons::FRAME_TIMING_MISMATCH.to_owned()));
-        let (verdict, why) = with(10, 10);
-        assert_eq!(verdict, Verdict::Yellow, "never Red on its own");
+        let (colour, why) = with(10, 10);
+        assert_eq!(colour, TriageColour::Yellow, "never Red on its own");
         assert!(why.contains(&reasons::LOCAL_JITTER_FRAMES.to_owned()));
-        let (verdict, why) = with(1, 11);
-        assert_eq!(verdict, Verdict::Green, "below the share: shown only");
+        let (colour, why) = with(1, 11);
+        assert_eq!(colour, TriageColour::Green, "below the share: shown only");
         assert!(why.contains(&reasons::FRAME_TIMING_MISMATCH.to_owned()));
-        let (verdict, why) = with(0, 10);
-        assert_eq!(verdict, Verdict::Green);
+        let (colour, why) = with(0, 10);
+        assert_eq!(colour, TriageColour::Green);
         assert_eq!(why, vec![reasons::LOCAL_JITTER_FRAMES.to_owned()]);
     }
 }

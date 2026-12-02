@@ -96,18 +96,18 @@ impl ReviewContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Verdict {
+pub enum TriageColour {
     Green,
     Yellow,
     Red,
 }
 
-impl Verdict {
+impl TriageColour {
     pub fn as_str(self) -> &'static str {
         match self {
-            Verdict::Green => "green",
-            Verdict::Yellow => "yellow",
-            Verdict::Red => "red",
+            TriageColour::Green => "green",
+            TriageColour::Yellow => "yellow",
+            TriageColour::Red => "red",
         }
     }
 }
@@ -115,7 +115,7 @@ impl Verdict {
 /// An engine's decision. Deliberately has no ban variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Triage {
-    pub verdict: Verdict,
+    pub colour: TriageColour,
     pub reasons: Vec<String>,
     pub engine_id: String,
     pub rubric_version: String,
@@ -286,7 +286,7 @@ pub trait DecisionEngine: Send + Sync {
 pub async fn decide(engine: &dyn DecisionEngine, input: &TriageInput) -> Triage {
     if let Some(failure) = &input.verification.failure {
         return Triage {
-            verdict: Verdict::Red,
+            colour: TriageColour::Red,
             reasons: vec![reasons::DETERMINISTIC_FAILURE.into(), failure.clone()],
             engine_id: "deterministic".into(),
             rubric_version: "verification/1".into(),
@@ -295,7 +295,7 @@ pub async fn decide(engine: &dyn DecisionEngine, input: &TriageInput) -> Triage 
     match engine.triage(input).await {
         Ok(triage) => triage,
         Err(_) => Triage {
-            verdict: Verdict::Yellow,
+            colour: TriageColour::Yellow,
             reasons: vec![reasons::ENGINE_ERROR.into()],
             engine_id: engine.engine_id().into(),
             rubric_version: "unknown".into(),
@@ -307,17 +307,17 @@ pub async fn decide(engine: &dyn DecisionEngine, input: &TriageInput) -> Triage 
 mod tests {
     use super::*;
 
-    struct Always(Verdict);
+    struct Always(TriageColour);
 
     impl DecisionEngine for Always {
         fn engine_id(&self) -> &'static str {
             "always"
         }
         fn triage<'a>(&'a self, _: &'a TriageInput) -> BoxFuture<'a, Result<Triage, EngineError>> {
-            let verdict = self.0;
+            let colour = self.0;
             Box::pin(async move {
                 Ok(Triage {
-                    verdict,
+                    colour,
                     reasons: vec![],
                     engine_id: "always".into(),
                     rubric_version: "t".into(),
@@ -354,34 +354,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_deterministic_failure_is_red_whatever_the_engine_says() {
-        let triage = decide(&Always(Verdict::Green), &input(Some("tip_mismatch"))).await;
-        assert_eq!(triage.verdict, Verdict::Red);
+        let triage = decide(&Always(TriageColour::Green), &input(Some("tip_mismatch"))).await;
+        assert_eq!(triage.colour, TriageColour::Red);
         assert_eq!(triage.engine_id, "deterministic");
         assert!(triage.reasons.contains(&"tip_mismatch".to_owned()));
     }
 
     #[tokio::test]
     async fn without_a_failure_the_engine_decides_and_is_recorded() {
-        let triage = decide(&Always(Verdict::Yellow), &input(None)).await;
+        let triage = decide(&Always(TriageColour::Yellow), &input(None)).await;
         assert_eq!(
-            (triage.verdict, triage.engine_id.as_str()),
-            (Verdict::Yellow, "always")
+            (triage.colour, triage.engine_id.as_str()),
+            (TriageColour::Yellow, "always")
         );
     }
 
     #[tokio::test]
     async fn an_engine_error_is_yellow_never_green_and_never_a_ban() {
         let triage = decide(&Broken, &input(None)).await;
-        assert_eq!(triage.verdict, Verdict::Yellow);
+        assert_eq!(triage.colour, TriageColour::Yellow);
         assert_eq!(triage.reasons, [reasons::ENGINE_ERROR]);
     }
 
     #[test]
     fn the_verdict_has_exactly_three_colours() {
         // A ban variant would make this match non-exhaustive.
-        for verdict in [Verdict::Green, Verdict::Yellow, Verdict::Red] {
-            match verdict {
-                Verdict::Green | Verdict::Yellow | Verdict::Red => {}
+        for colour in [TriageColour::Green, TriageColour::Yellow, TriageColour::Red] {
+            match colour {
+                TriageColour::Green | TriageColour::Yellow | TriageColour::Red => {}
             }
         }
     }
