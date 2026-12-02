@@ -21,6 +21,7 @@ pub mod capture_nonce;
 pub mod config;
 pub mod decision;
 pub mod error;
+pub mod export;
 pub mod fanout;
 pub mod flamegraph;
 pub mod frame_schedule;

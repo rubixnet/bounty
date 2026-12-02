@@ -65,6 +65,7 @@ pub struct Config {
     pub github: Github,
     pub provenance: Provenance,
     pub review: Review,
+    pub export: Export,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -616,6 +617,16 @@ impl Default for Review {
     }
 }
 
+/// Where submissions are exported (spec 5b-4).
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Export {
+    /// A directory the JSON audit exporter writes `<bundle id>.json` into
+    /// when a submission's latest Verdict is `approve` or `deflate`. Unset:
+    /// no files are written (the reviewer `GET` still works).
+    pub dir: Option<String>,
+}
+
 /// Soft build provenance (spec S3b, Q18): the CI public keys a build
 /// statement may be signed with. Public keys may be written inline.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -778,6 +789,14 @@ mod tests {
         let tuned = Config::parse("[review]\nsession_lifetime_hours = 2\n").unwrap();
         assert_eq!(tuned.review.session_lifetime_hours, 2);
         assert!(Config::parse("[review]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn the_export_directory_is_optional_and_unknown_keys_are_refused() {
+        assert_eq!(Config::parse("").unwrap().export.dir, None);
+        let set = Config::parse("[export]\ndir = \"out\"\n").unwrap();
+        assert_eq!(set.export.dir.as_deref(), Some("out"));
+        assert!(Config::parse("[export]\nother = 1\n").is_err());
     }
 
     #[test]

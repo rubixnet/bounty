@@ -35,6 +35,9 @@ use traction_core::{ArchiveLimits, frame_hash_hex, open_bundle};
 use crate::app::AppState;
 use crate::decision::TriageInput;
 use crate::error::ApiError;
+use crate::export::{
+    ExportRecord, JsonAuditExporter, ProjectDbExporter, StoredTriage, StoredVerdict, build_record,
+};
 use crate::flamegraph::{FrameStamp, build_series, ranked_pins, review_page};
 use crate::review::{asset_response, session_viewer, write_viewer};
 use crate::verdict::{VerdictKind, VerdictRequest, VerdictState, state_of, validate};
@@ -317,6 +320,7 @@ pub async fn append_verdict(
     .bind(now)
     .fetch_one(&state.pool)
     .await?;
+    run_exports(&state, &bundle_id).await;
     let history = verdict_history(&state, &bundle_id).await?;
     let mut response = Json(json!({
         "id": id,
@@ -326,6 +330,95 @@ pub async fn append_verdict(
     }))
     .into_response();
     *response.status_mut() = StatusCode::CREATED;
+    Ok(response)
+}
+
+/// The export record of a submission: its stored Triage decision, latest
+/// Verdict (without the reviewer note) and public repo URL.
+async fn export_record(state: &AppState, bundle_id: &str) -> Result<ExportRecord, ApiError> {
+    let s = submission(state, bundle_id).await?;
+    let latest: Option<(String, Vec<String>, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT kind, reasons, approved_sec, created_at_ms FROM verdicts
+         WHERE bundle_id = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(bundle_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    // The repo URL is exported only while the Linked Repo is public.
+    let repo: Option<(String,)> = sqlx::query_as(
+        "SELECT full_name FROM linked_repos
+         WHERE user_id = $1 AND project_id = $2 AND NOT repo_private",
+    )
+    .bind(&s.user_id)
+    .bind(&s.project_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let input = input_of(s.input)?;
+    Ok(build_record(
+        bundle_id,
+        &input,
+        &StoredTriage {
+            colour: &s.colour,
+            reasons: &s.reasons,
+            engine_id: &s.engine_id,
+            rubric_version: &s.rubric_version,
+        },
+        latest
+            .as_ref()
+            .map(|(kind, reasons, approved, at)| StoredVerdict {
+                kind,
+                reasons,
+                approved_sec: *approved,
+                created_at_ms: *at,
+            }),
+        repo.map(|(name,)| format!("https://github.com/{name}")),
+    ))
+}
+
+/// Runs the configured exporters for a submission whose latest Verdict is
+/// `approve` or `deflate`. The Verdict is already stored, so a failure is
+/// logged and never undoes it; running again is idempotent.
+async fn run_exports(state: &AppState, bundle_id: &str) {
+    let Some(dir) = &state.config.export.dir else {
+        return;
+    };
+    let record = match export_record(state, bundle_id).await {
+        Ok(record) => record,
+        Err(error) => {
+            eprintln!("traction-server: export record failed: {}", error.code);
+            return;
+        }
+    };
+    if !record.exportable() {
+        return;
+    }
+    let exporter = JsonAuditExporter::new(dir);
+    if let Err(error) = exporter.export(&record).await {
+        eprintln!(
+            "traction-server: {} export failed: {error}",
+            exporter.name()
+        );
+    }
+}
+
+/// `GET /v1/review/submissions/{id}/export`: the JSON audit report, for any
+/// submission (a `flag` shows here only), built from stored data alone.
+pub async fn export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(bundle_id): Path<String>,
+) -> Result<Response, ApiError> {
+    session_viewer(&state, &headers).await?;
+    let record = export_record(&state, &bundle_id).await?;
+    let body = JsonAuditExporter::document(&record)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    let mut response = body.into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 

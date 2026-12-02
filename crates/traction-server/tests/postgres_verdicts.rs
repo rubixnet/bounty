@@ -509,3 +509,177 @@ async fn a_verdict_leaves_buckets_anchors_and_the_triage_decision_untouched() {
     }
     assert_eq!(snapshot(&server).await, before);
 }
+
+// ---- Export (spec 5b-4, ticket 12) ----
+
+const NOTE_CANARY: &str = "CANARY-NOTE-7f3a";
+const USER_CANARY: &str = "canary-username-9b1c";
+const PATH_CANARY: &str = "/home/canary-user/secret-project";
+
+/// Gives the seeded bundle a Linked Repo, a path-like Project, a username
+/// and device label, so a leak into the export would show.
+async fn plant_canaries(server: &TestServer, bundle: &str, private: bool) {
+    let (user, project, device): (String, String, String) =
+        sqlx::query_as("SELECT user_id, project_id, device_id FROM bundles WHERE id = $1")
+            .bind(bundle)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE users SET display_name = $2 WHERE id = $1")
+        .bind(&user)
+        .bind(USER_CANARY)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET label = $2 WHERE id = $1")
+        .bind(&device)
+        .bind(USER_CANARY)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (user_id, project_id, project_name, root_path, home_relative_path,
+                               os_username, updated_at_ms)
+         VALUES ($1, $2, $3, $3, $3, $4, 1)",
+    )
+    .bind(&user)
+    .bind(&project)
+    .bind(PATH_CANARY)
+    .bind(USER_CANARY)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
+                                   installation_id, linked_at_ms, repo_private, checked_at_ms)
+         VALUES ($1, $2, 1, 'octo/public-repo', 1, 1, $3, 1)",
+    )
+    .bind(&user)
+    .bind(&project)
+    .bind(private)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+}
+
+async fn get_export(server: &TestServer, browser: &Browser, bundle: &str) -> Reply {
+    let host = server.base.trim_start_matches("http://").to_owned();
+    http(
+        "GET",
+        format!("{}/v1/review/submissions/{bundle}/export", server.base),
+        None,
+        browser.headers(&host, false),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_export_never_carries_a_note_path_username_or_device_id() {
+    let Some(url) = database_url() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config("rev", &["rev"]);
+    cfg.export.dir = Some(dir.path().to_string_lossy().into_owned());
+    let server = start(&url, cfg, None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    plant_canaries(&server, &bundle, false).await;
+    let mut verdict = approve();
+    verdict["note"] = NOTE_CANARY.into();
+    assert_eq!(
+        post(&server, &browser, &bundle, verdict, true).await.status,
+        201
+    );
+
+    let reply = get_export(&server, &browser, &bundle).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let written = std::fs::read_to_string(dir.path().join("b1.json")).unwrap();
+    for text in [&reply.body, &written] {
+        for canary in [
+            NOTE_CANARY,
+            USER_CANARY,
+            PATH_CANARY,
+            "canary-user",
+            "\"owner\"",
+            "\"rev\"",
+            "d-b1",
+            "u-owner",
+            "u-rev",
+        ] {
+            assert!(!text.contains(canary), "{canary} leaked: {text}");
+        }
+    }
+    let value: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(value["repo_url"], "https://github.com/octo/public-repo");
+    assert_eq!(value["logged_sec"], 100);
+    assert_eq!(value["approved_sec"], 100);
+    assert_eq!(value["verdict"]["kind"], "approve");
+    assert_eq!(value["triage"]["colour"], "yellow");
+    assert_eq!(value["engine_id"], "heuristic");
+    assert_eq!(value["verification"]["verified"], true);
+    assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), value);
+    // The note is still stored for the Fraud Squad.
+    let note: Option<String> = sqlx::query_scalar("SELECT note FROM verdicts")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(note.as_deref(), Some(NOTE_CANARY));
+}
+
+#[tokio::test]
+async fn the_export_get_needs_a_reviewer_session_and_a_private_repo_url_is_withheld() {
+    let Some(url) = database_url() else { return };
+    let server = start(&url, config("rev", &["rev"]), None).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    plant_canaries(&server, &bundle, true).await;
+    let path = format!("{}/v1/review/submissions/{bundle}/export", server.base);
+    let anon = http("GET", path, None, vec![], None).await;
+    assert_eq!(anon.status, 401);
+    let browser = sign_in(&server).await;
+    let reply = get_export(&server, &browser, &bundle).await;
+    assert_eq!(reply.status, 200);
+    let value: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(value["repo_url"], Value::Null);
+    assert_eq!(value["verdict"], Value::Null);
+    assert_eq!(value["approved_sec"], Value::Null);
+}
+
+#[tokio::test]
+async fn files_are_written_for_the_latest_approve_or_deflate_only_and_stay_idempotent() {
+    let Some(url) = database_url() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config("rev", &["rev"]);
+    cfg.export.dir = Some(dir.path().to_string_lossy().into_owned());
+    let server = start(&url, cfg, None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "b1").await;
+    let file = dir.path().join("b1.json");
+
+    // A flag writes no file but shows in the GET report.
+    let flag = json!({ "kind": "flag", "reasons": ["synthetic_input"] });
+    assert_eq!(
+        post(&server, &browser, &bundle, flag, true).await.status,
+        201
+    );
+    assert!(!file.exists());
+    let report: Value =
+        serde_json::from_str(&get_export(&server, &browser, &bundle).await.body).unwrap();
+    assert_eq!(report["verdict"]["kind"], "flag");
+    assert_eq!(report["approved_hours"], Value::Null);
+
+    // A deflation exports its approved seconds.
+    let deflate = json!({ "kind": "deflate", "reasons": ["zero_change_stretch"],
+                          "approved_sec": 50 });
+    assert_eq!(
+        post(&server, &browser, &bundle, deflate, true).await.status,
+        201
+    );
+    let exported: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(exported["approved_sec"], 50);
+    assert_eq!(exported["verdict"]["kind"], "deflate");
+
+    // The file is exactly the GET document for the latest Verdict, one file.
+    let get = get_export(&server, &browser, &bundle).await.body;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), get);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

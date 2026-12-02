@@ -117,6 +117,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/review/submissions/{id}/verdicts",
             get(review_api::verdicts).post(review_api::append_verdict),
         )
+        .route(
+            "/v1/review/submissions/{id}/export",
+            get(review_api::export),
+        )
         .route("/v1/review/submissions/{id}/view", get(review_api::view))
         .route(
             "/v1/review/submissions/{id}/timeline",
