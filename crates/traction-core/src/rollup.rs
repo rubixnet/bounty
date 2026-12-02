@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::MINUTE_MS;
 use crate::struggle::{self, BaselineDay, ScoreInput, StruggleAxes};
-use crate::{AppCategory, EventType, PresenceMinute, Ruleset, TelemetryTier, TractionEvent};
+use crate::{
+    AppCategory, EventType, NetworkClass, PresenceMinute, Ruleset, TelemetryTier, TractionEvent,
+};
 
 /// Seconds in one Work Bucket minute (the cap on any per-minute second count).
 const SECS_PER_MINUTE: u32 = 60;
@@ -205,6 +207,8 @@ struct Turn<'a> {
     project: &'a str,
     start: u64,
     end: u64,
+    /// The session's Harness runs its model on a cloud API.
+    cloud: bool,
 }
 
 fn sorted_events(events: &[TractionEvent]) -> Vec<&TractionEvent> {
@@ -232,29 +236,35 @@ fn turns<'a>(
     let stale = rules.stale_turn_timeout_ms;
     let mut out = Vec::new();
     for events in by_session.values() {
-        let mut open: Option<(&str, u64)> = None;
+        let mut open: Option<(&str, u64, bool)> = None;
         let mut last = 0u64;
         for e in events {
-            if let Some((p, s)) = open
+            if let Some((p, s, cloud)) = open
                 && e.timestamp_ms.saturating_sub(last) > stale
             {
                 out.push(Turn {
                     project: p,
                     start: s,
                     end: last,
+                    cloud,
                 });
                 open = None;
             }
             match e.event_type {
                 EventType::PromptSubmit if open.is_none() => {
-                    open = e.project_id.as_deref().map(|p| (p, e.timestamp_ms));
+                    let cloud = e.network_class == NetworkClass::CloudApi;
+                    open = e
+                        .project_id
+                        .as_deref()
+                        .map(|p| (p, e.timestamp_ms, cloud));
                 }
                 EventType::TurnEnd | EventType::StopFailure | EventType::SessionEnd => {
-                    if let Some((p, s)) = open.take() {
+                    if let Some((p, s, cloud)) = open.take() {
                         out.push(Turn {
                             project: p,
                             start: s,
                             end: e.timestamp_ms,
+                            cloud,
                         });
                     }
                 }
@@ -262,7 +272,7 @@ fn turns<'a>(
             }
             last = e.timestamp_ms;
         }
-        if let Some((p, s)) = open {
+        if let Some((p, s, cloud)) = open {
             let end = if now_ms.saturating_sub(last) > stale {
                 last
             } else {
@@ -272,6 +282,7 @@ fn turns<'a>(
                 project: p,
                 start: s,
                 end,
+                cloud,
             });
         }
     }
@@ -282,6 +293,9 @@ fn turns<'a>(
 struct Acc {
     agent_units: u64,
     idle_units: u64,
+    /// The part of `agent_units` from `cloud_api` Harnesses.
+    cloud_units: u64,
+    file_mutations: u32,
     human_sec: u32,
     permission_wait_ms: u64,
     commits_human: u32,
@@ -365,7 +379,9 @@ pub fn work_buckets(rules: &Ruleset, input: &RollupInput<'_>) -> Vec<WorkBucket>
     };
 
     // Agent seconds: per second, the Projects with an open turn.
-    let mut active: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+    // Per Project the flag says whether any open turn there that second
+    // runs on a cloud API.
+    let mut active: BTreeMap<u64, BTreeMap<&str, bool>> = BTreeMap::new();
     for t in &turn_list {
         let start = t.start.max(from);
         let end = t.end.min(to);
@@ -373,18 +389,42 @@ pub fn work_buckets(rules: &Ruleset, input: &RollupInput<'_>) -> Vec<WorkBucket>
             continue;
         }
         for sec in start.div_ceil(1000)..end.div_ceil(1000) {
-            active.entry(sec).or_default().insert(t.project);
+            *active
+                .entry(sec)
+                .or_default()
+                .entry(t.project)
+                .or_default() |= t.cloud;
         }
     }
     for (sec, projects) in &active {
         let minute = minute_of(sec * 1000);
         let share = SECOND_SHARE_UNITS / projects.len() as u64;
         let idle = !is_fresh(sec * 1000);
-        for p in projects {
+        for (p, cloud) in projects {
             let a = accs.entry((minute, (*p).to_owned())).or_default();
             a.agent_units += share;
             if idle {
                 a.idle_units += share;
+            }
+            if *cloud {
+                a.cloud_units += share;
+            }
+        }
+    }
+
+    // Change evidence: every FILE_MUTATION in the minute, whatever its
+    // attribution (a count only; the event's content never reaches here).
+    if rules.carries_change_evidence {
+        for e in &sorted {
+            if e.event_type == EventType::FileMutation
+                && e.timestamp_ms >= from
+                && e.timestamp_ms < to
+                && let Some(p) = e.project_id.as_deref()
+            {
+                let a = accs
+                    .entry((minute_of(e.timestamp_ms), p.to_owned()))
+                    .or_default();
+                a.file_mutations = a.file_mutations.saturating_add(1);
             }
         }
     }
@@ -545,12 +585,16 @@ pub fn work_buckets(rules: &Ruleset, input: &RollupInput<'_>) -> Vec<WorkBucket>
         let idle = u32::try_from(a.idle_units / SECOND_SHARE_UNITS)
             .unwrap_or(SECS_PER_MINUTE)
             .min(agent);
+        let cloud = u32::try_from(a.cloud_units / SECOND_SHARE_UNITS)
+            .unwrap_or(SECS_PER_MINUTE)
+            .min(agent);
         let suspected = a.no_input_approval || a.fast_approvals >= rules.auto_approver_min_fast;
         let nothing = agent == 0
             && a.human_sec == 0
             && a.permission_wait_ms == 0
             && a.commits_human == 0
             && a.commits_agent == 0
+            && a.file_mutations == 0
             && !f.flagged;
         if nothing {
             continue;
@@ -572,8 +616,10 @@ pub fn work_buckets(rules: &Ruleset, input: &RollupInput<'_>) -> Vec<WorkBucket>
             struggle_axes: StruggleAxes::default(),
             verified_struggle: 0,
             struggle_credit_sec: 0,
-            file_mutations: None,
-            agent_cloud_sec: None,
+            file_mutations: rules
+                .carries_change_evidence
+                .then(|| a.file_mutations.min(rules.file_mutations_per_minute_max)),
+            agent_cloud_sec: rules.carries_change_evidence.then_some(cloud),
         });
     }
     let flagged_minutes: BTreeSet<u64> = minute_facts
