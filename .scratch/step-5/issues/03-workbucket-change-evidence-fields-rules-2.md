@@ -22,3 +22,5 @@ Acceptance criteria:
 **Verification:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` (Postgres tests need `TRACTION_TEST_DATABASE_URL` + `TRACTION_REQUIRE_DB=1`, Linux CI only per ADR 0006). TDD, red first. No mocks of core mechanics; only external services (GitHub, Jev, Airtable) may be local test HTTP servers. No raw content in any payload, table, report or UI.
 
 ## Comments
+
+Done: `TRACTION_RULES_2` + `ruleset_by_id`; `WorkBucket.file_mutations`/`agent_cloud_sec` as `Option<u32>`, skipped when None so rules/1 digests stay byte-identical; `validate_*` enforces presence per ruleset, `agent_cloud_sec <= agent_compute_sec`, per-minute bounds; rules/2 and mixed-chain tests in `crates/traction-core/tests/rules2.rs`.

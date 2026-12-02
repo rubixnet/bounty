@@ -7,7 +7,8 @@ use traction_core::{
     LinkPayload, ProjectWindowRows, RowSet, StruggleAxes, Supersedes, TelemetryTier, WorkBucket,
 };
 use traction_core::{
-    FrameRecord, FrameTrigger, TRACTION_RULES_1, VerifyingKeyHex, frame_hash_hex, frame_id,
+    FrameRecord, FrameTrigger, TRACTION_RULES_1, TRACTION_RULES_2, VerifyingKeyHex, frame_hash_hex,
+    frame_id,
 };
 use zeroize::Zeroizing;
 
@@ -23,6 +24,21 @@ pub fn key(seed: u8) -> DeviceSigningKey {
 }
 
 pub fn bucket(project: &str, minute_start_ms: u64, seed: u32) -> WorkBucket {
+    bucket_under(false, project, minute_start_ms, seed)
+}
+
+/// A `traction-rules/2` bucket carries both change-evidence counters.
+pub fn bucket_under(rules2: bool, project: &str, minute_start_ms: u64, seed: u32) -> WorkBucket {
+    let mut b = base_bucket(project, minute_start_ms, seed);
+    if rules2 {
+        b.ruleset_id = TRACTION_RULES_2.ruleset_id.to_owned();
+        b.file_mutations = Some(3 + seed);
+        b.agent_cloud_sec = Some(b.agent_compute_sec / 2);
+    }
+    b
+}
+
+fn base_bucket(project: &str, minute_start_ms: u64, seed: u32) -> WorkBucket {
     WorkBucket {
         project_id: project.to_owned(),
         minute_start_ms,
@@ -45,6 +61,8 @@ pub fn bucket(project: &str, minute_start_ms: u64, seed: u32) -> WorkBucket {
         },
         verified_struggle: 350,
         struggle_credit_sec: 18,
+        file_mutations: None,
+        agent_cloud_sec: None,
     }
 }
 
@@ -71,21 +89,32 @@ pub fn commit(project: &str, oid: &str, observed_ms: u64) -> CommitObservation {
 
 /// The rows of window index `n` (alpha always; beta on even windows).
 pub fn rows_of_window(n: u64) -> (Vec<WorkBucket>, Vec<CommitObservation>, ActivityRollup) {
+    rows_of_window_under(false, n)
+}
+
+pub fn rows_of_window_under(
+    rules2: bool,
+    n: u64,
+) -> (Vec<WorkBucket>, Vec<CommitObservation>, ActivityRollup) {
     let w = T0 + n * WINDOW;
     let mut buckets = vec![
-        bucket(ALPHA, w, n as u32),
-        bucket(ALPHA, w + 60_000, n as u32 + 1),
+        bucket_under(rules2, ALPHA, w, n as u32),
+        bucket_under(rules2, ALPHA, w + 60_000, n as u32 + 1),
     ];
     let mut commits = vec![commit(ALPHA, OID_A, w + 5_000)];
     if n.is_multiple_of(2) {
-        buckets.push(bucket(BETA, w + 60_000, n as u32 + 2));
+        buckets.push(bucket_under(rules2, BETA, w + 60_000, n as u32 + 2));
         commits.push(commit(BETA, OID_B, w + 70_000));
     }
     (buckets, commits, rollup(w))
 }
 
 pub fn window_payload(n: u64, supersedes: Option<Supersedes>) -> LinkPayload {
-    let (buckets, commits, rollup) = rows_of_window(n);
+    window_payload_under(false, n, supersedes)
+}
+
+pub fn window_payload_under(rules2: bool, n: u64, supersedes: Option<Supersedes>) -> LinkPayload {
+    let (buckets, commits, rollup) = rows_of_window_under(rules2, n);
     let w = T0 + n * WINDOW;
     let mut projects = Vec::new();
     for project in [ALPHA, BETA] {
@@ -105,7 +134,11 @@ pub fn window_payload(n: u64, supersedes: Option<Supersedes>) -> LinkPayload {
     }
     LinkPayload::new(
         w,
-        TRACTION_RULES_1.ruleset_id,
+        if rules2 {
+            TRACTION_RULES_2.ruleset_id
+        } else {
+            TRACTION_RULES_1.ruleset_id
+        },
         Some(&rollup),
         &projects,
         supersedes,
@@ -149,6 +182,16 @@ pub fn build(specs: &[(u8, u64)]) -> Fixture {
 /// `frames_per_window` Frames, sealed into its `frame_digest`; with any,
 /// `rows.frames` is `Some`.
 pub fn build_framed(specs: &[(u8, u64)], frames_per_window: u8) -> Fixture {
+    build_framed_under(specs, frames_per_window, u64::MAX)
+}
+
+/// [`build`] where every window from index `rules2_from` on is sealed under
+/// `traction-rules/2` (earlier windows stay `traction-rules/1`).
+pub fn build_mixed(specs: &[(u8, u64)], rules2_from: u64) -> Fixture {
+    build_framed_under(specs, 0, rules2_from)
+}
+
+fn build_framed_under(specs: &[(u8, u64)], frames_per_window: u8, rules2_from: u64) -> Fixture {
     let mut chains = Vec::new();
     let mut keys = Vec::new();
     let mut rows = RowSet::empty();
@@ -180,7 +223,8 @@ pub fn build_framed(specs: &[(u8, u64)], frames_per_window: u8) -> Fixture {
                 frame_files.push((record.frame_id.clone(), webp, salt));
                 records.push(record);
             }
-            let payload = window_payload(n, supersedes).with_frames(&records);
+            let rules2 = n >= rules2_from;
+            let payload = window_payload_under(rules2, n, supersedes).with_frames(&records);
             if let Some(frames) = rows.frames.as_mut() {
                 frames.extend(records);
             }
@@ -192,7 +236,7 @@ pub fn build_framed(specs: &[(u8, u64)], frames_per_window: u8) -> Fixture {
                 )
                 .unwrap();
             links.push(link);
-            let (b, co, ro) = rows_of_window(n);
+            let (b, co, ro) = rows_of_window_under(rules2, n);
             rows.work_buckets.extend(b);
             rows.commits.extend(co);
             rows.rollups.push(ro);

@@ -700,6 +700,8 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
                 },
                 verified_struggle: vs,
                 struggle_credit_sec: cr,
+                file_mutations: None,
+                agent_cloud_sec: None,
             },
         );
     let rollup_strategy = (

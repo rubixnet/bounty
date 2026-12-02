@@ -433,6 +433,8 @@ pub fn load_sealed_rows(conn: &Connection, from: u64, to: u64) -> rusqlite::Resu
                 },
                 verified_struggle: row.get(17)?,
                 struggle_credit_sec: row.get(18)?,
+                file_mutations: None,
+                agent_cloud_sec: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

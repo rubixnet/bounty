@@ -88,6 +88,8 @@ impl BucketRow {
             },
             verified_struggle: to_u32(self.verified_struggle)?,
             struggle_credit_sec: to_u32(self.struggle_credit_sec)?,
+            file_mutations: None,
+            agent_cloud_sec: None,
         })
     }
 }

@@ -316,6 +316,8 @@ pub fn bucket(minute_start_ms: u64, human: u32) -> WorkBucket {
         },
         verified_struggle: 600,
         struggle_credit_sec: human / 2,
+        file_mutations: None,
+        agent_cloud_sec: None,
     }
 }
 

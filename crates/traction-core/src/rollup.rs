@@ -79,6 +79,15 @@ pub struct WorkBucket {
     /// `human_active_sec` x the anchor and comfort weight; never above
     /// `human_active_sec`.
     pub struggle_credit_sec: u32,
+    /// `FILE_MUTATION`s recorded in the minute, whatever their attribution
+    /// (a count). Only `traction-rules/2` rows carry it; absent on
+    /// `traction-rules/1` rows, which means "no evidence", never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_mutations: Option<u32>,
+    /// The part of `agent_compute_sec` from `cloud_api` Harnesses; never
+    /// above it. Same presence rule as `file_mutations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cloud_sec: Option<u32>,
 }
 
 /// Per-category share of foreground time, per mille.
@@ -563,6 +572,8 @@ pub fn work_buckets(rules: &Ruleset, input: &RollupInput<'_>) -> Vec<WorkBucket>
             struggle_axes: StruggleAxes::default(),
             verified_struggle: 0,
             struggle_credit_sec: 0,
+            file_mutations: None,
+            agent_cloud_sec: None,
         });
     }
     let flagged_minutes: BTreeSet<u64> = minute_facts

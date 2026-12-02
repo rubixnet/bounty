@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::validate::is_project_id;
-use crate::{ActivityRollup, MINUTE_MS, TRACTION_RULES_1, WorkBucket};
+use crate::{ActivityRollup, MINUTE_MS, TRACTION_RULES_1, WorkBucket, ruleset_by_id};
 
 /// Why a Work Bucket or Activity Rollup was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +14,10 @@ pub enum IngestError {
     AgentComputeOverMinute,
     CreditOverHumanActive,
     IdleOverAgentCompute,
+    CloudOverAgentCompute,
+    FileMutationsOverMinute,
+    EvidenceMissing,
+    EvidenceNotCarried,
     MisalignedMinute,
     MisalignedWindow,
     WindowAfterTip,
@@ -30,6 +34,10 @@ impl IngestError {
             Self::AgentComputeOverMinute => "agent_compute_over_minute",
             Self::CreditOverHumanActive => "credit_over_human_active",
             Self::IdleOverAgentCompute => "idle_over_agent_compute",
+            Self::CloudOverAgentCompute => "cloud_over_agent_compute",
+            Self::FileMutationsOverMinute => "file_mutations_over_minute",
+            Self::EvidenceMissing => "evidence_missing",
+            Self::EvidenceNotCarried => "evidence_not_carried",
             Self::MisalignedMinute => "misaligned_minute",
             Self::MisalignedWindow => "misaligned_window",
             Self::WindowAfterTip => "window_after_tip",
@@ -47,13 +55,11 @@ impl fmt::Display for IngestError {
 
 impl std::error::Error for IngestError {}
 
-/// Only `TRACTION_RULES_1` is known.
+/// Only the known Rulesets (`traction-rules/1` and `/2`) are accepted.
 pub fn validate_ruleset(ruleset_id: &str) -> Result<(), IngestError> {
-    if ruleset_id == TRACTION_RULES_1.ruleset_id {
-        Ok(())
-    } else {
-        Err(IngestError::UnknownRuleset)
-    }
+    ruleset_by_id(ruleset_id)
+        .map(|_| ())
+        .ok_or(IngestError::UnknownRuleset)
 }
 
 /// `git:<64 hex>` or `dir:<64 hex>`.
@@ -72,7 +78,7 @@ fn window_of(ms: u64) -> u64 {
 
 /// Every per-bucket ingest check.
 pub fn validate_work_bucket(bucket: &WorkBucket) -> Result<(), IngestError> {
-    validate_ruleset(&bucket.ruleset_id)?;
+    let rules = ruleset_by_id(&bucket.ruleset_id).ok_or(IngestError::UnknownRuleset)?;
     validate_project_id(&bucket.project_id)?;
     if !bucket.minute_start_ms.is_multiple_of(MINUTE_MS) {
         return Err(IngestError::MisalignedMinute);
@@ -89,7 +95,24 @@ pub fn validate_work_bucket(bucket: &WorkBucket) -> Result<(), IngestError> {
     if bucket.idle_autonomous_sec > bucket.agent_compute_sec {
         return Err(IngestError::IdleOverAgentCompute);
     }
-    Ok(())
+    match (
+        rules.carries_change_evidence,
+        bucket.file_mutations,
+        bucket.agent_cloud_sec,
+    ) {
+        (false, None, None) => Ok(()),
+        (false, _, _) => Err(IngestError::EvidenceNotCarried),
+        (true, Some(mutations), Some(cloud)) => {
+            if mutations > rules.file_mutations_per_minute_max {
+                Err(IngestError::FileMutationsOverMinute)
+            } else if cloud > bucket.agent_compute_sec {
+                Err(IngestError::CloudOverAgentCompute)
+            } else {
+                Ok(())
+            }
+        }
+        (true, _, _) => Err(IngestError::EvidenceMissing),
+    }
 }
 
 /// Every per-rollup ingest check.
@@ -140,6 +163,8 @@ mod tests {
             struggle_axes: StruggleAxes::default(),
             verified_struggle: 500,
             struggle_credit_sec: 20,
+            file_mutations: None,
+            agent_cloud_sec: None,
         }
     }
 
@@ -155,7 +180,7 @@ mod tests {
     #[test]
     fn each_ingest_rule_has_its_stable_code() {
         let mut b = bucket();
-        b.ruleset_id = "traction-rules/2".into();
+        b.ruleset_id = "traction-rules/3".into();
         assert_eq!(code(&b), Some("unknown_ruleset"));
         let mut b = bucket();
         b.human_active_sec = 61;

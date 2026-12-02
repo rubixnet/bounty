@@ -501,6 +501,8 @@ mod tests {
             struggle_axes: StruggleAxes::default(),
             verified_struggle: 0,
             struggle_credit_sec: 10,
+            file_mutations: None,
+            agent_cloud_sec: None,
         }
     }
 

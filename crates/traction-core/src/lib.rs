@@ -51,7 +51,10 @@ pub use rollup::{
     ActivityRollup, CategoryShareMilli, CommitObservation, RollupInput, RollupOutput, WorkBucket,
     activity_rollups, rollup, work_buckets,
 };
-pub use ruleset::{MINUTE_MS, PERSONA_MARKS_1, PersonaMarks, Ruleset, TRACTION_RULES_1};
+pub use ruleset::{
+    KNOWN_RULESETS, MINUTE_MS, PERSONA_MARKS_1, PersonaMarks, Ruleset, TRACTION_RULES_1,
+    TRACTION_RULES_2, ruleset_by_id,
+};
 pub use struggle::{BASELINE_BINS, BaselineDay, StruggleAxes, fold_baseline};
 pub use url_policy::{same_origin, secure_http_url};
 pub use validate::{
