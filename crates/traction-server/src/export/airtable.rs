@@ -57,6 +57,23 @@ impl UnifiedProjectsDbExporter {
                 "`export.unified_projects_db.program` and `.table` must not be empty".into(),
             );
         }
+        // Airtable field IDs (`fld...`) cannot be checked this way: an ID that
+        // points at the checkbox is indistinguishable from any other ID.
+        let mapped = [
+            ("hours_spent", Some(&config.fields.hours_spent)),
+            ("code_url", Some(&config.fields.code_url)),
+            ("approved_at", Some(&config.fields.approved_at)),
+            ("ysws_name", Some(&config.fields.ysws_name)),
+            ("submission_key", config.fields.submission_key.as_ref()),
+        ];
+        for (logical, name) in mapped {
+            if name.is_some_and(|n| normalise_field_name(n) == SUBMIT_CHECKBOX) {
+                return Err(format!(
+                    "`export.unified_projects_db.fields.{logical}` must not map to \
+                     `Automation - Submit to Unified YSWS`: a human ticks that checkbox"
+                ));
+            }
+        }
         let base = config.base_url.trim_end_matches('/');
         if !traction_core::secure_http_url(base) {
             return Err(
@@ -203,6 +220,28 @@ fn iso8601(ms: i64) -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+/// The normalised form of the checkbox a human ticks (see
+/// [`normalise_field_name`]).
+const SUBMIT_CHECKBOX: &str = "automation - submit to unified ysws";
+
+/// Trim, lowercase, fold hyphen/en-dash/em-dash to ` - ` and collapse
+/// whitespace runs, so spelling variants of one Airtable field name compare equal.
+fn normalise_field_name(name: &str) -> String {
+    let folded: String = name
+        .chars()
+        .flat_map(|c| match c {
+            // Spaces around the dash are insignificant: `A-B` equals `A - B`.
+            '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' => vec![' ', '-', ' '],
+            c => vec![c],
+        })
+        .collect();
+    folded
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 #[cfg(test)]

@@ -324,3 +324,35 @@ async fn the_request_body_holds_only_the_mapped_fields() {
         assert!(!text.contains(absent), "{absent} in {text}");
     }
 }
+
+#[test]
+fn no_logical_field_may_map_to_the_human_ticked_submit_checkbox() {
+    let spellings = [
+        "Automation - Submit to Unified YSWS",
+        "  automation - submit to unified ysws ",
+        "AUTOMATION-SUBMIT TO UNIFIED YSWS",
+        "Automation \u{2013} Submit  to\tUnified YSWS",
+        "Automation \u{2014} Submit to Unified YSWS",
+    ];
+    type Setter = fn(&mut UnifiedProjectsDb, String);
+    let setters: [Setter; 5] = [
+        |c, v| c.fields.hours_spent = v,
+        |c, v| c.fields.code_url = v,
+        |c, v| c.fields.approved_at = v,
+        |c, v| c.fields.ysws_name = v,
+        |c, v| c.fields.submission_key = Some(v),
+    ];
+    for spelling in spellings {
+        for set in setters {
+            let mut config = UnifiedProjectsDb {
+                enabled: true,
+                base_id: BASE_ID.into(),
+                program: "Traction".into(),
+                ..UnifiedProjectsDb::default()
+            };
+            set(&mut config, spelling.to_owned());
+            let result = UnifiedProjectsDbExporter::from_config(&config, |_| Some("t".into()));
+            assert!(result.is_err(), "{spelling:?} must be refused");
+        }
+    }
+}

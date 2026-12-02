@@ -693,6 +693,8 @@ pub struct UnifiedProjectsDbFields {
     pub ysws_name: String,
     /// Optional field holding the submission's bundle id. When set, upserts
     /// merge on it (one record per submission); otherwise on `code_url`.
+    /// Shared-repo or multi-program deployments should set it: the default
+    /// `Code URL` merge key makes such submissions overwrite each other.
     pub submission_key: Option<String>,
 }
 

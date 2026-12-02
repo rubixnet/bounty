@@ -32,3 +32,5 @@ Decisions and deviations:
 - No retry queue: a retryable failure is logged and the Verdict stays stored; posting a Verdict again re-exports.
 - Default merge on `Code URL` means two submissions of one repo share a record unless `submission_key` is set.
 - An enabled exporter without a token, base id or program refuses server start.
+
+Review fix: a later `flag` leaves an already-exported Airtable record untouched; a human must review it (the server logs it). Config now refuses any mapped field whose normalised name (trim, case, whitespace, hyphen/en/em dash) is `Automation - Submit to Unified YSWS`; field IDs cannot be checked. `submission_key` docs say shared-repo or multi-program deployments should set it.
