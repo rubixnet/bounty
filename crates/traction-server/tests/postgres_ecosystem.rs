@@ -306,6 +306,12 @@ struct GhRig {
 }
 
 async fn gh_rig(url: &str) -> GhRig {
+    let now = T0 + 400_000;
+    gh_rig_at(url, fixed_clock(now), now).await
+}
+
+/// [`gh_rig`] with a chosen clock (reading `now` ms at the start).
+async fn gh_rig_at(url: &str, clock: traction_server::app::Clock, now: u64) -> GhRig {
     let fake = gh::start().await;
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("app.pem");
@@ -315,8 +321,7 @@ async fn gh_rig(url: &str) -> GhRig {
     config.github.app_id = gh::APP_ID.into();
     config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
     config.github.per_page = 2;
-    let now = T0 + 400_000;
-    let server = start(url, config, Some(fixed_clock(now))).await;
+    let server = start(url, config, Some(clock)).await;
     let key = device_key(1);
     let (token, _) = pair(&server, &key, None).await;
     let request = heartbeat_in(&key, 0, 'a', T0, now, PROJECT);
@@ -481,4 +486,224 @@ async fn a_rate_limited_first_fetch_keeps_the_link_and_a_later_sync_fills_it() {
     .await;
     assert_eq!(synced.status, 200, "{}", synced.body);
     assert_eq!(parse(&synced)["commits_stored"], 3);
+}
+
+// ---- Submission Eligibility at upload start (ADR 0002, 5a-1) --------------
+
+use traction_core::sync::BundleStartRequest;
+
+const FRESH_BOUND_MS: u64 = 15 * 60 * 1000;
+
+async fn start_bundle_for(rig: &GhRig, project: &str) -> Reply {
+    post_json(
+        format!("{}/v1/bundles", rig.server.base),
+        Some(rig.token.clone()),
+        serde_json::to_string(&BundleStartRequest {
+            project_id: project.into(),
+            size_bytes: 1024,
+        })
+        .unwrap(),
+    )
+    .await
+}
+
+async fn projects_of(rig: &GhRig) -> Reply {
+    let me = parse(&get(&rig.server, "/v1/me", &rig.token).await);
+    let user = me["user_id"].as_str().unwrap().to_owned();
+    get(
+        &rig.server,
+        &format!("/v1/users/{user}/projects"),
+        &rig.token,
+    )
+    .await
+}
+
+async fn bundle_rows(rig: &GhRig) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM bundles")
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap()
+}
+
+async fn stored_check(rig: &GhRig) -> (bool, i64) {
+    sqlx::query_as("SELECT repo_private, checked_at_ms FROM linked_repos WHERE project_id = $1")
+        .bind(PROJECT)
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap()
+}
+
+async fn sync_call(rig: &GhRig) -> Reply {
+    post_json(
+        format!("{}/v1/github/projects/{PROJECT}/sync", rig.server.base),
+        Some(rig.token.clone()),
+        "{}".into(),
+    )
+    .await
+}
+
+fn installation_repo_reads(rig: &GhRig) -> usize {
+    let recorded = rig.fake.state.recorded.lock().unwrap();
+    recorded
+        .requests
+        .iter()
+        .zip(&recorded.tokens)
+        .filter(|(path, token)| {
+            path.as_str() == format!("/repos/{}", gh::REPO)
+                && token.as_str() == gh::INSTALLATION_TOKEN
+        })
+        .count()
+}
+
+fn assert_refusal(reply: &Reply, code: &str) {
+    assert_eq!(reply.status, 422, "{}", reply.body);
+    // The body is the code and nothing else: no repo, path or user.
+    assert_eq!(reply.body.trim(), format!(r#"{{"error":"{code}"}}"#));
+}
+
+#[tokio::test]
+async fn an_unlinked_project_is_refused_at_upload_start_and_nothing_is_stored() {
+    let Some(url) = database_url() else { return };
+    let rig = gh_rig(&url).await;
+    assert_refusal(&start_bundle_for(&rig, PROJECT).await, "not_linked");
+    assert_eq!(bundle_rows(&rig).await, 0);
+    // Still fully tracked and owner-visible.
+    let projects = projects_of(&rig).await;
+    assert_eq!(projects.status, 200, "{}", projects.body);
+    assert!(projects.body.contains(PROJECT));
+}
+
+#[tokio::test]
+async fn a_linked_public_repo_starts_and_a_fresh_check_does_not_call_github() {
+    let Some(url) = database_url() else { return };
+    let rig = gh_rig(&url).await;
+    assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
+    assert_eq!(stored_check(&rig).await, (false, (T0 + 400_000) as i64));
+    let started = start_bundle_for(&rig, PROJECT).await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    assert_eq!(bundle_rows(&rig).await, 1);
+    assert_eq!(installation_repo_reads(&rig), 0);
+}
+
+#[tokio::test]
+async fn a_private_repo_is_refused_at_upload_start_but_stays_tracked() {
+    let Some(url) = database_url() else { return };
+    let rig = gh_rig(&url).await;
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
+    assert!(stored_check(&rig).await.0);
+    assert_refusal(&start_bundle_for(&rig, PROJECT).await, "repo_not_public");
+    assert_eq!(bundle_rows(&rig).await, 0);
+    let projects = projects_of(&rig).await;
+    assert!(projects.body.contains(PROJECT), "{}", projects.body);
+}
+
+#[tokio::test]
+async fn a_stale_check_is_redone_live_with_the_installation_token() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(url) = database_url() else { return };
+    let now = T0 + 400_000;
+    let clock = Arc::new(AtomicU64::new(now));
+    let shared = Arc::clone(&clock);
+    let rig = gh_rig_at(
+        &url,
+        Arc::new(move || shared.load(Ordering::SeqCst) * 1000),
+        now,
+    )
+    .await;
+    assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
+    let base = installation_repo_reads(&rig); // the link's first fetch
+
+    // Just inside the bound: no live call.
+    clock.store(now + FRESH_BOUND_MS, Ordering::SeqCst);
+    assert_eq!(start_bundle_for(&rig, PROJECT).await.status, 200);
+    assert_eq!(installation_repo_reads(&rig), base);
+
+    // Past the bound, still public: re-checked, stamped, allowed.
+    clock.store(now + FRESH_BOUND_MS + 1, Ordering::SeqCst);
+    assert_eq!(start_bundle_for(&rig, PROJECT).await.status, 200);
+    assert_eq!(installation_repo_reads(&rig), base + 1);
+    assert_eq!(
+        stored_check(&rig).await,
+        (false, (now + FRESH_BOUND_MS + 1) as i64)
+    );
+
+    // Gone private since: the next stale check refuses and stores it.
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    clock.store(now + 3 * FRESH_BOUND_MS, Ordering::SeqCst);
+    let before = bundle_rows(&rig).await;
+    assert_refusal(&start_bundle_for(&rig, PROJECT).await, "repo_not_public");
+    assert_eq!(bundle_rows(&rig).await, before);
+    assert_eq!(installation_repo_reads(&rig), base + 2);
+    assert!(stored_check(&rig).await.0);
+}
+
+#[tokio::test]
+async fn a_stale_check_that_cannot_reach_github_fails_closed_and_retryable() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(url) = database_url() else { return };
+    let now = T0 + 400_000;
+    let clock = Arc::new(AtomicU64::new(now));
+    let shared = Arc::clone(&clock);
+    let rig = gh_rig_at(
+        &url,
+        Arc::new(move || shared.load(Ordering::SeqCst) * 1000),
+        now,
+    )
+    .await;
+    assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
+    clock.store(now + 2 * FRESH_BOUND_MS, Ordering::SeqCst);
+    *rig.fake.state.repo_unavailable.lock().unwrap() = 1;
+    let reply = start_bundle_for(&rig, PROJECT).await;
+    assert_eq!(reply.status, 502, "{}", reply.body);
+    assert_eq!(parse(&reply)["error"], "github_unavailable");
+    assert_eq!(bundle_rows(&rig).await, 0);
+}
+
+#[tokio::test]
+async fn sync_refreshes_the_stored_visibility() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(url) = database_url() else { return };
+    let now = T0 + 400_000;
+    let clock = Arc::new(AtomicU64::new(now));
+    let shared = Arc::clone(&clock);
+    let rig = gh_rig_at(
+        &url,
+        Arc::new(move || shared.load(Ordering::SeqCst) * 1000),
+        now,
+    )
+    .await;
+    assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    clock.store(now + 60_000, Ordering::SeqCst);
+    assert_eq!(sync_call(&rig).await.status, 200);
+    assert_eq!(stored_check(&rig).await, (true, (now + 60_000) as i64));
+    // Fresh and private: refused with no further live call.
+    assert_refusal(&start_bundle_for(&rig, PROJECT).await, "repo_not_public");
+    // Made public again: the next sync restores eligibility.
+    *rig.fake.state.repo_private.lock().unwrap() = false;
+    assert_eq!(sync_call(&rig).await.status, 200);
+    assert_eq!(start_bundle_for(&rig, PROJECT).await.status, 200);
+}
+
+#[tokio::test]
+async fn an_alias_resolves_to_the_linked_project() {
+    let Some(url) = database_url() else { return };
+    let rig = gh_rig(&url).await;
+    assert_eq!(link(&rig, gh::USER_TOKEN, gh::REPO).await.status, 201);
+    // PROJECT_B is a second Project, merged into the linked one.
+    let now = T0 + 400_000;
+    let key_b = device_key(2);
+    let (token_b, _) = pair(&rig.server, &key_b, None).await;
+    let request = heartbeat_in(&key_b, 0, 'b', T0 + 240_000, now, PROJECT_B);
+    assert_eq!(
+        send_heartbeat(&rig.server, &token_b, &request).await.status,
+        200
+    );
+    let merged = merge_call(&rig.server, &token_b, PROJECT_B, PROJECT).await;
+    assert_eq!(merged.status, 201, "{}", merged.body);
+    assert_eq!(start_bundle_for(&rig, PROJECT_B).await.status, 200);
 }

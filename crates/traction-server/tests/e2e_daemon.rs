@@ -357,6 +357,19 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
     assert_eq!(anchored, 2, "the daemon synced its whole chain");
     daemon.shutdown().unwrap();
 
+    // Submission Eligibility (ADR 0002): the Project is linked to a public
+    // repo (the link call itself is tested in `postgres_ecosystem.rs`).
+    sqlx::query(
+        "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
+                                   installation_id, linked_at_ms, repo_private, checked_at_ms)
+         SELECT user_id, $1, 1296269, 'octocat/Hello-World', 4242, $2, FALSE, $2 FROM devices",
+    )
+    .bind(&project)
+    .bind(i64::try_from(now).unwrap())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+
     let dir = data.path().to_path_buf();
     let id = tokio::task::spawn_blocking(move || traction_daemon::submit_project(&dir, &project))
         .await
