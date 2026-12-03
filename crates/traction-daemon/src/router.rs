@@ -60,8 +60,9 @@ use crate::paths::{self, is_within, same};
 use crate::pause::Pauses;
 use crate::secret::DeviceSecret;
 use crate::storage::{
-    EventRow, MigrationRow, OffsetKey, ProjectKind, ProjectRow, RunRow, SessionRow, StoredRegistry,
-    TailedBatch, TailerStartRow, TranscriptOffset, WriteOp, final_alias,
+    EventRow, MigrationRow, OffsetKey, PollCursor, PolledBatch, ProjectKind, ProjectRow, RunRow,
+    SessionRow, StoredRegistry, TailedBatch, TailerStartRow, TranscriptOffset, WriteOp,
+    final_alias,
 };
 use crate::writer::WriterSender;
 
@@ -806,6 +807,26 @@ impl Router {
     /// (Claude Code records one only when no hook handled it), and its
     /// write is queued before the offset that passes it.
     fn handle_tailed(&mut self, items: Vec<TailedItem>, offset: TranscriptOffset) {
+        let rows = self.route_tailed(items);
+        self.write(WriteOp::Tailed(TailedBatch {
+            events: rows,
+            offset,
+        }));
+    }
+
+    /// Routes what the OpenCode DB poller read from one table set, like
+    /// [`Self::handle_tailed`], with the set's new cursor in the same write.
+    fn handle_polled(&mut self, items: Vec<TailedItem>, cursor: PollCursor) {
+        let rows = self.route_tailed(items);
+        self.write(WriteOp::Polled(PolledBatch {
+            events: rows,
+            cursor,
+        }));
+    }
+
+    /// The rows a tailed or polled batch keeps, in order. A recorded pause
+    /// command is applied (and its write queued) on the way.
+    fn route_tailed(&mut self, items: Vec<TailedItem>) -> Vec<EventRow> {
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
             match item {
@@ -829,10 +850,7 @@ impl Router {
                 }
             }
         }
-        self.write(WriteOp::Tailed(TailedBatch {
-            events: rows,
-            offset,
-        }));
+        rows
     }
 }
 
@@ -924,6 +942,12 @@ enum RouterMessage {
         items: Vec<TailedItem>,
         offset: TranscriptOffset,
     },
+    /// What the OpenCode DB poller read from one table set, with the set's
+    /// new cursor.
+    Polled {
+        items: Vec<TailedItem>,
+        cursor: PollCursor,
+    },
     /// A tailer's first-ever start.
     TailerStart(TailerStartRow),
     /// A tailed log disappeared: drop its offset row.
@@ -980,6 +1004,19 @@ impl RouterSender {
             .map_err(|_| RouterBusy)
     }
 
+    /// Queues events polled from OpenCode's database with their table
+    /// set's new cursor, waiting while the queue is full (only the poller
+    /// thread calls it).
+    pub fn send_polled(
+        &self,
+        items: Vec<TailedItem>,
+        cursor: PollCursor,
+    ) -> Result<(), RouterBusy> {
+        self.0
+            .send(RouterMessage::Polled { items, cursor })
+            .map_err(|_| RouterBusy)
+    }
+
     /// Queues the tailer's first-ever start record (waits while full).
     pub fn send_tailer_start(&self, start: TailerStartRow) -> Result<(), RouterBusy> {
         self.0
@@ -1031,6 +1068,7 @@ fn run(mut router: Router, receiver: &Receiver<RouterMessage>) {
                 let _ = reply.send(router.register_path(&path));
             }
             RouterMessage::Tailed { items, offset } => router.handle_tailed(items, offset),
+            RouterMessage::Polled { items, cursor } => router.handle_polled(items, cursor),
             RouterMessage::TailerStart(start) => router.write(WriteOp::TailerStart(start)),
             RouterMessage::ForgetOffset(key) => router.write(WriteOp::ForgetOffset(key)),
         }

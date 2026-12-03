@@ -34,6 +34,7 @@ use crate::finalizer::{self, FinalizerThread};
 use crate::git::Git;
 use crate::http::Listeners;
 use crate::lock::{InstanceLock, LockError};
+use crate::opencode::poller::{self as opencode_poller, PollerThread};
 use crate::presence::{self, PresenceSensor};
 use crate::router::{self, Router, RouterThread};
 use crate::secret::DeviceSecret;
@@ -58,6 +59,8 @@ pub struct DaemonHandle {
     tailer: Option<TailerThread>,
     /// The Codex rollout tailer (absent without a Codex home).
     codex: Option<TailThread>,
+    /// The OpenCode DB poller (absent without a database path).
+    opencode: Option<PollerThread>,
     watcher: Option<WatcherThread>,
     /// The Presence Sensor (device-wide; unaffected by pause).
     presence: Option<PresenceSensor>,
@@ -98,6 +101,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         storage::load_tailer_state(&conn, HarnessId::ClaudeCode).map_err(StartError::Database)?;
     let codex_state =
         storage::load_tailer_state(&conn, HarnessId::CodexCli).map_err(StartError::Database)?;
+    let poll_cursors = storage::load_poll_cursors(&conn).map_err(StartError::Database)?;
 
     // Loopback IPv4 only: never `0.0.0.0` or `::`. No fallback port.
     let listener =
@@ -247,6 +251,21 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         },
     };
 
+    // The poller is a fallback source: one that cannot start never stops the
+    // daemon or the other sources.
+    let opencode_thread = match &config.opencode_db {
+        None => None,
+        Some(db) => {
+            match opencode_poller::start(db, poll_cursors, router_sender.clone(), symbols.clone()) {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    log::error("cannot start the OpenCode database poller", &error);
+                    None
+                }
+            }
+        }
+    };
+
     let hints = tailer_thread.as_ref().map(tailer::hints);
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
@@ -281,6 +300,9 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             }
             if let Some(codex) = codex_thread {
                 let _ = codex.stop();
+            }
+            if let Some(opencode) = opencode_thread {
+                let _ = opencode.stop();
             }
             let _ = watcher_thread.stop();
             let _ = router_thread.join();
@@ -338,6 +360,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         server: Some(server),
         tailer: tailer_thread,
         codex: codex_thread,
+        opencode: opencode_thread,
         watcher: Some(watcher_thread),
         presence,
         commits: commit_observer,
@@ -417,6 +440,7 @@ impl DaemonHandle {
         // Every batch the tailer handed over is already queued to the Router.
         let tailer = self.tailer.take().map(TailerThread::stop);
         let codex = self.codex.take().map(TailThread::stop);
+        let opencode = self.opencode.take().map(PollerThread::stop);
         // Held mutations are decided and handed to the Router while it (and
         // the writer) still run.
         let watcher = self.watcher.take().map(WatcherThread::stop);
@@ -444,7 +468,10 @@ impl DaemonHandle {
         if matches!(server, Some(Err(_))) {
             return Err(ShutdownError::ServerPanicked);
         }
-        if matches!(tailer, Some(Err(_))) || matches!(codex, Some(Err(_))) {
+        if matches!(tailer, Some(Err(_)))
+            || matches!(codex, Some(Err(_)))
+            || matches!(opencode, Some(Err(_)))
+        {
             return Err(ShutdownError::TailerPanicked);
         }
         if matches!(watcher, Some(Err(_))) {

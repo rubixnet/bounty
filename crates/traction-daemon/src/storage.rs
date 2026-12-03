@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_11,
     MIGRATION_12,
     MIGRATION_13,
+    MIGRATION_14,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -496,6 +497,20 @@ const MIGRATION_13: &str = "
     ALTER TABLE transcript_tailer_start_v13 RENAME TO transcript_tailer_start;
 ";
 
+/// Step 1d-ii: the OpenCode DB poller's resume state.
+///
+/// - `opencode_poll_cursor`: one row per OpenCode table set (`v1`:
+///   `session`/`message`/`part`, `v2`: `session_v2`/`session_message`/
+///   `session_part`), the largest `time_updated` already read from it. It is
+///   written in the same transaction as the events read up to it.
+const MIGRATION_14: &str = "
+    CREATE TABLE opencode_poll_cursor (
+        table_set  TEXT PRIMARY KEY NOT NULL,
+        cursor_ms  INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+";
+
 /// The alias-aware events view (see [`MIGRATION_3`]).
 pub const PROJECT_EVENT_VIEW: &str = "project_event";
 
@@ -685,6 +700,9 @@ pub enum WriteOp {
     /// Events read from one transcript and the offset just past them,
     /// stored together in one transaction.
     Tailed(TailedBatch),
+    /// Events polled from OpenCode's database and the table set's new
+    /// cursor, stored together in one transaction.
+    Polled(PolledBatch),
     /// A tailer's first-ever start and the offsets (each file's end) of
     /// the logs that existed before it. A replay keeps the first.
     TailerStart(TailerStartRow),
@@ -743,6 +761,7 @@ impl WriteOp {
         match self {
             Self::Event(_) => 1,
             Self::Tailed(batch) => batch.events.len(),
+            Self::Polled(batch) => batch.events.len(),
             Self::Project(_)
             | Self::Session(_)
             | Self::Migration(_)
@@ -799,6 +818,33 @@ pub struct TranscriptOffset {
 pub struct TailedBatch {
     pub events: Vec<EventRow>,
     pub offset: TranscriptOffset,
+}
+
+/// One `opencode_poll_cursor` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollCursor {
+    /// `v1` or `v2`.
+    pub table_set: String,
+    pub cursor_ms: i64,
+}
+
+/// See [`WriteOp::Polled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolledBatch {
+    pub events: Vec<EventRow>,
+    pub cursor: PollCursor,
+}
+
+/// Loads every stored OpenCode poller cursor.
+pub fn load_poll_cursors(conn: &Connection) -> rusqlite::Result<Vec<PollCursor>> {
+    let mut stmt = conn.prepare("SELECT table_set, cursor_ms FROM opencode_poll_cursor")?;
+    stmt.query_map([], |row| {
+        Ok(PollCursor {
+            table_set: row.get(0)?,
+            cursor_ms: row.get(1)?,
+        })
+    })?
+    .collect()
 }
 
 /// See [`WriteOp::ForgetOffset`].
@@ -1100,6 +1146,23 @@ pub fn apply_batch_with(
                     insert_event(&tx, row)?;
                 }
                 upsert_offset(&tx, &batch.offset)?;
+            }
+            WriteOp::Polled(batch) => {
+                for row in &batch.events {
+                    insert_event(&tx, row)?;
+                }
+                tx.prepare_cached(
+                    "INSERT INTO opencode_poll_cursor (table_set, cursor_ms, updated_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT (table_set) DO UPDATE SET
+                        cursor_ms = excluded.cursor_ms,
+                        updated_ms = excluded.updated_ms",
+                )?
+                .execute(params![
+                    batch.cursor.table_set,
+                    batch.cursor.cursor_ms,
+                    crate::clock::now_ms_i64()
+                ])?;
             }
             WriteOp::TailerStart(start) => {
                 let inserted = tx
@@ -1768,7 +1831,11 @@ mod tests {
     fn claude_tailer_rows_survive_the_per_harness_migration() {
         let dir = tempfile::tempdir().expect("temp");
         let mut conn = Connection::open(dir.path().join(DB_FILE)).expect("db");
-        let before = MIGRATIONS.len() - 1;
+        // Everything before MIGRATION_13 (the per-Harness rebuild).
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| *sql == MIGRATION_13)
+            .expect("MIGRATION_13 is listed");
         for (version, sql) in (1i64..).zip(&MIGRATIONS[..before]) {
             conn.execute_batch(sql).expect("old migration");
             conn.pragma_update(None, "user_version", version)

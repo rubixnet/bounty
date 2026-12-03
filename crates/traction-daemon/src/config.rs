@@ -102,6 +102,12 @@ pub struct DaemonConfig {
     /// `~/.codex`). `None` turns the tailer off. Tests point it at a folder
     /// under their fake home.
     pub codex_home: Option<PathBuf>,
+    /// OpenCode's database, which the read-only poller watches and reads
+    /// while OpenCode runs. Default: [`crate::opencode::db_path`]
+    /// (`$OPENCODE_DB`, else `<$XDG_DATA_HOME or ~/.local/share>/opencode/
+    /// opencode.db`; `:memory:` is off). `None` turns the poller off. Tests
+    /// point it at a temp database, or at `None`.
+    pub opencode_db: Option<PathBuf>,
     /// The Local Ingestion Bus Unix socket (macOS/Linux only). Default from
     /// [`default_socket_path`].
     #[cfg(unix)]
@@ -123,6 +129,7 @@ impl DaemonConfig {
             writer: WriterSettings::default(),
             claude_config_dir: crate::claude_code::config_dir::claude_config_dir(),
             codex_home: crate::codex::codex_home(),
+            opencode_db: crate::opencode::db_path(),
             home_dir: home,
             git_program: PathBuf::from(DEFAULT_GIT_PROGRAM),
             watcher: WatcherSettings::default(),
