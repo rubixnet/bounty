@@ -1,0 +1,5 @@
+{"major":1,"ts":1796274284071,"kind":"session_start","session_id":"ses_dc5b599daffecaiip11F52ndW2","cwd":"<REPO>"}
+{"major":1,"ts":1796274284081,"kind":"prompt","session_id":"ses_dc5b599daffecaiip11F52ndW2","message_id":"msg_23a4a662f001PWwK1WqjcSz6z6","cwd":"<REPO>","model_id":"hy4-flash-free","provider_id":"opencode","prompt":"\"Reply with the phrase TRACTION-CANARY-stop-resume-track and do nothing else.\""}
+{"major":1,"ts":1796274287947,"kind":"turn_end","session_id":"ses_dc5b599daffecaiip11F52ndW2","cwd":"<REPO>"}
+{"major":1,"ts":1796274289633,"kind":"pause","session_id":"ses_dc5b599daffecaiip11F52ndW2","cwd":"<REPO>"}
+{"major":1,"ts":1796274291465,"kind":"resume","session_id":"ses_dc5b599daffecaiip11F52ndW2","cwd":"<REPO>"}

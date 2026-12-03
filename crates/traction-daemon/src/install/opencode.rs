@@ -6,7 +6,11 @@
 //! 2. warnings that never stop the install: the `opencode --version` check
 //!    (major 1 or 2 is supported) and another Traction registration;
 //! 3. `plugins/traction.ts` (the package source, embedded at build time) and
-//!    the V1 `command/stop-track.md` / `command/resume-track.md` files;
+//!    the `command/stop-track.md` / `command/resume-track.md` files, written
+//!    only when `opencode --version` reports major 1 (or cannot be read). On
+//!    major 2 the command files collide with the plugin's own commands and
+//!    the markdown ones win (proved by the 2.4.3 fixtures), so a Traction-
+//!    marked pair is removed there instead;
 //! 4. the shared `TRACTION_TOKEN` step (profiles, and on Windows `HKCU`).
 //!
 //! `opencode.json` / `opencode.jsonc` are only ever read, to spot a duplicate
@@ -97,17 +101,27 @@ impl OpenCodeInstall {
             .ok_or_else(|| InstallError::TokenFileWithoutFolder(self.token_file.clone()))?;
 
         let plugin_path = self.plugins_dir().join(PLUGIN_FILE);
+        let found_version = version::probe(&self.opencode_program);
+        // Major 2 loads `command/*.md` into the same name map as the plugin's
+        // commands and the markdown ones win, so only major 1 (or an unknown
+        // version) gets them.
+        let write_commands = match found_version {
+            Some(Version(major, ..)) => major == 1,
+            None => true,
+        };
         let mut files = vec![(
             plugin_path.clone(),
             PLUGIN_SOURCE.to_owned(),
             Marker::Plugin,
         )];
+        let mut stale_commands = Vec::new();
         for command in Command::ALL {
-            files.push((
-                self.config_dir.join("command").join(command.file_name),
-                command_file(command),
-                Marker::Command,
-            ));
+            let path = self.config_dir.join("command").join(command.file_name);
+            if write_commands {
+                files.push((path, command_file(command), Marker::Command));
+            } else {
+                stale_commands.push(path);
+            }
         }
         // Checked for all files before the first write.
         for (path, _, marker) in &files {
@@ -120,7 +134,7 @@ impl OpenCodeInstall {
         }
 
         let mut warnings = Vec::new();
-        match version::probe(&self.opencode_program) {
+        match found_version {
             Some(Version(major, ..)) if SUPPORTED_MAJORS.contains(&major) => {}
             Some(found) => warnings.push(format!(
                 "OpenCode {found} is not major 1 or 2, which the plugin was built for; \
@@ -141,6 +155,21 @@ impl OpenCodeInstall {
             ));
         }
 
+        for path in &stale_commands {
+            match is_foreign(path, Marker::Command) {
+                Ok(false) if path.exists() => {
+                    fs::remove_file(path).map_err(|error| InstallError::Write {
+                        path: path.clone(),
+                        error,
+                    })?;
+                    warnings.push(format!(
+                        "removed {}: on OpenCode 2 the plugin provides /stop-track and /resume-track",
+                        path.display()
+                    ));
+                }
+                _ => {}
+            }
+        }
         let mut installed = Vec::new();
         for (path, contents, _) in &files {
             replace_file(path, contents.as_bytes()).map_err(|error| InstallError::Write {

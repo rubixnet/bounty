@@ -1,0 +1,509 @@
+{
+ "sqlite_master": [
+  {
+   "type": "table",
+   "name": "account",
+   "tbl_name": "account",
+   "sql": "CREATE TABLE `account` (\n          `id` text PRIMARY KEY,\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "account_state",
+   "tbl_name": "account_state",
+   "sql": "CREATE TABLE `account_state` (\n          `id` integer PRIMARY KEY,\n          `active_account_id` text,\n          `active_org_id` text,\n          CONSTRAINT `fk_account_state_active_account_id_account_id_fk` FOREIGN KEY (`active_account_id`) REFERENCES `account`(`id`) ON DELETE SET NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "control_account",
+   "tbl_name": "control_account",
+   "sql": "CREATE TABLE `control_account` (\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `active` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `control_account_pk` PRIMARY KEY(`email`, `url`)\n        )"
+  },
+  {
+   "type": "table",
+   "name": "credential",
+   "tbl_name": "credential",
+   "sql": "CREATE TABLE `credential` (\n          `id` text PRIMARY KEY,\n          `integration_id` text,\n          `label` text NOT NULL,\n          `value` text NOT NULL,\n          `connector_id` text,\n          `method_id` text,\n          `active` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "data_migration",
+   "tbl_name": "data_migration",
+   "sql": "CREATE TABLE `data_migration` (\n          `name` text PRIMARY KEY,\n          `time_completed` integer NOT NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "event",
+   "tbl_name": "event",
+   "sql": "CREATE TABLE `event` (\n          `id` text PRIMARY KEY,\n          `aggregate_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          `type` text NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_event_aggregate_id_event_sequence_aggregate_id_fk` FOREIGN KEY (`aggregate_id`) REFERENCES `event_sequence`(`aggregate_id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "event_aggregate_seq_idx",
+   "tbl_name": "event",
+   "sql": "CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`)"
+  },
+  {
+   "type": "index",
+   "name": "event_aggregate_type_seq_idx",
+   "tbl_name": "event",
+   "sql": "CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`)"
+  },
+  {
+   "type": "table",
+   "name": "event_sequence",
+   "tbl_name": "event_sequence",
+   "sql": "CREATE TABLE `event_sequence` (\n          `aggregate_id` text PRIMARY KEY,\n          `seq` integer NOT NULL,\n          `owner_id` text\n        )"
+  },
+  {
+   "type": "table",
+   "name": "message",
+   "tbl_name": "message",
+   "sql": "CREATE TABLE `message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "message_session_time_created_id_idx",
+   "tbl_name": "message",
+   "sql": "CREATE INDEX `message_session_time_created_id_idx` ON `message` (`session_id`,`time_created`,`id`)"
+  },
+  {
+   "type": "table",
+   "name": "migration",
+   "tbl_name": "migration",
+   "sql": "CREATE TABLE \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)"
+  },
+  {
+   "type": "table",
+   "name": "part",
+   "tbl_name": "part",
+   "sql": "CREATE TABLE `part` (\n          `id` text PRIMARY KEY,\n          `message_id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_part_message_id_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `message`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "part_message_id_id_idx",
+   "tbl_name": "part",
+   "sql": "CREATE INDEX `part_message_id_id_idx` ON `part` (`message_id`,`id`)"
+  },
+  {
+   "type": "index",
+   "name": "part_session_idx",
+   "tbl_name": "part",
+   "sql": "CREATE INDEX `part_session_idx` ON `part` (`session_id`)"
+  },
+  {
+   "type": "table",
+   "name": "permission",
+   "tbl_name": "permission",
+   "sql": "CREATE TABLE `permission` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `action` text NOT NULL,\n          `resource` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_permission_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "permission_project_action_resource_idx",
+   "tbl_name": "permission",
+   "sql": "CREATE UNIQUE INDEX `permission_project_action_resource_idx` ON `permission` (`project_id`,`action`,`resource`)"
+  },
+  {
+   "type": "table",
+   "name": "project",
+   "tbl_name": "project",
+   "sql": "CREATE TABLE `project` (\n          `id` text PRIMARY KEY,\n          `worktree` text NOT NULL,\n          `vcs` text,\n          `name` text,\n          `icon_url` text,\n          `icon_url_override` text,\n          `icon_color` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_initialized` integer,\n          `sandboxes` text NOT NULL,\n          `commands` text\n        )"
+  },
+  {
+   "type": "table",
+   "name": "project_directory",
+   "tbl_name": "project_directory",
+   "sql": "CREATE TABLE `project_directory` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `type` text,\n          `strategy` text,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `project_directory_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_project_directory_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "table",
+   "name": "session",
+   "tbl_name": "session",
+   "sql": "CREATE TABLE `session` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `workspace_id` text,\n          `parent_id` text,\n          `slug` text NOT NULL,\n          `directory` text NOT NULL,\n          `path` text,\n          `title` text NOT NULL,\n          `version` text NOT NULL,\n          `share_url` text,\n          `summary_additions` integer,\n          `summary_deletions` integer,\n          `summary_files` integer,\n          `summary_diffs` text,\n          `metadata` text,\n          `cost` real DEFAULT 0 NOT NULL,\n          `tokens_input` integer DEFAULT 0 NOT NULL,\n          `tokens_output` integer DEFAULT 0 NOT NULL,\n          `tokens_reasoning` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_read` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_write` integer DEFAULT 0 NOT NULL,\n          `revert` text,\n          `permission` text,\n          `agent` text,\n          `model` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_compacting` integer,\n          `time_archived` integer,\n          CONSTRAINT `fk_session_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "table",
+   "name": "session_context_epoch",
+   "tbl_name": "session_context_epoch",
+   "sql": "CREATE TABLE `session_context_epoch` (\n          `session_id` text PRIMARY KEY,\n          `baseline` text NOT NULL,\n          `snapshot` text NOT NULL,\n          `baseline_seq` integer NOT NULL,\n          CONSTRAINT `fk_session_context_epoch_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "table",
+   "name": "session_input",
+   "tbl_name": "session_input",
+   "sql": "CREATE TABLE `session_input` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `prompt` text NOT NULL,\n          `delivery` text NOT NULL,\n          `admitted_seq` integer NOT NULL,\n          `promoted_seq` integer,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_input_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "session_input_session_admitted_seq_idx",
+   "tbl_name": "session_input",
+   "sql": "CREATE UNIQUE INDEX `session_input_session_admitted_seq_idx` ON `session_input` (`session_id`,`admitted_seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_input_session_pending_delivery_seq_idx",
+   "tbl_name": "session_input",
+   "sql": "CREATE INDEX `session_input_session_pending_delivery_seq_idx` ON `session_input` (`session_id`,`promoted_seq`,`delivery`,`admitted_seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_input_session_promoted_seq_idx",
+   "tbl_name": "session_input",
+   "sql": "CREATE UNIQUE INDEX `session_input_session_promoted_seq_idx` ON `session_input` (`session_id`,`promoted_seq`)"
+  },
+  {
+   "type": "table",
+   "name": "session_message",
+   "tbl_name": "session_message",
+   "sql": "CREATE TABLE `session_message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_session_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "session_message_session_seq_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_message_session_time_created_id_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE INDEX `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`)"
+  },
+  {
+   "type": "index",
+   "name": "session_message_session_type_seq_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE INDEX `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_message_time_created_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE INDEX `session_message_time_created_idx` ON `session_message` (`time_created`)"
+  },
+  {
+   "type": "index",
+   "name": "session_parent_idx",
+   "tbl_name": "session",
+   "sql": "CREATE INDEX `session_parent_idx` ON `session` (`parent_id`)"
+  },
+  {
+   "type": "index",
+   "name": "session_project_idx",
+   "tbl_name": "session",
+   "sql": "CREATE INDEX `session_project_idx` ON `session` (`project_id`)"
+  },
+  {
+   "type": "table",
+   "name": "session_share",
+   "tbl_name": "session_share",
+   "sql": "CREATE TABLE `session_share` (\n          `session_id` text PRIMARY KEY,\n          `id` text NOT NULL,\n          `secret` text NOT NULL,\n          `url` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_session_share_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "session_workspace_idx",
+   "tbl_name": "session",
+   "sql": "CREATE INDEX `session_workspace_idx` ON `session` (`workspace_id`)"
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_account_1",
+   "tbl_name": "account",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_control_account_1",
+   "tbl_name": "control_account",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_credential_1",
+   "tbl_name": "credential",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_data_migration_1",
+   "tbl_name": "data_migration",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_event_1",
+   "tbl_name": "event",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_event_sequence_1",
+   "tbl_name": "event_sequence",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_message_1",
+   "tbl_name": "message",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_migration_1",
+   "tbl_name": "migration",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_part_1",
+   "tbl_name": "part",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_permission_1",
+   "tbl_name": "permission",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_project_1",
+   "tbl_name": "project",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_project_directory_1",
+   "tbl_name": "project_directory",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_1",
+   "tbl_name": "session",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_context_epoch_1",
+   "tbl_name": "session_context_epoch",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_input_1",
+   "tbl_name": "session_input",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_message_1",
+   "tbl_name": "session_message",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_share_1",
+   "tbl_name": "session_share",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_todo_1",
+   "tbl_name": "todo",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_workspace_1",
+   "tbl_name": "workspace",
+   "sql": null
+  },
+  {
+   "type": "table",
+   "name": "todo",
+   "tbl_name": "todo",
+   "sql": "CREATE TABLE `todo` (\n          `session_id` text NOT NULL,\n          `content` text NOT NULL,\n          `status` text NOT NULL,\n          `priority` text NOT NULL,\n          `position` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `todo_pk` PRIMARY KEY(`session_id`, `position`),\n          CONSTRAINT `fk_todo_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "todo_session_idx",
+   "tbl_name": "todo",
+   "sql": "CREATE INDEX `todo_session_idx` ON `todo` (`session_id`)"
+  },
+  {
+   "type": "table",
+   "name": "workspace",
+   "tbl_name": "workspace",
+   "sql": "CREATE TABLE `workspace` (\n          `id` text PRIMARY KEY,\n          `type` text NOT NULL,\n          `name` text DEFAULT '' NOT NULL,\n          `branch` text,\n          `directory` text,\n          `extra` text,\n          `project_id` text NOT NULL,\n          `time_used` integer NOT NULL,\n          CONSTRAINT `fk_workspace_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  }
+ ],
+ "tables": {
+  "session": [
+   {
+    "id": "ses_dc5b599daffecaiip11F52ndW2",
+    "project_id": "506b5b108c0f57163cfe272aa8a1c7f506a06906",
+    "workspace_id": null,
+    "parent_id": null,
+    "slug": "proud-wizard",
+    "directory": "<REPO>",
+    "path": "",
+    "title": "TRACTION-CANARY-stop-resume-track phrase reply",
+    "version": "1.19.6",
+    "share_url": null,
+    "summary_additions": 0,
+    "summary_deletions": 0,
+    "summary_files": 0,
+    "summary_diffs": null,
+    "metadata": null,
+    "cost": 0.0,
+    "tokens_input": 7729,
+    "tokens_output": 11,
+    "tokens_reasoning": 26,
+    "tokens_cache_read": 0,
+    "tokens_cache_write": 0,
+    "revert": null,
+    "permission": "[{\"permission\":\"question\",\"pattern\":\"*\",\"action\":\"deny\"},{\"permission\":\"plan_enter\",\"pattern\":\"*\",\"action\":\"deny\"},{\"permission\":\"plan_exit\",\"pattern\":\"*\",\"action\":\"deny\"}]",
+    "agent": "build",
+    "model": "{\"id\":\"hy4-flash-free\",\"providerID\":\"opencode\",\"variant\":\"default\"}",
+    "time_created": 1796274284069,
+    "time_updated": 1796274287947,
+    "time_compacting": null,
+    "time_archived": null
+   }
+  ],
+  "message": [
+   {
+    "id": "msg_23a4a662f001PWwK1WqjcSz6z6",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274284079,
+    "time_updated": 1796274284362,
+    "data": {
+     "role": "user",
+     "time": {
+      "created": 1796274284079
+     },
+     "agent": "build",
+     "model": {
+      "providerID": "opencode",
+      "modelID": "hy4-flash-free"
+     },
+     "summary": {
+      "diffs": []
+     }
+    }
+   },
+   {
+    "id": "msg_23a4a66bb001II2WvmOeLmAE0a",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274284219,
+    "time_updated": 1796274287946,
+    "data": {
+     "parentID": "msg_23a4a662f001PWwK1WqjcSz6z6",
+     "role": "assistant",
+     "mode": "build",
+     "agent": "build",
+     "path": {
+      "cwd": "<REPO>",
+      "root": "<REPO>"
+     },
+     "cost": 0,
+     "tokens": {
+      "total": 7766,
+      "input": 7729,
+      "output": 11,
+      "reasoning": 26,
+      "cache": {
+       "write": 0,
+       "read": 0
+      }
+     },
+     "modelID": "hy4-flash-free",
+     "providerID": "opencode",
+     "time": {
+      "created": 1796274284219,
+      "completed": 1796274287946
+     },
+     "finish": "stop"
+    }
+   }
+  ],
+  "part": [
+   {
+    "id": "prt_23a4a66310016X3FgNyvt0gdaP",
+    "message_id": "msg_23a4a662f001PWwK1WqjcSz6z6",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274284082,
+    "time_updated": 1796274284082,
+    "data": {
+     "type": "text",
+     "text": "\"Reply with the phrase TRACTION-CANARY-stop-resume-track and do nothing else.\""
+    }
+   },
+   {
+    "id": "prt_23a4a73ae001bk9sqcE8ChC1ko",
+    "message_id": "msg_23a4a66bb001II2WvmOeLmAE0a",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274287534,
+    "time_updated": 1796274287535,
+    "data": {
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-start"
+    }
+   },
+   {
+    "id": "prt_23a4a73b0001DwqJ6kSbNQMeV3",
+    "message_id": "msg_23a4a66bb001II2WvmOeLmAE0a",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274287536,
+    "time_updated": 1796274287690,
+    "data": {
+     "type": "reasoning",
+     "text": "The user wants me to reply with a specific phrase and do nothing else. This is a simple instruction. Let me just comply.",
+     "time": {
+      "start": 1796274287536,
+      "end": 1796274287688
+     }
+    }
+   },
+   {
+    "id": "prt_23a4a744c001pmlebSgKAUgcTa",
+    "message_id": "msg_23a4a66bb001II2WvmOeLmAE0a",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274287692,
+    "time_updated": 1796274287846,
+    "data": {
+     "type": "text",
+     "text": "TRACTION-CANARY-stop-resume-track",
+     "time": {
+      "start": 1796274287692,
+      "end": 1796274287844
+     }
+    }
+   },
+   {
+    "id": "prt_23a4a752a001e1m3K7Tm2U2XtZ",
+    "message_id": "msg_23a4a66bb001II2WvmOeLmAE0a",
+    "session_id": "ses_dc5b599daffecaiip11F52ndW2",
+    "time_created": 1796274287914,
+    "time_updated": 1796274287914,
+    "data": {
+     "reason": "stop",
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-finish",
+     "tokens": {
+      "total": 7766,
+      "input": 7729,
+      "output": 11,
+      "reasoning": 26,
+      "cache": {
+       "write": 0,
+       "read": 0
+      }
+     },
+     "cost": 0
+    }
+   }
+  ],
+  "session_message": []
+ }
+}

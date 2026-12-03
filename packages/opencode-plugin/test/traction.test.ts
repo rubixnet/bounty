@@ -177,13 +177,14 @@ describe("V2 setup", () => {
     const t = makeCtx();
     const cleanup = await plugin.setup(t.ctx);
     assert.equal(typeof cleanup, "function");
+    t.push({ type: "session.created", properties: { info: { id: "s", parentID: "p", directory: "/d" } } });
+    await waitFor(1);
     t.hooks.get("session.prompt")!({ sessionID: "s", messageID: "m", prompt: { text: "do it", attachments: [SECRET] }, delivery: "x" });
     t.hooks.get("tool.execute.before")!({ tool: "bash", sessionID: "s", id: "c1", input: { command: SECRET }, agent: "a" });
     t.hooks.get("tool.execute.after")!({ tool: "bash", sessionID: "s", id: "c1", status: "completed", result: { metadata: { exit_code: 0 }, output: SECRET } });
     t.hooks.get("tool.execute.after")!({ tool: "bash", sessionID: "s", id: "c2", status: "error", error: SECRET });
     t.hooks.get("permission.evaluate")!({ sessionID: "s", action: SECRET, resources: [SECRET], effect: "ask" });
     t.hooks.get("permission.evaluate")!({ sessionID: "s", action: SECRET, resources: [], effect: "allow" });
-    t.push({ type: "session.created", properties: { info: { id: "s", parentID: "p", directory: "/d" } } });
     t.push({ type: "session.execution.succeeded", data: { sessionID: "s" } });
     t.push({ type: "session.execution.interrupted", properties: { sessionID: "s" } });
     t.push({ type: "session.execution.failed", properties: { sessionID: "s", error: SECRET } });
@@ -202,6 +203,28 @@ describe("V2 setup", () => {
     await cleanup();
     assert.ok(t.isClosed());
     assert.equal(t.disposed.length, 4);
+  });
+
+  it("a prompt for a session with no session.created event announces it once, before the prompt", async () => {
+    const t = makeCtx();
+    const cleanup = await plugin.setup(t.ctx);
+    t.hooks.get("session.prompt")!({ sessionID: "s9", messageID: "m1", prompt: { text: "one" } });
+    t.hooks.get("session.prompt")!({ sessionID: "s9", messageID: "m2", prompt: { text: "two" } });
+    await waitFor(3);
+    await settle();
+    assert.deepEqual(seen.map((s) => s.body.kind), ["session_start", "prompt", "prompt"]);
+    assert.equal(seen[0].body.session_id, "s9");
+    assert.equal(seen[0].body.cwd, "/v2dir");
+    await cleanup();
+  });
+
+  it("the command execute returns a promise (OpenCode 2.4.3 chains .then on it)", async () => {
+    const t = makeCtx();
+    const cleanup = await plugin.setup(t.ctx);
+    const r = t.commands["stop-track"].execute({ sessionID: "s" });
+    assert.equal(typeof (r as { then?: unknown })?.then, "function");
+    await r;
+    await cleanup();
   });
 
   it("registers stop-track/resume-track that post without calling session.prompt", async () => {

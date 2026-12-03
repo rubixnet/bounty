@@ -1,0 +1,3 @@
+{"major":1,"ts":1796274125013,"kind":"session_start","session_id":"ses_dc5b8072dffeAuFUDM5xeCybWc","cwd":"<REPO>"}
+{"major":1,"ts":1796274125029,"kind":"prompt","session_id":"ses_dc5b8072dffeAuFUDM5xeCybWc","message_id":"msg_23a47f8de001W4B2yGSf75MfaW","cwd":"<REPO>","model_id":"hy4-flash-free","provider_id":"opencode","prompt":"\"Run the shell command `sleep 60 && echo TRACTION-CANARY-interrupted-turn` and wait for it.\""}
+{"major":1,"ts":1796274128519,"kind":"tool_pre","session_id":"ses_dc5b8072dffeAuFUDM5xeCybWc","call_id":"chatcmpl-tool-95b88583b090a193","tool":"bash","cwd":"<REPO>"}

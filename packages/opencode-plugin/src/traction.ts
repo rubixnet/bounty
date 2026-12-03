@@ -65,7 +65,7 @@ export interface V2Ctx {
   command: {
     transform: (
       fn: (editor: {
-        add: (cmd: { name: string; description: string; execute: (inv: Obj) => unknown }) => unknown;
+        add: (cmd: { name: string; description: string; execute: (inv: Obj) => Promise<void> }) => unknown;
       }) => unknown,
     ) => unknown;
   };
@@ -283,6 +283,7 @@ async function server(input?: V1Input): Promise<V1Hooks> {
 async function setup(ctx: V2Ctx): Promise<Cleanup> {
   const baseDir = str(ctx?.location?.directory);
   const dirs = new Map<string, string>();
+  const started = new Set<string>();
   const cwdOf = (sid?: string) => (sid && dirs.get(sid)) || baseDir;
   const disposables: Disposable[] = [];
   let stopped = false;
@@ -311,6 +312,7 @@ async function setup(ctx: V2Ctx): Promise<Cleanup> {
         const id = str(info.id) ?? str(p.sessionID);
         const dir = str(info.directory);
         if (id && dir) rememberDir(dirs, id, dir);
+        if (id) remember(started, id);
         fire(2, { kind: "session_start", session_id: id, parent_session_id: str(info.parentID), cwd: dir ?? baseDir });
         break;
       }
@@ -353,6 +355,13 @@ async function setup(ctx: V2Ctx): Promise<Cleanup> {
     const sid = str(a.sessionID);
     const text = str(obj(a.prompt).text);
     const model = obj(obj(a.metadata).model);
+    // OpenCode 2.4.3 emits no `session.created` event to plugins (captured fixtures), so the first prompt of a
+    // session this process has not seen announces it. The daemon keys SESSION_START by session id, so a repeat
+    // after a restart is harmless.
+    if (sid && !started.has(sid)) {
+      remember(started, sid);
+      fire(2, { kind: "session_start", session_id: sid, cwd: cwdOf(sid) });
+    }
     fire(2, {
       kind: "prompt",
       session_id: sid,
@@ -392,8 +401,9 @@ async function setup(ctx: V2Ctx): Promise<Cleanup> {
         editor.add({
           name,
           description: kind === "pause" ? "Pause Traction tracking for this session" : "Resume Traction tracking for this session",
-          // Only forwards; never calls ctx.session.prompt, so no model call happens.
-          execute: (inv: Obj) => {
+          // Only forwards; never calls ctx.session.prompt, so no model call happens. Async: OpenCode 2.4.3 chains
+          // `.then` on the returned value and answers HTTP 500 for a command that returns undefined.
+          execute: async (inv: Obj) => {
             const sid = str(obj(inv).sessionID);
             fire(2, { kind, session_id: sid, cwd: cwdOf(sid) });
           },

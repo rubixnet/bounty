@@ -339,3 +339,12 @@ store the same turn twice when the plugin was also live. A stopped daemon must n
   the user-facing confirmation.
 - Spike evidence for D25: `opencode run --command stop-track` with a throwing `command.execute.before` on 1.19.6
   exited 1 with 1 session and 0 messages in a temp DB.
+- **Fixture capture outcome (ticket 03; details in `notes.md`, "1d-ii fixture capture findings").** D20 holds: the one
+  dual-export file loaded on 1.19.6 and 2.4.3. On 2.4.3 a `command/stop-track.md` file wins over the plugin's own
+  `/stop-track`, so the installer writes the command files only for major 1 (or an unreadable version) and removes
+  Traction-marked ones otherwise; the plugin's V2 commands then pause with one `pause` post, no model call and no stored
+  user message (`--check` asserts this on both majors). D28: V1 process `opencode`; V2 `opencode` + `opencode.exe`
+  (+ `opencode-pty` during shell tools). Plugin fixes: V2 command `execute` is async (2.4.3 chains `.then`), and V2
+  prompts announce unseen sessions with a synthetic `session_start` (2.4.3 sends plugins no `session.created`). V2 prompt
+  posts carry no `model_id`/`provider_id`. V2 has no headless slash command in `opencode run`; the fixtures use
+  `opencode api POST /api/session/<id>/command`.

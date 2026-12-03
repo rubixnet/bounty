@@ -1,0 +1,57 @@
+{
+  "scenario": "api-error",
+  "major": "v2",
+  "opencode_version": "2.4.3",
+  "package": "@opencode/cli@2.4.3",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "Forced with a model id that does not exist.",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Reply with the phrase TRACTION-CANARY-api-error."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b7202effeACfi2ogUncnHLL"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "stop_failure"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 0
+    }
+  ],
+  "assistant_messages_after_first_turn": 0,
+  "process_names": [
+    "opencode"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 1,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "Error: Model unavailable: opencode/traction-no-such-model"
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ],
+  "no_canary": false
+}

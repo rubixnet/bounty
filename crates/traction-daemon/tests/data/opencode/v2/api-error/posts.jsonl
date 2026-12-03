@@ -1,0 +1,3 @@
+{"major":2,"ts":1796274184417,"kind":"session_start","session_id":"ses_dc5b7202effeACfi2ogUncnHLL","cwd":"<REPO>"}
+{"major":2,"ts":1796274184417,"kind":"prompt","session_id":"ses_dc5b7202effeACfi2ogUncnHLL","message_id":"msg_23a48e083001DR5AdlpCxiD30i","cwd":"<REPO>","prompt":"Reply with the phrase TRACTION-CANARY-api-error."}
+{"major":2,"ts":1796274184427,"kind":"stop_failure","session_id":"ses_dc5b7202effeACfi2ogUncnHLL","cwd":"<REPO>"}

@@ -194,3 +194,60 @@ Approved as recommended, with two guardrails (D25, D26).
 - **D30 Gate test.** One integration test replays Claude, Codex and OpenCode fixtures through one daemon (plugin +
   poller live together) asserting unique `event_id`s, zero raw prompt text in SQLite, and correct live-coverage dedupe
   — closes "zero duplicates across all 3 fixture sets".
+
+## 1d-ii fixture capture findings (ticket 03, 2026-12-03)
+
+Real `opencode run` on `opencode-ai@1.19.6` (V1) and `@opencode/cli@2.4.3` (V2), model `opencode/hy4-flash-free`
+(free tier on both; about 16 model calls in the final capture plus about 10 in probing), temp HOME/XDG/`OPENCODE_DB`,
+plugin installed by `traction-daemon install opencode`, posts recorded by a loopback capture server. Fixtures:
+`crates/traction-daemon/tests/data/opencode/{v1,v2}/<scenario>/{posts.jsonl,db.json,manifest.json}`.
+
+- **D20 settled: yes.** The single dual-export `traction.ts` loaded on both 1.19.6 (`server`) and 2.4.3 (`setup`);
+  every scenario on both majors produced posts. No D18 fallback needed. (V2 loads a `.ts` file from `plugins/`
+  directly; no build step.)
+- **V2 `/stop-track` collision: the markdown file wins.** `v2/command-collision` (V1-style `command/stop-track.md`
+  installed next to the plugin): the command ran the markdown body as a user prompt (a `prompt` post carrying "Traction
+  isn't running; tracking was not paused.", 2 user messages stored), and no `pause` post was sent. Fallback
+  implemented: the installer writes the command files only when `opencode --version` is major 1 or unreadable, and
+  removes Traction-marked ones on any other major (`install_opencode` tests). With the plugin command alone
+  (`v2/stop-resume-track`): exactly one `pause` then one `resume` post, no model call, no stored user message.
+- **No headless slash command on V2.** `opencode run "/stop-track"` sends the literal text to the model, and `run` has
+  no `--command` flag. The fixtures drive the command through the real server API instead:
+  `opencode api --standalone POST /api/session/<id>/command -d '{"name":"stop-track","text":""}'` (`text` is
+  required). V1 uses `opencode run --command stop-track --session <id>`.
+- **Both majors: `/stop-track` stored no user message and made no model call.** Asserted by `--check` on
+  `*/stop-resume-track` (user messages stay 1, assistant messages equal the count after the first turn, exactly one
+  `prompt` post). V1 exits 1 (`UnknownError: Unexpected server error`, the thrown text only reaches the server log);
+  V2 exits 0.
+- **D28 process names** (`ps -o comm`, basename, tree of the `opencode run` child): V1 `opencode` only (plus its tool
+  children `zsh`, `sleep`, `git`). V2 `opencode` (launcher) and `opencode.exe` (the real binary, the name on macOS
+  too), plus `opencode-pty` while a shell tool runs. `run` left no background process behind, but `opencode models` on
+  V2 starts a detached `opencode.exe serve --service` (ppid 1) that outlives the command. So the liveness match must
+  accept both `opencode` and `opencode.exe` (as D28 already says); `opencode-pty` needs no entry (it only lives while a
+  shell tool runs, beside `opencode.exe`).
+- **Plugin fixes made (both found by the captures):**
+  1. V2 command `execute` returned `undefined`; 2.4.3 chains `.then` on it and answered HTTP 500 (`CommandExecutionError`)
+     although the `pause` post had been sent. `execute` is now `async`.
+  2. V2 2.4.3 emits no `session.created` event to plugins, so no `session_start` was ever posted. The first `prompt`
+     hook of a session the process has not seen now posts a synthetic `session_start` before the `prompt` (a second
+     process continuing the session posts another one; the daemon keys SESSION_START by session id).
+- **Shapes that differ from the spec or the plugin's extraction (not changed):**
+  - V2 `session.hook("prompt")` carries no model: `model_id`/`provider_id` are absent on V2 prompt posts (the model is
+    only in `session.step.started` events and in the DB assistant row). V1 prompt posts carry both.
+  - V1 `opencode run` wraps the message in JSON quotes: the V1 `prompt` post and the stored text part are
+    `"\"<message>\""`.
+  - V1 `tool.execute.after` metadata has `exit` (plugin reads it): `bash` gives `exit_code`; `write`/`read` have none.
+    A non-zero bash exit is a `tool_post` with `exit_code: 1` on both majors; `tool_fail` appears only for a tool that
+    errors (a `read` of a missing file) and, on V2, for an interrupted tool.
+  - V1 `session.error` is followed by `session.idle`: an `api-error` turn posts `stop_failure` then `turn_end`. V2 posts
+    `stop_failure` only (`session.execution.failed`).
+  - V1 interrupted by SIGINT posts nothing after `tool_pre` (the process dies first; exit signal 2). V2 posts
+    `tool_fail` then `turn_abort` (exit 130).
+  - V2 tool names differ from V1: `shell` (V1 `bash`); V2 also runs the model's calls through an `execute` code tool
+    that wraps inner tool calls (inner ones post their own `tool_pre`/`tool_post` with their own call ids).
+  - V1 DB (1.19.6) also contains the V2 tables, and an empty `session_message`; only the V1 set holds rows. The V2 DB
+    has no V1 tables. The poller must decide per set by `sqlite_master` AND rows/cursors, not by one table name.
+  - V1 `message`/`part` carry the role/type in the JSON `data` (`data.role`, `data.type`; tool parts `callID`,
+    `state.status`); V2 `session_message.type` is `user | assistant | idle | system`, and one V2 turn stores one
+    `assistant` row per model step plus an `idle` row (`data.outcome`); `session_part` has `call_id`, tool state
+    `status: completed | error`.

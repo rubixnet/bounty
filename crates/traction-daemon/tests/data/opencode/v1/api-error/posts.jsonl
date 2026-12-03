@@ -1,0 +1,4 @@
+{"major":1,"ts":1796274180177,"kind":"session_start","session_id":"ses_dc5b72fb1ffeKppD247XMp8wmz","cwd":"<REPO>"}
+{"major":1,"ts":1796274180193,"kind":"prompt","session_id":"ses_dc5b72fb1ffeKppD247XMp8wmz","message_id":"msg_23a48d0590010O7FT4hnvDReUx","cwd":"<REPO>","model_id":"traction-no-such-model","provider_id":"opencode","prompt":"\"Reply with the phrase TRACTION-CANARY-api-error.\""}
+{"major":1,"ts":1796274180337,"kind":"stop_failure","session_id":"ses_dc5b72fb1ffeKppD247XMp8wmz","cwd":"<REPO>"}
+{"major":1,"ts":1796274180338,"kind":"turn_end","session_id":"ses_dc5b72fb1ffeKppD247XMp8wmz","cwd":"<REPO>"}

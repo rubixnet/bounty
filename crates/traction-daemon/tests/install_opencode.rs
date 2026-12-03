@@ -533,3 +533,43 @@ fn only_script_files_in_the_plugin_dirs_are_scanned() {
 
     assert!(stderr(&setup.install_ok()).is_empty());
 }
+
+#[test]
+fn major_2_writes_the_plugin_but_no_command_files() {
+    // On 2.4.3 a `command/*.md` file wins over the plugin's own command of
+    // the same name (fixture `command-collision`), so none is written.
+    let setup = Setup::with_opencode_output("2.4.3");
+    let output = setup.install_ok();
+    assert!(
+        setup
+            .config_dir()
+            .join("plugins")
+            .join("traction.ts")
+            .exists()
+    );
+    for (file, _) in COMMANDS {
+        assert!(!setup.config_dir().join("command").join(file).exists());
+    }
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn major_2_removes_traction_command_files_but_not_foreign_ones() {
+    let mut setup = Setup::new();
+    setup.install_ok();
+    let (own, _) = COMMANDS[0];
+    let (other, _) = COMMANDS[1];
+    fs::write(setup.config_dir().join("command").join(other), "mine\n").unwrap();
+
+    setup.opencode = fake_program(setup.dir.path(), "opencode2", "2.4.3");
+    let v2 = setup;
+    let output = v2.install_ok();
+
+    assert!(!v2.config_dir().join("command").join(own).exists());
+    assert_eq!(
+        fs::read_to_string(v2.config_dir().join("command").join(other)).unwrap(),
+        "mine\n",
+        "a file without the Traction marker is left alone"
+    );
+    assert!(stderr(&output).contains("removed"), "{}", stderr(&output));
+}

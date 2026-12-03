@@ -37,6 +37,7 @@ jobs:
           "$PY" -m unittest discover -s scripts -p 'test_*.py'
           "$PY" scripts/claude_fixtures.py --check
           "$PY" scripts/codex_fixtures.py --check
+          "$PY" scripts/opencode_fixtures.py --check
       # The Presence Sensor's Linux integration tests need an X server and
       # xdotool (real XTEST input).
       - name: Install Xvfb and xdotool
