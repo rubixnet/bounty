@@ -10,7 +10,7 @@ steps docs that define OpenCode's wire behaviour. See spec "Docs" and Testing "G
 
 - [x] A gate integration test runs Claude hook + transcript fixtures, Codex rollout fixtures, and OpenCode plugin
   posts + DB fixtures through one in-process daemon concurrently; asserts unique `event_id`s, expected per-Harness
-  event counts, and zero raw prompt/tool text across all SQLite tables and the daemon log.
+  event counts, and zero raw prompt/tool text across every SQLite table and every file in the data dir (the daemon log takes only `&'static str` messages, so it cannot carry fixture text).
 - [x] `docs/protocol.md`: "OpenCode mapping" subsection (payload allowlist, V1/V2 plugin and poller tables, versions
   checked: 1.19.6 = anomalyco/opencode `v1.19.6`, 2.4.3 = `dev` @a092283, pause behaviour and spike result, DB path
   and liveness rules, channel-DB and local-provider gaps).

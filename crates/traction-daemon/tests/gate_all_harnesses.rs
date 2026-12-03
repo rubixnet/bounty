@@ -5,10 +5,26 @@
 //! Claude Code hook posts and transcript tailing, Codex rollout tailing,
 //! OpenCode plugin posts and the OpenCode DB poller (live because a real
 //! child process named `opencode` stands in for OpenCode). Two sessions are
-//! reported by BOTH a live and a tailed source (one Claude Code session by
-//! hooks and transcript, one OpenCode session by plugin and database), so the
-//! live-coverage dedupe is exercised for each live source. Every expectation
-//! is derived from the per-Harness tests' tables.
+//! reported by BOTH a live and a tailed source, and the tailed twin is sent
+//! after the live events are stored:
+//!
+//! - Claude Code (hooks, then the transcript): the hook ids are fresh UUIDv7s
+//!   and the transcript's are record-derived, so id equality can absorb
+//!   nothing; every twin record (the synthesized `SESSION_START`, the prompt
+//!   and the tool events) is dropped only by the live-coverage span rule.
+//! - OpenCode (plugin, then DB rows stamped inside the open-ended live span):
+//!   the span rule drops every twin row first, `SESSION_START` and
+//!   `TURN_END` included. A `TURN_END` has a fresh id on the plugin route, so
+//!   the span rule is the only thing that could absorb it; deterministic-id
+//!   equality for tools and prompts is proved by `opencode_poller.rs`
+//!   (`the_poller_derives_the_same_tool_and_prompt_ids_as_the_plugin_route`).
+//!
+//! Expectations are derived from the per-Harness tests' tables. Raw text is
+//! checked in every SQLite table and every file of the daemon data dir; the
+//! daemon log (stderr, `&'static str` messages only, see `src/log.rs`) cannot
+//! carry fixture text by construction and is not captured here. The needles
+//! are derived from the used fixtures' text-bearing fields, raw and
+//! JSON-escaped.
 
 mod common;
 
@@ -265,20 +281,75 @@ fn cursors(daemon: &TestDaemon) -> BTreeMap<String, i64> {
         .collect()
 }
 
-/// Every prompt the used scenarios recorded, plus tool outputs and the shared
-/// canary: none may appear in any table or file of the data folder.
+/// Keys whose string values are free text: prompts, tool output, assistant
+/// replies, reasoning.
+const TEXT_KEYS: [&str; 11] = [
+    "output",
+    "content",
+    "text",
+    "prompt",
+    "message",
+    "reasoning",
+    "stdout",
+    "stderr",
+    "result",
+    "summary",
+    "error",
+];
+
+/// Structural strings that legitimately appear under a text key and in the
+/// daemon's storage (none today; add a literal here with a reason if a
+/// fixture string turns out to be an identifier the daemon keeps).
+const ALLOWED_STRUCTURAL: [&str; 0] = [];
+
+/// Placeholders the loaders replace with temp paths, which the daemon
+/// legitimately stores (cwd, project root).
+const PLACEHOLDERS: [&str; 7] = [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<CLAUDE_CONFIG_DIR>",
+    "<CLAUDE_TMP>",
+    "<CODEX_HOME>",
+    "<HOST>",
+];
+
+fn collect(value: &Value, key: &str, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            let lower = key.to_ascii_lowercase();
+            if text.chars().count() >= 12
+                && TEXT_KEYS.iter().any(|k| lower.contains(k))
+                && !PLACEHOLDERS.iter().any(|p| text.contains(p))
+                && !ALLOWED_STRUCTURAL.contains(&text.as_str())
+            {
+                out.push(text.clone());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect(v, key, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| collect(v, k, out)),
+        _ => {}
+    }
+}
+
+fn collect_file(path: &Path, out: &mut Vec<String>) {
+    let text = fs::read_to_string(path).expect("fixture file");
+    if path.extension().is_some_and(|e| e == "jsonl") {
+        for line in text.lines() {
+            collect(&serde_json::from_str(line).expect("JSON line"), "", out);
+        }
+    } else {
+        collect(&serde_json::from_str(&text).expect("JSON"), "", out);
+    }
+}
+
+/// Every raw-text string of the used fixtures (derived, not hand-listed),
+/// as a short probe or two (long values are probed by a head and a middle
+/// slice), each also in its JSON-escaped form, plus the shared canary and a
+/// few literals.
 fn raw_text_needles() -> Vec<String> {
-    let mut needles: Vec<String> = [
-        "TRACTION-CANARY",
-        "File created successfully",
-        "Script completed",
-        "Use your file tools",
-        "Reply with the phrase",
-        "Create a file named notes.txt",
-    ]
-    .map(str::to_owned)
-    .to_vec();
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut strings = Vec::new();
     for scenario in [
         "claude-code/normal-multi-tool",
         "claude-code/tool-failure",
@@ -290,14 +361,61 @@ fn raw_text_needles() -> Vec<String> {
         "opencode/v2/normal-multi-tool",
         "opencode/v2/tool-failure",
     ] {
-        let manifest: Value = serde_json::from_str(
-            &fs::read_to_string(data.join(scenario).join("manifest.json")).expect("manifest"),
-        )
-        .expect("JSON");
-        for prompt in manifest["prompts"].as_array().expect("prompts") {
-            needles.push(prompt.as_str().expect("prompt").to_owned());
+        let dir = data.join(scenario);
+        let mut files = vec![dir.join("manifest.json")];
+        for (sub, ext) in [("hooks", ""), ("rollouts", "jsonl")] {
+            if let Ok(entries) = fs::read_dir(dir.join(sub)) {
+                files.extend(
+                    entries
+                        .map(|e| e.expect("entry").path())
+                        .filter(|p| ext.is_empty() || p.extension().is_some_and(|e| e == ext)),
+                );
+            }
+        }
+        for name in ["transcript.jsonl", "db.json", "posts.jsonl"] {
+            if dir.join(name).exists() {
+                files.push(dir.join(name));
+            }
+        }
+        for file in files {
+            if file.file_name().is_some_and(|n| n == "db.json") {
+                let json: Value =
+                    serde_json::from_str(&fs::read_to_string(&file).unwrap()).expect("JSON");
+                collect(&json["tables"], "", &mut strings);
+            } else {
+                collect_file(&file, &mut strings);
+            }
         }
     }
+    let mut needles: Vec<String> = [
+        "TRACTION-CANARY",
+        "File created successfully",
+        "Script completed",
+        "Use your file tools",
+        "Reply with the phrase",
+        "Create a file named notes.txt",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for text in strings {
+        let chars: Vec<char> = text.chars().collect();
+        needles.push(chars[..chars.len().min(48)].iter().collect());
+        if chars.len() >= 96 {
+            let mid = chars.len() / 2;
+            needles.push(chars[mid - 24..mid + 24].iter().collect());
+        }
+    }
+    let escaped: Vec<String> = needles
+        .iter()
+        .map(|n| {
+            let json = serde_json::to_string(n).expect("string");
+            json[1..json.len() - 1].to_owned()
+        })
+        .collect();
+    needles.extend(escaped);
+    needles.sort();
+    needles.dedup();
+    assert!(needles.len() > 50, "needles are derived from the fixtures");
     needles
 }
 
@@ -503,7 +621,13 @@ fn every_source_live_at_once_stores_each_fact_once_and_no_raw_text() {
         (cursors(&daemon)["v1"] >= last_row).then_some(())
     });
 
-    // Both twins were read and dropped: nothing changed.
+    // Both twins were read and dropped: nothing changes. Wait until the row
+    // count holds still for a few commit intervals before comparing.
+    poll_until(WAIT, "a stable row count", || {
+        let before = stored(&live).len();
+        std::thread::sleep(Duration::from_millis(300));
+        (stored(&live).len() == before).then_some(())
+    });
     let rows = stored(&live);
     if let Err(difference) = compare(&rows, &expected) {
         panic!("{difference}");
@@ -518,16 +642,30 @@ fn every_source_live_at_once_stores_each_fact_once_and_no_raw_text() {
     // ---- zero raw text anywhere ----
     let db = daemon.shutdown_and_open_db();
     assert_eq!(stored(&db).len(), total, "events appeared at shutdown");
-    for needle in raw_text_needles() {
+    let needles = raw_text_needles();
+    for needle in &needles {
         assert_eq!(
-            common::sentinel_hits_in_tables(&db, &needle),
+            common::sentinel_hits_in_tables(&db, needle),
             0,
             "{needle:?} reached SQLite"
         );
     }
     drop(db);
-    for needle in raw_text_needles() {
-        common::assert_no_file_contains(daemon.data_dir(), &needle);
+    for entry in fs::read_dir(daemon.data_dir()).expect("data folder") {
+        let path = entry.expect("entry").path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&path).expect("read file");
+        for needle in &needles {
+            assert!(
+                !bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes()),
+                "{needle:?} found in {}",
+                path.display()
+            );
+        }
     }
 }
 
