@@ -235,6 +235,7 @@ struct Rig {
     fake: Option<FakeOpencode>,
     repo: PathBuf,
     _oc: TempDir,
+    _repo_dir: TempDir,
     _shared: Option<RwLockReadGuard<'static, ()>>,
 }
 
@@ -252,32 +253,77 @@ impl Rig {
         rig
     }
 
+    /// [`Self::start`], with the database created after the daemon started.
+    fn start_later(
+        ddl: &[String],
+        with_process: bool,
+        seed: impl FnOnce(&Connection, &Path),
+    ) -> Self {
+        let shared = PROCESSES.read().unwrap_or_else(|e| e.into_inner());
+        let mut rig = Self::start_inner(ddl, with_process, false, seed);
+        rig._shared = Some(shared);
+        rig
+    }
+
     fn start_unlocked(
         ddl: &[String],
         with_process: bool,
         seed: impl FnOnce(&Connection, &Path),
     ) -> Self {
+        Self::start_inner(ddl, with_process, true, seed)
+    }
+
+    /// `db_first`: the database (DDL and `seed`) exists before the daemon
+    /// starts, as OpenCode's does for a user who installs Traction later;
+    /// otherwise it is created after the daemon started.
+    fn start_inner(
+        ddl: &[String],
+        with_process: bool,
+        db_first: bool,
+        seed: impl FnOnce(&Connection, &Path),
+    ) -> Self {
+        let mut seed = Some(seed);
+        let mut seed = move |db: &Connection, repo: &Path| {
+            if let Some(seed) = seed.take() {
+                seed(db, repo);
+            }
+        };
         let oc = tempfile::tempdir().expect("temp");
         let db_path = canonical(oc.path()).join("opencode.db");
-        let writer = Connection::open(&db_path).expect("db");
-        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
-        // OpenCode's captured rows reference tables (`project`) not built here.
-        writer.pragma_update(None, "foreign_keys", "OFF").unwrap();
-        for sql in ddl {
-            writer.execute_batch(sql).expect("captured DDL");
-        }
+        let repo_dir = tempfile::tempdir().expect("temp");
+        let repo = canonical(&fixtures::repo(
+            &canonical(repo_dir.path()).join("repo"),
+            None,
+        ));
+        let create = |seed: &mut dyn FnMut(&Connection, &Path)| {
+            let writer = Connection::open(&db_path).expect("db");
+            writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+            // OpenCode's captured rows reference tables (`project`) not built here.
+            writer.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            for sql in ddl {
+                writer.execute_batch(sql).expect("captured DDL");
+            }
+            seed(&writer, &repo);
+            writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+            writer
+        };
+        let start_daemon = || {
+            let path = db_path.clone();
+            TestDaemon::start_with(move |config| {
+                fast(config);
+                config.opencode_db = Some(path);
+            })
+        };
         let fake = with_process.then(FakeOpencode::spawn);
-        let path = db_path.clone();
-        let daemon = TestDaemon::start_with(move |config| {
-            fast(config);
-            config.opencode_db = Some(path);
-        });
-        let repo = fixtures::repo(&daemon.home().join("repo"), None);
-        let repo = canonical(&repo);
-        seed(&writer, &repo);
-        writer
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .unwrap();
+        let (daemon, writer) = if db_first {
+            let writer = create(&mut seed);
+            (start_daemon(), writer)
+        } else {
+            let daemon = start_daemon();
+            (daemon, create(&mut seed))
+        };
         Self {
             daemon,
             db_path,
@@ -285,6 +331,7 @@ impl Rig {
             fake,
             repo,
             _oc: oc,
+            _repo_dir: repo_dir,
             _shared: None,
         }
     }
@@ -658,7 +705,8 @@ fn first_start_skips_history_and_reads_only_what_is_written_after() {
         );
     });
     rig.prime(1);
-    assert!(rig.cursors()["v1"] >= now_ms() - 60_000);
+    // Seeded just past the newest history row (an hour old), not at now.
+    assert!(rig.cursors()["v1"] >= now_ms() - 3_700_000);
     assert!(rig.events().is_empty(), "history is not backfilled");
     insert_all(
         &rig.writer,
@@ -940,34 +988,24 @@ fn a_child_session_links_its_parent() {
 }
 
 #[test]
-fn nothing_is_checked_or_queried_without_a_live_opencode_process() {
-    let fixture = Fixture::load("v1", "normal-multi-tool");
+fn nothing_is_queried_without_a_live_opencode_process_and_what_was_written_meanwhile_is_read_once_one_runs()
+ {
     let live = Fixture::load("v1", "tool-failure");
     let v1_tables = ["session", "message", "part"];
     let _exclusive = PROCESSES.write().unwrap_or_else(|e| e.into_inner());
+    // The database exists, empty, when the daemon starts: the start-up seed
+    // is the one read that needs no process.
     let mut rig = Rig::start_unlocked(&v1_ddl(), false, |_, _| {});
-    // Writes, with no OpenCode process running.
+    let seeded = poll_until(WAIT, "the start-up seed", || {
+        rig.cursors().get("v1").copied()
+    });
+
+    // OpenCode is not running, yet writes (as a crashed or hidden one
+    // might): nothing is checked or queried.
     for _ in 0..2 {
         rig.wake();
         std::thread::sleep(GAP);
     }
-    insert_all(
-        &rig.writer,
-        &fixture,
-        &v1_tables,
-        // Written while no OpenCode ran: history once one does.
-        now_ms() - 3_600_000,
-        &rig.repo,
-    );
-    std::thread::sleep(GAP);
-    assert!(rig.cursors().is_empty(), "no query: not even a first sight");
-    assert!(rig.events().is_empty());
-
-    // OpenCode starts: the next write wakes the poller, which now queries
-    // (first sight: what was written before is history).
-    rig.fake = Some(FakeOpencode::spawn());
-    rig.prime(1);
-    assert!(rig.events().is_empty());
     insert_all(
         &rig.writer,
         &live,
@@ -975,6 +1013,14 @@ fn nothing_is_checked_or_queried_without_a_live_opencode_process() {
         now_ms() + SHIFT_AHEAD_MS,
         &rig.repo,
     );
+    std::thread::sleep(GAP * 2);
+    assert_eq!(rig.cursors()["v1"], seeded, "no query ran");
+    assert!(rig.events().is_empty());
+
+    // OpenCode starts: the next write wakes the poller, which now reads what
+    // was written since the daemon started (the first session included).
+    rig.fake = Some(FakeOpencode::spawn());
+    rig.wake();
     rig.expect(FAILURE_V1);
 
     // OpenCode exits: writes are not read any more.
@@ -987,11 +1033,158 @@ fn nothing_is_checked_or_queried_without_a_live_opencode_process() {
         &rig.writer,
         &again,
         &v1_tables,
-        now_ms() + SHIFT_AHEAD_MS,
+        now_ms() + 15_000,
         &rig.repo,
     );
     std::thread::sleep(GAP * 2);
     assert_eq!(rig.events().len(), FAILURE_V1.len());
+}
+
+#[test]
+fn a_wake_answered_from_a_fresh_not_running_is_rescanned_when_it_expires() {
+    let live = Fixture::load("v1", "normal-multi-tool");
+    let _exclusive = PROCESSES.write().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::start_unlocked(&v1_ddl(), false, |_, _| {});
+    poll_until(WAIT, "the start-up seed", || {
+        rig.cursors().get("v1").copied()
+    });
+    // A write with no OpenCode running: the scan says "not running".
+    rig.wake();
+    std::thread::sleep(Duration::from_millis(300));
+    // OpenCode starts and writes at once: the poller gets no further
+    // notification after the answer expires, so only the rescan finds it.
+    rig.fake = Some(FakeOpencode::spawn());
+    insert_all(
+        &rig.writer,
+        &live,
+        &["session", "message", "part"],
+        now_ms() + SHIFT_AHEAD_MS,
+        &rig.repo,
+    );
+    rig.expect(NORMAL_V1);
+}
+
+#[test]
+fn a_database_created_after_the_daemon_started_has_its_first_session_read() {
+    for major in ["v1", "v2"] {
+        let fixture = Fixture::load(major, "normal-multi-tool");
+        let rig = Rig::start_later(&ddl_of(major), true, |_, _| {});
+        insert_all(
+            &rig.writer,
+            &fixture,
+            set_tables(major),
+            now_ms() + SHIFT_AHEAD_MS,
+            &rig.repo,
+        );
+        rig.expect(normal(major));
+    }
+}
+
+#[test]
+fn a_backlog_larger_than_one_page_is_read_whole_with_no_row_lost_at_a_page_edge() {
+    let rig = Rig::start(&v2_ddl(), true, |_, _| {});
+    rig.prime(1);
+    let t = now_ms() + SHIFT_AHEAD_MS;
+    let tx = rig.writer.unchecked_transaction().unwrap();
+    tx.execute(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+         VALUES ('ses_big', 'p', 's', ?1, '2', ?2, ?2)",
+        rusqlite::params![path_str(&rig.repo), t],
+    )
+    .unwrap();
+    // Three tool parts per millisecond, so a page edge falls inside one.
+    let parts = 1300i64;
+    for i in 0..parts {
+        let at = t + i / 3;
+        tx.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+             VALUES ('msg_big', 'ses_big', ?1, 'tool', ?2, ?3, ?3, ?4)",
+            rusqlite::params![
+                i,
+                format!("call_{i}"),
+                at,
+                json!({"type": "tool", "name": "shell", "state": {"status": "completed"},
+                       "time": {"ran": at, "completed": at}}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let want = 1 + 2 * usize::try_from(parts).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rows = rig.events();
+        if rows.len() == want {
+            assert!(has_no_duplicates(&rows));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stored {} of {want} events",
+            rows.len()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_row_committed_late_below_the_cursor_is_read_once() {
+    let rig = Rig::start(&v2_ddl(), true, |_, _| {});
+    rig.prime(1);
+    let t = now_ms() + 5_000;
+    rig.writer
+        .execute(
+            "INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+             VALUES ('ses_late', 'p', 's', ?1, '2', ?2, ?2)",
+            rusqlite::params![path_str(&rig.repo), t],
+        )
+        .unwrap();
+    let user = |id: &str, seq: i64, at: i64| {
+        rig.writer
+            .execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                 VALUES (?1, 'ses_late', 'user', ?2, ?3, ?3, '{\"text\":\"hello there\",\"files\":[]}')",
+                rusqlite::params![id, seq, at],
+            )
+            .unwrap();
+    };
+    user("msg_later", 2, t + 1_000);
+    rig.expect(&["SESSION_START", "PROMPT_SUBMIT"]);
+    // Committed after a row 500 ms newer was read: its time is below the
+    // cursor, inside the lookback.
+    user("msg_earlier", 1, t + 500);
+    let rows = rig.expect(&["SESSION_START", "PROMPT_SUBMIT", "PROMPT_SUBMIT"]);
+    assert_eq!(rows[1].timestamp_ms, t + 500);
+    // And nothing is stored twice however often the window is read again.
+    rig.wake();
+    std::thread::sleep(GAP * 2);
+    assert!(has_no_duplicates(&rig.events()));
+    assert_eq!(rig.events().len(), 3);
+}
+
+#[test]
+fn an_old_user_message_with_no_text_part_is_a_prompt_with_no_metrics() {
+    let rig = Rig::start(&v1_ddl(), true, |_, _| {});
+    rig.prime(1);
+    let t = now_ms() + SHIFT_AHEAD_MS;
+    rig.writer
+        .execute(
+            "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+             VALUES ('ses_files', 'p', 's', ?1, 't', '1', ?2, ?2)",
+            rusqlite::params![path_str(&rig.repo), t],
+        )
+        .unwrap();
+    // Created 30 s ago, touched now: past the wait for its text part.
+    rig.writer
+        .execute(
+            "INSERT INTO message (id, session_id, time_created, time_updated, data)
+             VALUES ('msg_files', 'ses_files', ?1, ?2, '{\"role\":\"user\"}')",
+            [now_ms() - 30_000, t],
+        )
+        .unwrap();
+    // The prompt predates the session row, so it sorts first.
+    let rows = rig.expect(&["PROMPT_SUBMIT", "SESSION_START"]);
+    assert_eq!(rows[0].prompt_char_len, None);
 }
 
 #[test]

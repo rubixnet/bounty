@@ -24,7 +24,7 @@
 //! - **Failure.** A failed or panicking query is logged by reason code and
 //!   skipped; it never stops the daemon or another source.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ use notify::event::EventKind;
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 
-use super::db::{self, Mapped, Reason, Set};
+use super::db::{self, Mapped, Plan, Reason, Set};
 use super::liveness;
 #[cfg(target_os = "macos")]
 use super::vnode_watch;
@@ -119,11 +119,21 @@ pub fn start(
         ancestor_mode,
         router,
         symbols,
-        cursors: cursors
+        start_ms: now_ms(),
+        plans: cursors
             .into_iter()
-            .filter_map(|c| Some((Set::from_key(&c.table_set)?, c.cursor_ms)))
+            .filter_map(|c| {
+                Some((
+                    Set::from_key(&c.table_set)?,
+                    // A stored cursor reads back to its lookback.
+                    Plan {
+                        cursor: c.cursor_ms,
+                        floor: i64::MIN,
+                    },
+                ))
+            })
             .collect(),
-        emitted: HashMap::new(),
+        seen: HashMap::new(),
         last_query: None,
         last_scan: None,
         trailing: None,
@@ -211,37 +221,49 @@ struct Worker {
     ancestor_mode: Arc<AtomicBool>,
     router: RouterSender,
     symbols: SymbolIndexes,
-    cursors: HashMap<Set, i64>,
-    /// Ids already handed over from the rows at each set's cursor, which
-    /// the next query reads again.
-    emitted: HashMap<Set, HashSet<String>>,
+    /// When the poller started: the first cursor of a set in a database
+    /// that did not exist yet.
+    start_ms: i64,
+    plans: HashMap<Set, Plan>,
+    /// Ids already handed over from rows within the lookback of each set's
+    /// cursor (which the next query reads again), with their row time.
+    seen: HashMap<Set, HashMap<String, i64>>,
     last_query: Option<Instant>,
     /// The last process scan and its answer.
     last_scan: Option<(Instant, bool)>,
-    /// When the one trailing query runs.
-    trailing: Option<Instant>,
+    /// When the one trailing run happens, and whether it first scans for an
+    /// OpenCode process again (a wake answered from a fresh "not running").
+    trailing: Option<(Instant, bool)>,
     skipped: u64,
     router_gone: bool,
 }
 
 impl Worker {
     fn run(mut self, rx: &Receiver<Message>) {
+        // Every set already in the database gets its first cursor now, so
+        // what OpenCode writes from here on is never mistaken for history,
+        // however late the first query comes. One read, nothing mapped.
+        self.seed();
         loop {
             let message = match self.trailing {
-                // Blocks with no timeout unless a trailing query is due.
+                // Blocks with no timeout unless a trailing run is due.
                 None => rx.recv().ok(),
-                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(message) => Some(message),
-                    Err(RecvTimeoutError::Timeout) => {
-                        self.trailing = None;
-                        self.query_guarded();
-                        if self.router_gone {
-                            break;
+                Some((at, rescan)) => {
+                    match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(message) => Some(message),
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.trailing = None;
+                            if !rescan || self.opencode_alive() {
+                                self.query_after_gap();
+                            }
+                            if self.router_gone {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
+                        Err(RecvTimeoutError::Disconnected) => None,
                     }
-                    Err(RecvTimeoutError::Disconnected) => None,
-                },
+                }
             };
             match message {
                 Some(Message::Wake) => {
@@ -309,30 +331,52 @@ impl Worker {
             return;
         }
         if !self.db.is_file() || self.trailing.is_some() {
-            // A trailing query is already authorised.
+            // A trailing run is already due.
             return;
         }
         if !self.opencode_alive() {
             return;
         }
+        self.query_after_gap();
+    }
+
+    /// Queries now, or (inside the gap since the last query) schedules the
+    /// one trailing query.
+    fn query_after_gap(&mut self) {
         let now = Instant::now();
         match self.last_query {
-            Some(last) if now < last + MIN_QUERY_GAP => self.trailing = Some(last + MIN_QUERY_GAP),
+            Some(last) if now < last + MIN_QUERY_GAP => {
+                self.trailing = Some((last + MIN_QUERY_GAP, false));
+            }
             _ => self.query_guarded(),
         }
     }
 
-    /// One process scan per [`MIN_QUERY_GAP`] at most.
+    /// One process scan per [`MIN_QUERY_GAP`] at most. A wake answered from a
+    /// still-fresh "not running" schedules one rescan when the answer
+    /// expires, so an OpenCode that started just after the scan is found
+    /// without waiting for another write.
     fn opencode_alive(&mut self) -> bool {
         let now = Instant::now();
         if let Some((at, alive)) = self.last_scan
             && now < at + MIN_QUERY_GAP
         {
+            if !alive && self.trailing.is_none() {
+                self.trailing = Some((at + MIN_QUERY_GAP, true));
+            }
             return alive;
         }
         let alive = liveness::opencode_running();
         self.last_scan = Some((now, alive));
         alive
+    }
+
+    /// The start-up seed (see [`db::Pass::Seed`]).
+    fn seed(&mut self) {
+        if !self.db.is_file() {
+            return;
+        }
+        self.run_pass(db::Pass::Seed);
     }
 
     fn query_guarded(&mut self) {
@@ -363,9 +407,13 @@ impl Worker {
         );
     }
 
-    /// Opens the database read-only, reads every table set from its cursor
-    /// and hands the result to the Router.
     fn query(&mut self) {
+        self.run_pass(db::Pass::Read);
+    }
+
+    /// Opens the database read-only, reads every table set (see
+    /// [`db::read`]) and hands the result to the Router.
+    fn run_pass(&mut self, pass: db::Pass) {
         let conn = match open_read_only(&self.db) {
             Ok(conn) => conn,
             Err(_) => {
@@ -374,13 +422,15 @@ impl Worker {
             }
         };
         let mut reasons: Vec<Reason> = Vec::new();
-        let reads = db::read(
-            &conn,
-            &self.cursors,
-            now_ms(),
-            &self.symbols,
-            &mut |reason| reasons.push(reason),
-        );
+        let ctx = db::Context {
+            pass,
+            now_ms: now_ms(),
+            start_ms: self.start_ms,
+            seeded_any: !self.plans.is_empty(),
+        };
+        let reads = db::read(&conn, &self.plans, &ctx, &self.symbols, &mut |reason| {
+            reasons.push(reason);
+        });
         // Closed before anything is handed on.
         drop(conn);
         for reason in reasons {
@@ -401,31 +451,25 @@ impl Worker {
     /// Sends one set's new events and cursor. `false` when the Router is
     /// gone.
     fn hand_over(&mut self, read: db::SetRead) -> bool {
-        let previous = self.cursors.get(&read.set).copied();
-        let seen = self.emitted.remove(&read.set).unwrap_or_default();
+        let previous = self.plans.get(&read.set).map(|plan| plan.cursor);
+        let mut seen = self.seen.remove(&read.set).unwrap_or_default();
+        // Rows inside the lookback are read again; what was already handed
+        // over never reaches the Router twice.
         let fresh: Vec<Mapped> = read
             .events
             .into_iter()
-            .filter(|mapped| {
-                !(previous == Some(mapped.row_ms) && seen.contains(&mapped.event.event_id))
-            })
+            .filter(|mapped| !seen.contains_key(&mapped.event.event_id))
             .collect();
-        if !read.first_sight && fresh.is_empty() && previous == Some(read.cursor_ms) {
-            self.emitted.insert(read.set, seen);
+        let moved = previous != Some(read.cursor_ms);
+        for mapped in &fresh {
+            seen.insert(mapped.event.event_id.clone(), mapped.row_ms);
+        }
+        let horizon = read.cursor_ms.saturating_sub(db::LOOKBACK_MS);
+        seen.retain(|_, row_ms| *row_ms >= horizon);
+        if !read.first_sight && fresh.is_empty() && !moved {
+            self.seen.insert(read.set, seen);
             return true;
         }
-        // The rows at the new cursor are read again next time.
-        let mut at_cursor: HashSet<String> = if previous == Some(read.cursor_ms) {
-            seen
-        } else {
-            HashSet::new()
-        };
-        at_cursor.extend(
-            fresh
-                .iter()
-                .filter(|mapped| mapped.row_ms == read.cursor_ms)
-                .map(|mapped| mapped.event.event_id.clone()),
-        );
         let key = read.set.as_str().to_owned();
         let mut events = fresh
             .into_iter()
@@ -451,8 +495,14 @@ impl Worker {
                 break;
             }
         }
-        self.cursors.insert(read.set, read.cursor_ms);
-        self.emitted.insert(read.set, at_cursor);
+        self.plans.insert(
+            read.set,
+            Plan {
+                cursor: read.cursor_ms,
+                floor: read.floor_ms,
+            },
+        );
+        self.seen.insert(read.set, seen);
         true
     }
 }

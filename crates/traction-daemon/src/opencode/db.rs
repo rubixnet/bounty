@@ -96,7 +96,9 @@ pub struct SetRead {
     pub set: Set,
     /// The set's cursor after this read.
     pub cursor_ms: i64,
-    /// First sight: the cursor was just initialised, nothing was read.
+    /// The set's floor (see [`Plan`]).
+    pub floor_ms: i64,
+    /// First sight: the cursor was just initialised.
     pub first_sight: bool,
     /// Events in time order (a tool's pre before its post).
     pub events: Vec<Mapped>,
@@ -105,13 +107,60 @@ pub struct SetRead {
 /// A fixed reason a row or a read was skipped.
 pub type Reason = &'static str;
 
-/// Reads every table set present in `conn`. `cursors` holds each set's
-/// stored cursor; a missing one means first sight. `skip` is told the
-/// reason of every row skipped.
+/// How far before a set's cursor rows are read again: a row can commit
+/// after a row with a later `time_updated` was read (the timestamp is taken
+/// before the commit). The poller drops what it already handed over by id.
+pub const LOOKBACK_MS: i64 = 3_000;
+
+/// Rows fetched per page of a table query.
+pub const PAGE_ROWS: usize = 512;
+
+/// Where a set stands: its stored (or seeded) cursor and the lowest
+/// `time_updated` it may read (the set's seed point, so history older than
+/// the seed is never read through the lookback).
+#[derive(Debug, Clone, Copy)]
+pub struct Plan {
+    pub cursor: i64,
+    pub floor: i64,
+}
+
+impl Plan {
+    fn lower(self) -> i64 {
+        (self.cursor - LOOKBACK_MS).max(self.floor)
+    }
+}
+
+/// What one [`read`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// At poller start: give every set that exists and has no cursor its
+    /// first cursor (`max(time_updated) + 1`, or `start_ms` when empty) and
+    /// read nothing.
+    Seed,
+    /// A normal query.
+    Read,
+}
+
+pub struct Context {
+    pub pass: Pass,
+    pub now_ms: i64,
+    /// When the poller started.
+    pub start_ms: i64,
+    /// Some set already has a cursor (stored or seeded). A set that then
+    /// appears in that database is a migration's copy of old history and is
+    /// first seen at `max(max(time_updated) + 1, now)`, reading nothing.
+    pub seeded_any: bool,
+}
+
+/// Reads every table set present in `conn`. `plans` holds each set's
+/// cursor; a set without one is on first sight (see [`Pass`] and
+/// [`Context::seeded_any`]; in a database no set was seeded in, it starts at
+/// `start_ms`, since no history can predate the poller there, and is read at
+/// once). `skip` is told the reason of every row skipped.
 pub fn read(
     conn: &Connection,
-    cursors: &HashMap<Set, i64>,
-    now_ms: i64,
+    plans: &HashMap<Set, Plan>,
+    ctx: &Context,
     symbols: &SymbolIndexes,
     skip: &mut dyn FnMut(Reason),
 ) -> Result<Vec<SetRead>, Reason> {
@@ -121,9 +170,26 @@ pub fn read(
         if !set.tables().iter().all(|t| tables.contains(*t)) {
             continue;
         }
-        let result = match cursors.get(&set) {
-            None => first_sight(conn, set, now_ms),
-            Some(&cursor) => read_set(conn, set, cursor, now_ms, symbols, skip),
+        let result = match (plans.get(&set), ctx.pass) {
+            (Some(_), Pass::Seed) => continue,
+            (Some(&plan), Pass::Read) => read_set(conn, set, plan, ctx.now_ms, symbols, skip),
+            (None, Pass::Seed) => {
+                seed(conn, set, ctx.start_ms, None).map(|cursor| first_sight(set, cursor))
+            }
+            (None, Pass::Read) if ctx.seeded_any => {
+                seed(conn, set, ctx.now_ms, Some(ctx.now_ms)).map(|cursor| first_sight(set, cursor))
+            }
+            (None, Pass::Read) => {
+                // Fresh database: everything from the poller's start is new.
+                let plan = Plan {
+                    cursor: ctx.start_ms,
+                    floor: ctx.start_ms,
+                };
+                read_set(conn, set, plan, ctx.now_ms, symbols, skip).map(|mut read| {
+                    read.first_sight = true;
+                    read
+                })
+            }
         };
         match result {
             Ok(read) => out.push(read),
@@ -140,23 +206,36 @@ fn table_names(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
     stmt.query_map([], |row| row.get(0))?.collect()
 }
 
-fn first_sight(conn: &Connection, set: Set, now_ms: i64) -> rusqlite::Result<SetRead> {
-    let mut cursor = now_ms;
+fn first_sight(set: Set, cursor_ms: i64) -> SetRead {
+    SetRead {
+        set,
+        cursor_ms,
+        floor_ms: cursor_ms,
+        first_sight: true,
+        events: Vec::new(),
+    }
+}
+
+/// `max(time_updated) + 1` over the set (so the rows already there are
+/// history; `empty_at` when it has none), raised to `at_least` when given.
+fn seed(
+    conn: &Connection,
+    set: Set,
+    empty_at: i64,
+    at_least: Option<i64>,
+) -> rusqlite::Result<i64> {
+    let mut max: Option<i64> = None;
     for table in set.tables() {
         // The table name is one of the constants above.
-        let max: Option<i64> = conn.query_row(
+        let rows: Option<i64> = conn.query_row(
             &format!("SELECT MAX(time_updated) FROM \"{table}\""),
             [],
             |row| row.get(0),
         )?;
-        cursor = cursor.max(max.unwrap_or(i64::MIN));
+        max = max.max(rows);
     }
-    Ok(SetRead {
-        set,
-        cursor_ms: cursor,
-        first_sight: true,
-        events: Vec::new(),
-    })
+    let from_rows = max.map_or(empty_at, |max| max.saturating_add(1));
+    Ok(at_least.map_or(from_rows, |floor| from_rows.max(floor)))
 }
 
 /// What events inherit from their session row.
@@ -176,13 +255,17 @@ struct Reader<'a> {
     skip: &'a mut dyn FnMut(Reason),
     sessions: HashMap<String, Option<SessionInfo>>,
     out: Vec<Mapped>,
+    start_cursor: i64,
     max_row_ms: i64,
+    /// The earliest `time_updated` of a row held back for later: the cursor
+    /// stays at or before it so the row is read again.
+    held_ms: Option<i64>,
 }
 
 fn read_set(
     conn: &Connection,
     set: Set,
-    cursor: i64,
+    plan: Plan,
     now_ms: i64,
     symbols: &SymbolIndexes,
     skip: &mut dyn FnMut(Reason),
@@ -195,13 +278,16 @@ fn read_set(
         skip,
         sessions: HashMap::new(),
         out: Vec::new(),
-        max_row_ms: cursor,
+        start_cursor: plan.cursor,
+        max_row_ms: plan.cursor,
+        held_ms: None,
     };
+    let lower = plan.lower();
     // One read transaction: a consistent snapshot across the three tables.
     conn.execute_batch("BEGIN")?;
     let result = match set {
-        Set::V1 => reader.read_v1(cursor),
-        Set::V2 => reader.read_v2(cursor),
+        Set::V1 => reader.read_v1(lower),
+        Set::V2 => reader.read_v2(lower),
     };
     // A read-only connection: this only ends the snapshot.
     let _ = conn.execute_batch("COMMIT");
@@ -209,9 +295,14 @@ fn read_set(
     let mut events = reader.out;
     // Stable: ties keep generation order (session, prompt, pre before post).
     events.sort_by_key(|mapped| mapped.event.timestamp_ms);
+    let cursor_ms = match reader.held_ms {
+        Some(held) => reader.max_row_ms.min(held).max(reader.start_cursor),
+        None => reader.max_row_ms,
+    };
     Ok(SetRead {
         set,
-        cursor_ms: reader.max_row_ms,
+        cursor_ms,
+        floor_ms: plan.floor,
         first_sight: false,
         events,
     })
@@ -309,6 +400,11 @@ enum Turn {
 impl Reader<'_> {
     fn bump(&mut self, updated_ms: i64) {
         self.max_row_ms = self.max_row_ms.max(updated_ms);
+    }
+
+    /// Keeps the cursor from passing a row that is held back.
+    fn hold(&mut self, updated_ms: i64) {
+        self.held_ms = Some(self.held_ms.map_or(updated_ms, |held| held.min(updated_ms)));
     }
 
     fn skipped(&mut self, reason: Reason) {
@@ -497,36 +593,47 @@ impl Reader<'_> {
 
     // ---- V1 ----
 
-    fn read_v1(&mut self, cursor: i64) -> rusqlite::Result<()> {
+    fn read_v1(&mut self, lower: i64) -> rusqlite::Result<()> {
+        let conn = self.conn;
         // Sessions.
-        let sql = format!(
-            "SELECT id, directory, parent_id, {}, {}, time_created, time_updated
-             FROM session WHERE time_updated >= ?1 ORDER BY time_updated, id",
+        let select = format!(
+            "SELECT id, directory, parent_id, {}, {}, time_created, time_updated FROM session",
             jx("model", "$.id"),
             jx("model", "$.providerID")
         );
-        let rows = collect(self.conn, &sql, cursor, |row| {
-            let id: String = row.get(0)?;
-            let info = SessionInfo {
-                cwd: opt_str(row, 1),
-                parent: opt_str(row, 2),
-                model: opt_str(row, 3),
-                provider: opt_str(row, 4),
-            };
-            Ok((id, info, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?))
-        })?;
-        for (id, info, created, updated) in rows {
-            self.bump(updated);
-            self.sessions.insert(id.clone(), Some(info));
-            self.session_start(&id, created, updated);
-        }
+        paged(
+            conn,
+            &Table {
+                select: &select,
+                filter: "",
+                pk: "id",
+            },
+            lower,
+            |row| {
+                let id: String = row.get(0)?;
+                let info = SessionInfo {
+                    cwd: opt_str(row, 1),
+                    parent: opt_str(row, 2),
+                    model: opt_str(row, 3),
+                    provider: opt_str(row, 4),
+                };
+                Ok((id, info, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?))
+            },
+            |(_, _, _, updated)| *updated,
+            |(id, info, created, updated)| {
+                self.bump(updated);
+                self.sessions.insert(id.clone(), Some(info));
+                self.session_start(&id, created, updated);
+                Ok(())
+            },
+        )?;
 
         // Messages: user prompts and assistant turn ends.
         let data = "data";
-        let sql = format!(
+        let select = format!(
             "SELECT id, session_id, time_created, time_updated, {role}, {finish}, {error_name},
                     {completed}, {model_id}, {provider_id}, {has_error}
-             FROM message WHERE time_updated >= ?1 ORDER BY time_updated, id",
+             FROM message",
             role = jx(data, "$.role"),
             finish = jx(data, "$.finish"),
             error_name = jx(data, "$.error.name"),
@@ -535,59 +642,81 @@ impl Reader<'_> {
             provider_id = jx(data, "$.model.providerID"),
             has_error = HAS_ERROR,
         );
-        let messages = collect(self.conn, &sql, cursor, |row| {
-            Ok(V1Message {
-                id: row.get(0)?,
-                session: row.get(1)?,
-                created_ms: row.get(2)?,
-                updated_ms: row.get(3)?,
-                role: opt_str(row, 4),
-                finish: opt_str(row, 5),
-                error_name: opt_str(row, 6),
-                completed_ms: opt_int(row, 7),
-                model: opt_str(row, 8),
-                provider: opt_str(row, 9),
-                has_error: opt_int(row, 10) == Some(1),
-            })
-        })?;
         let mut users: Vec<UserMessage> = Vec::new();
-        for message in messages {
-            self.bump(message.updated_ms);
-            match message.role.as_deref() {
-                Some("user") => {
-                    users.push(message.into_user());
-                }
-                Some("assistant") => {
-                    let turn = match (&message.error_name, message.has_error, &message.finish) {
-                        (Some(name), _, _) if name == "MessageAbortedError" => Some(Turn::Aborted),
-                        (_, true, _) => Some(Turn::Failed),
-                        (None, false, Some(finish)) => match finish.as_str() {
-                            "tool-calls" => None,
-                            "error" => Some(Turn::Failed),
-                            _ => Some(Turn::Completed),
-                        },
-                        _ => None,
-                    };
-                    if let Some(turn) = turn {
-                        let at = message.completed_ms.unwrap_or(message.updated_ms);
-                        self.turn(&message.session, &message.id, turn, at, message.updated_ms);
+        paged(
+            conn,
+            &Table {
+                select: &select,
+                filter: "",
+                pk: "id",
+            },
+            lower,
+            |row| {
+                Ok(V1Message {
+                    id: row.get(0)?,
+                    session: row.get(1)?,
+                    created_ms: row.get(2)?,
+                    updated_ms: row.get(3)?,
+                    role: opt_str(row, 4),
+                    finish: opt_str(row, 5),
+                    error_name: opt_str(row, 6),
+                    completed_ms: opt_int(row, 7),
+                    model: opt_str(row, 8),
+                    provider: opt_str(row, 9),
+                    has_error: opt_int(row, 10) == Some(1),
+                })
+            },
+            |message| message.updated_ms,
+            |message| {
+                self.bump(message.updated_ms);
+                match message.role.as_deref() {
+                    Some("user") => users.push(message.into_user()),
+                    Some("assistant") => {
+                        let turn = match (&message.error_name, message.has_error, &message.finish) {
+                            (Some(name), _, _) if name == "MessageAbortedError" => {
+                                Some(Turn::Aborted)
+                            }
+                            (_, true, _) => Some(Turn::Failed),
+                            (None, false, Some(finish)) => match finish.as_str() {
+                                "tool-calls" => None,
+                                "error" => Some(Turn::Failed),
+                                _ => Some(Turn::Completed),
+                            },
+                            _ => None,
+                        };
+                        if let Some(turn) = turn {
+                            let at = message.completed_ms.unwrap_or(message.updated_ms);
+                            self.turn(&message.session, &message.id, turn, at, message.updated_ms);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            }
-        }
+                Ok(())
+            },
+        )?;
 
-        // Parts: text parts touch their (user) message; tool parts map.
-        let sql = format!(
-            "SELECT message_id, MAX(time_updated) FROM part
-             WHERE time_updated >= ?1 AND {} = 'text' GROUP BY message_id",
-            jx("data", "$.type")
-        );
-        let touched = collect(self.conn, &sql, cursor, |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
+        // Text parts touch their (user) message, which may not have been
+        // updated since; tool parts map.
+        let select = "SELECT message_id, time_updated FROM part";
+        let filter = format!("{} = 'text' AND ", jx("data", "$.type"));
+        let mut touched: Vec<(String, i64)> = Vec::new();
+        paged(
+            conn,
+            &Table {
+                select,
+                filter: &filter,
+                pk: "id",
+            },
+            lower,
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            |(_, updated)| *updated,
+            |(message_id, part_ms)| {
+                self.bump(part_ms);
+                touched.push((message_id, part_ms));
+                Ok(())
+            },
+        )?;
         for (message_id, part_ms) in touched {
-            self.bump(part_ms);
             if let Some(user) = users.iter_mut().find(|user| user.id == message_id) {
                 user.row_ms = user.row_ms.max(part_ms);
                 continue;
@@ -603,8 +732,7 @@ impl Reader<'_> {
                 model_id = jx("data", "$.model.modelID"),
                 provider_id = jx("data", "$.model.providerID"),
             );
-            let found = self
-                .conn
+            let found = conn
                 .query_row(&sql, [&message_id], |row| {
                     Ok(V1Message {
                         id: row.get(0)?,
@@ -632,31 +760,44 @@ impl Reader<'_> {
         for user in users {
             let texts = self.v1_texts(&user.id)?;
             if texts.is_empty() && self.now_ms - user.created_ms < TEXT_PART_GRACE_MS {
-                // The text part is still being written; it touches this
-                // message when it lands.
+                // The text part is still being written: hold the prompt
+                // back, and keep the cursor from passing it so it is read
+                // again (the part's arrival, or the grace running out,
+                // releases it).
+                self.hold(user.row_ms);
                 continue;
             }
             let metrics = (!texts.is_empty()).then(|| content_metrics::measure(&texts.join("\n")));
             self.prompt(&user, metrics);
         }
 
-        let sql = format!(
+        let select = format!(
             "SELECT session_id, {call}, {tool}, {status}, {start}, {end}, time_created, time_updated, {exits}
-             FROM part WHERE time_updated >= ?1 AND {ty} = 'tool' ORDER BY time_updated, id",
+             FROM part",
             call = jx("data", "$.callID"),
             tool = jx("data", "$.tool"),
             status = jx("data", "$.state.status"),
             start = jx("data", "$.state.time.start"),
             end = jx("data", "$.state.time.end"),
             exits = exit_columns("data", "$.state.metadata"),
-            ty = jx("data", "$.type"),
         );
-        let tools = collect(self.conn, &sql, cursor, tool_row)?;
-        for tool in tools {
-            self.bump(tool.updated_ms);
-            self.tool(tool);
-        }
-        Ok(())
+        let filter = format!("{} = 'tool' AND ", jx("data", "$.type"));
+        paged(
+            conn,
+            &Table {
+                select: &select,
+                filter: &filter,
+                pk: "id",
+            },
+            lower,
+            tool_row,
+            |tool| tool.updated_ms,
+            |tool| {
+                self.bump(tool.updated_ms);
+                self.tool(tool);
+                Ok(())
+            },
+        )
     }
 
     /// A V1 user message's text parts, decoded from the JSON quotes
@@ -687,93 +828,124 @@ impl Reader<'_> {
 
     // ---- V2 ----
 
-    fn read_v2(&mut self, cursor: i64) -> rusqlite::Result<()> {
-        let sql = format!(
-            "SELECT id, directory, parent_id, {}, {}, time_created, time_updated
-             FROM session_v2 WHERE time_updated >= ?1 ORDER BY time_updated, id",
+    fn read_v2(&mut self, lower: i64) -> rusqlite::Result<()> {
+        let conn = self.conn;
+        let select = format!(
+            "SELECT id, directory, parent_id, {}, {}, time_created, time_updated FROM session_v2",
             jx("model", "$.id"),
             jx("model", "$.providerID")
         );
-        let rows = collect(self.conn, &sql, cursor, |row| {
-            let id: String = row.get(0)?;
-            let info = SessionInfo {
-                cwd: opt_str(row, 1),
-                parent: opt_str(row, 2),
-                model: opt_str(row, 3),
-                provider: opt_str(row, 4),
-            };
-            Ok((id, info, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?))
-        })?;
-        for (id, info, created, updated) in rows {
-            self.bump(updated);
-            self.sessions.insert(id.clone(), Some(info));
-            self.session_start(&id, created, updated);
-        }
+        paged(
+            conn,
+            &Table {
+                select: &select,
+                filter: "",
+                pk: "id",
+            },
+            lower,
+            |row| {
+                let id: String = row.get(0)?;
+                let info = SessionInfo {
+                    cwd: opt_str(row, 1),
+                    parent: opt_str(row, 2),
+                    model: opt_str(row, 3),
+                    provider: opt_str(row, 4),
+                };
+                Ok((id, info, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?))
+            },
+            |(_, _, _, updated)| *updated,
+            |(id, info, created, updated)| {
+                self.bump(updated);
+                self.sessions.insert(id.clone(), Some(info));
+                self.session_start(&id, created, updated);
+                Ok(())
+            },
+        )?;
 
-        let sql = format!(
+        let select = format!(
             "SELECT id, session_id, type, time_created, time_updated,
                     CASE WHEN type = 'user' THEN {text} END, {outcome}
-             FROM session_message WHERE time_updated >= ?1 ORDER BY time_updated, id",
+             FROM session_message",
             text = jx("data", "$.text"),
             outcome = jx("data", "$.outcome"),
         );
-        let messages = collect(self.conn, &sql, cursor, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                opt_str(row, 5),
-                opt_str(row, 6),
-            ))
-        })?;
-        for (id, session, kind, created, updated, text, outcome) in messages {
-            self.bump(updated);
-            match kind.as_str() {
-                "user" => {
-                    let metrics = text.as_deref().map(content_metrics::measure);
-                    let message = UserMessage {
-                        id,
-                        session,
-                        created_ms: created,
-                        row_ms: updated,
-                        model: None,
-                        provider: None,
-                    };
-                    self.prompt(&message, metrics);
-                }
-                "idle" => {
-                    let turn = match outcome.as_deref() {
-                        Some("succeeded") => Some(Turn::Completed),
-                        Some("interrupted") => Some(Turn::Aborted),
-                        Some("failed") => Some(Turn::Failed),
-                        _ => None,
-                    };
-                    if let Some(turn) = turn {
-                        self.turn(&session, &id, turn, created, updated);
+        paged(
+            conn,
+            &Table {
+                select: &select,
+                filter: "",
+                pk: "id",
+            },
+            lower,
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    opt_str(row, 5),
+                    opt_str(row, 6),
+                ))
+            },
+            |message| message.4,
+            |(id, session, kind, created, updated, text, outcome)| {
+                self.bump(updated);
+                match kind.as_str() {
+                    "user" => {
+                        let metrics = text.as_deref().map(content_metrics::measure);
+                        let message = UserMessage {
+                            id,
+                            session,
+                            created_ms: created,
+                            row_ms: updated,
+                            model: None,
+                            provider: None,
+                        };
+                        self.prompt(&message, metrics);
                     }
+                    "idle" => {
+                        let turn = match outcome.as_deref() {
+                            Some("succeeded") => Some(Turn::Completed),
+                            Some("interrupted") => Some(Turn::Aborted),
+                            Some("failed") => Some(Turn::Failed),
+                            _ => None,
+                        };
+                        if let Some(turn) = turn {
+                            self.turn(&session, &id, turn, created, updated);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-        }
+                Ok(())
+            },
+        )?;
 
-        let sql = format!(
+        let select = format!(
             "SELECT session_id, call_id, {name}, {status}, {ran}, {completed}, time_created, time_updated, {exits}
-             FROM session_part WHERE time_updated >= ?1 AND type = 'tool'
-             ORDER BY time_updated, message_id, ordinal",
+             FROM session_part",
             name = jx("data", "$.name"),
             status = jx("data", "$.state.status"),
             ran = jx("data", "$.time.ran"),
             completed = jx("data", "$.time.completed"),
             exits = exit_columns("data", "$.state.metadata"),
         );
-        let tools = collect(self.conn, &sql, cursor, tool_row)?;
-        for tool in tools {
-            self.bump(tool.updated_ms);
-            self.tool(tool);
-        }
-        Ok(())
+        paged(
+            conn,
+            &Table {
+                select: &select,
+                filter: "type = 'tool' AND ",
+                pk: "message_id, ordinal",
+            },
+            lower,
+            tool_row,
+            |tool| tool.updated_ms,
+            |tool| {
+                self.bump(tool.updated_ms);
+                self.tool(tool);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -829,14 +1001,61 @@ fn tool_row(row: &Row<'_>) -> rusqlite::Result<ToolRow> {
     })
 }
 
-fn collect<T>(
+/// One table query: `select` (through `FROM <table>`), an optional extra
+/// `filter` (ending in `AND `) and the primary key to order ties by.
+struct Table<'a> {
+    select: &'a str,
+    filter: &'a str,
+    pk: &'a str,
+}
+
+/// Feeds `each` every row of `table` with `time_updated >= lower`, in
+/// `(time_updated, pk)` order, [`PAGE_ROWS`] at a time. A page never ends in
+/// the middle of one millisecond: the rows of its last millisecond are
+/// fetched whole, and the next page starts after it. Memory is one page
+/// (plus one millisecond's rows).
+fn paged<T>(
     conn: &Connection,
-    sql: &str,
-    cursor: i64,
-    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-) -> rusqlite::Result<Vec<T>> {
-    let mut stmt = conn.prepare(sql)?;
-    stmt.query_map(params![cursor], map)?.collect()
+    table: &Table<'_>,
+    lower: i64,
+    map: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+    updated: impl Fn(&T) -> i64,
+    mut each: impl FnMut(T) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let page_sql = format!(
+        "{} WHERE {}time_updated >= ?1 ORDER BY time_updated, {} LIMIT ?2",
+        table.select, table.filter, table.pk
+    );
+    let exact_sql = format!(
+        "{} WHERE {}time_updated = ?1 ORDER BY {}",
+        table.select, table.filter, table.pk
+    );
+    let limit = i64::try_from(PAGE_ROWS).unwrap_or(i64::MAX);
+    let mut lower = lower;
+    loop {
+        let mut rows: Vec<T> = conn
+            .prepare(&page_sql)?
+            .query_map(params![lower, limit], |row| map(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.len() < PAGE_ROWS {
+            return rows.into_iter().try_for_each(each);
+        }
+        let boundary = updated(rows.last().expect("a full page"));
+        while rows.last().is_some_and(|row| updated(row) == boundary) {
+            rows.pop();
+        }
+        for row in rows {
+            each(row)?;
+        }
+        let same: Vec<T> = conn
+            .prepare(&exact_sql)?
+            .query_map(params![boundary], |row| map(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        for row in same {
+            each(row)?;
+        }
+        lower = boundary + 1;
+    }
 }
 
 /// `opencode run` 1.x stores its message wrapped in JSON quotes

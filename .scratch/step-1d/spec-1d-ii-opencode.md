@@ -225,10 +225,22 @@ store the same turn twice when the plugin was also live. A stopped daemon must n
   migrates, checkpoints or holds a long transaction, and never touches any other OpenCode file.
 - **Two table sets with independent cursors.** On each query it reads `sqlite_master` for the V1 set
   (`session`/`message`/`part`) and the V2 set (`session_v2`/`session_message`/`session_part`). Each set present gets
-  its own cursor. The **first time a set is seen, its cursor is initialised to that set's own `max(time_updated)`** and
-  nothing from that set is read, so V1 history on first start and V2's migrated history on a live V1→V2 migration
-  are never backfilled. Rows are read with `time_updated >= cursor` and absorbed by deterministic ids. The cursor is
-  persisted per batch through the single writer (new migration; shipped migrations are never edited).
+  its own cursor. Cursor rules:
+  - **Seed at start.** When the poller starts and the DB exists, every set without a stored cursor is seeded at once
+    (one read of `max(time_updated)`, no liveness gate): cursor = max + 1, or the poller's start time if the set is
+    empty. The first session after install is therefore read; only rows already there are history.
+  - **Later appearance.** A DB created after the daemon started: a set first seen later starts at the poller's start
+    time and is read from there. Only a set appearing in a DB where another set was already seeded (the V1 to V2
+    migration) is first seen at `max(max(time_updated) + 1, now)` and nothing of it is read, so migrated history is
+    never backfilled.
+  - **Lookback.** Reads use `time_updated >= cursor - 3 s` (never below the set's seed point); ids already handed over
+    are remembered for that window and dropped before the Router, so a row committed late with a slightly older
+    timestamp is still read once. A V1 user message with no text part yet is held (cursor kept at or before it) until
+    its text lands or it is older than the grace period, then emitted with null metrics.
+  - **Paging.** Each table is read in pages of 512 rows ordered by `(time_updated, key)`; a page never ends inside one
+    millisecond. Memory is bounded by a page.
+  - A wake answered from a fresh "not running" scan schedules one trailing rescan when the answer expires.
+  The cursor is persisted per batch through the single writer (new migration; shipped migrations are never edited).
 - **Mapping** (`attribution_source: harness_db_poll`, `timestamp_ms` = the row's own time):
 
   | Row | Traction Event |
