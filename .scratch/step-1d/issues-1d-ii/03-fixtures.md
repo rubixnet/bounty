@@ -27,3 +27,10 @@ script"; notes D29.
   (if not, implement the D18 fallback in the installer and plugin package and note it), the V2 server process name(s),
   and any captured JSON shape that differs from the spec's tables.
 - [ ] Assert from the captures that `/stop-track` stored no user message and made no model call on either major.
+- [ ] **V2 command collision (found after the grill).** V2 also loads markdown commands from `command/` into the same
+  name-keyed command map as plugin commands (`core/src/config/plugin/command.ts` on `dev`), so the installer's
+  `stop-track.md` / `resume-track.md` and the plugin's V2 `/stop-track` / `/resume-track` collide. On 2.4.3, prove from
+  the capture that `/stop-track` runs the plugin's command (a `pause` post, no model call, no stored user message). If
+  the markdown command wins instead, implement the fallback: the installer writes the command files only when
+  `opencode --version` reports major 1 (and removes Traction-marked ones otherwise), and the V2 plugin's commands still
+  register; record the outcome in `notes.md` and the spec's Further Notes.
