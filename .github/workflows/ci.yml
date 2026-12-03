@@ -56,6 +56,33 @@ jobs:
           cargo test -p traction-daemon --test presence -- --nocapture macos_injection | tee presence-skip.log
           grep 'SKIPPED (macOS injection)' presence-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # Step 1d-ii: the zero-dependency OpenCode plugin (V1 + V2 in one file),
+  # tested with Node's built-in runner against a real loopback HTTP server.
+  opencode-plugin:
+    name: OpenCode plugin (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: packages/opencode-plugin
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Test
+        run: pnpm test
+      - name: Typecheck
+        run: pnpm typecheck
+
   # Step 4 deviation 1 (docs/adr/0006): the Postgres-backed `traction-server`
   # tests run on Linux only, against a real Postgres 17 service container.
   # TRACTION_REQUIRE_DB=1 turns a missing database into a failure, so these
