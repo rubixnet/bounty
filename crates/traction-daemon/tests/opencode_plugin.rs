@@ -65,7 +65,7 @@ fn send(daemon: &TestDaemon, payload: &Value) {
 fn replay_into(daemon: &TestDaemon, posts: &[Value]) {
     for payload in posts {
         // Distinct receive times, so storage order (by time) is post order.
-        std::thread::sleep(Duration::from_millis(3));
+        std::thread::sleep(Duration::from_millis(15));
         match payload["kind"].as_str().unwrap() {
             "pause" => assert_eq!(post(daemon, payload).body, r#"{"paused":true}"#),
             "resume" => assert_eq!(post(daemon, payload).body, r#"{"resumed":true}"#),
@@ -391,7 +391,7 @@ fn local_providers_parents_exit_codes_and_identifiers_follow_the_rules() {
         plugin_post("permission", "tools", cwd, json!({})),
     ];
     for payload in &posts {
-        std::thread::sleep(Duration::from_millis(3));
+        std::thread::sleep(Duration::from_millis(15));
         send(&daemon, payload);
     }
     let db = daemon.shutdown_and_open_db();
@@ -655,6 +655,7 @@ fn an_edit_in_a_tool_window_is_attributed_and_one_after_turn_end_is_manual_work(
         .as_str()
         .unwrap()
         .to_owned();
+    // No readiness helper exists in tests/common: let the new watch settle, as tests/attribution.rs does.
     std::thread::sleep(Duration::from_millis(500));
 
     send(
@@ -706,4 +707,75 @@ fn an_edit_in_a_tool_window_is_attributed_and_one_after_turn_end_is_manual_work(
     assert_eq!(rows[1].harness_id, None, "{:?}", rows[1]);
     assert_eq!(rows[1].session_id, None);
     assert_eq!(rows[1].network_class, "manual");
+}
+
+#[test]
+fn a_local_model_session_keeps_local_model_on_its_tool_window_edits() {
+    let daemon = TestDaemon::start_with(fast_watcher);
+    let root = fixtures::folder(&daemon.home().join("local"), &[]);
+    let response = daemon.caller().register_project(&root);
+    assert_eq!(response.status, 200, "{}", response.body);
+    // No readiness helper exists in tests/common: let the new watch settle, as tests/attribution.rs does.
+    std::thread::sleep(Duration::from_millis(500));
+    let prompt = json!({"prompt": "go", "message_id": "m", "provider_id": "ollama", "major": 1});
+    send(&daemon, &plugin_post("prompt", "oc", &root, prompt));
+    send(
+        &daemon,
+        &plugin_post(
+            "tool_pre",
+            "oc",
+            &root,
+            json!({"call_id": "c", "tool": "write"}),
+        ),
+    );
+    fs::write(root.join("a.txt"), "by the local model").unwrap();
+    send(
+        &daemon,
+        &plugin_post(
+            "tool_post",
+            "oc",
+            &root,
+            json!({"call_id": "c", "tool": "write"}),
+        ),
+    );
+    let rows = mutations_after(&daemon, 1);
+    assert_eq!(rows[0].session_id.as_deref(), Some("oc"), "{:?}", rows[0]);
+    assert_eq!(rows[0].network_class, "local_model");
+}
+
+#[test]
+fn a_bad_cwd_or_major_never_loses_a_pause_or_resume() {
+    let mut daemon = TestDaemon::start();
+    let repo = fixtures::repo(&daemon.home().join("repo"), None);
+    for (kind, reply) in [
+        ("pause", r#"{"paused":true}"#),
+        ("resume", r#"{"resumed":true}"#),
+    ] {
+        for extra in [
+            json!({"cwd": "relative/path"}),
+            json!({"cwd": "x".repeat(5000)}),
+            json!({"major": "two"}),
+            json!({"major": {"a": 1}, "cwd": null}),
+        ] {
+            let mut payload = plugin_post(kind, "s", &repo, extra);
+            if payload["cwd"].is_null() {
+                payload.as_object_mut().unwrap().remove("cwd");
+            }
+            let response = post(&daemon, &payload);
+            assert_eq!(
+                (response.status, response.body.as_str()),
+                (200, reply),
+                "{payload}"
+            );
+        }
+    }
+    let db = daemon.shutdown_and_open_db();
+    let spans: i64 = db
+        .query_row(
+            "SELECT count(*) FROM session_pause WHERE harness_id = 'opencode' AND session_id = 's'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(spans, 1);
 }

@@ -102,8 +102,8 @@ fn lenient_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
 
 #[derive(Deserialize)]
 struct Payload {
-    #[serde(default)]
-    major: Option<u8>,
+    #[serde(default, deserialize_with = "lenient_integer")]
+    major: Option<i64>,
     kind: String,
     #[serde(default)]
     session_id: Option<String>,
@@ -183,7 +183,10 @@ fn map_payload(payload: Payload, received_ms: u64, symbols: &SymbolIndexes) -> P
             (Some(1), Some(unquoted)) => unquoted,
             _ => prompt.metrics,
         });
-    let cwd = payload.cwd;
+    // A pause is keyed by the session alone: a bad `cwd` must not lose it.
+    let cwd = payload
+        .cwd
+        .filter(|_| matches!(mapping, Mapping::Event(..)));
     let repo_symbol_hits = prompt
         .as_ref()
         .and_then(|m| symbols.hits_at(cwd.as_deref(), &m.candidates));
