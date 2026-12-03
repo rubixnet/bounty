@@ -82,6 +82,14 @@ _Avoid_: Unattributed edit, human edit, hand-written code
 A span during which one Harness session is not tracked, opened by the user typing exactly `/stop-track` in that session and closed by `/resume-track`. Its events are not stored but still feed the Attribution Windows, so a `FILE_MUTATION` it claims is dropped instead of counted as Manual Work. Per session, kept across daemon restarts.
 _Avoid_: Stop tracking (ambiguous with stopping the daemon), mute, tray Pause (that one is device-wide, Step 1e)
 
+**Live coverage**:
+The rule that gives a session exactly one set of events when a live source (Claude Code hooks, the OpenCode plugin) and a tailed source (the Claude transcript, the OpenCode DB poller) both report it: a tailed record inside a span the live source delivered is dropped, and one outside it (a daemon-down gap, a session whose live source never authenticated) fills the gap. Replaces "Hook coverage".
+_Avoid_: Hook coverage, dedupe window
+
+**DB poller**:
+The daemon's read-only reader of OpenCode's own SQLite database (`mode=ro`, one cursor per table set), awake only while an `opencode` process runs. It is OpenCode's tailed source, the counterpart of the plugin.
+_Avoid_: Fallback poller, DB sync, scraper
+
 **Linked Repo**:
 The hosted GitHub repository a user has attached to a Project from the website.
 _Avoid_: Remote, origin, connected repo

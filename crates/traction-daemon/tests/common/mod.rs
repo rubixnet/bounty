@@ -16,7 +16,9 @@
 
 pub mod chain;
 pub mod fixtures;
+pub mod harness_data;
 pub mod http_server;
+pub mod opencode;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};

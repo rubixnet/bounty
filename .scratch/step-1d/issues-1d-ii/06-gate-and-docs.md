@@ -6,15 +6,15 @@ steps docs that define OpenCode's wire behaviour. See spec "Docs" and Testing "G
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A gate integration test runs Claude hook + transcript fixtures, Codex rollout fixtures, and OpenCode plugin
+- [x] A gate integration test runs Claude hook + transcript fixtures, Codex rollout fixtures, and OpenCode plugin
   posts + DB fixtures through one in-process daemon concurrently; asserts unique `event_id`s, expected per-Harness
   event counts, and zero raw prompt/tool text across all SQLite tables and the daemon log.
-- [ ] `docs/protocol.md`: "OpenCode mapping" subsection (payload allowlist, V1/V2 plugin and poller tables, versions
+- [x] `docs/protocol.md`: "OpenCode mapping" subsection (payload allowlist, V1/V2 plugin and poller tables, versions
   checked: 1.19.6 = anomalyco/opencode `v1.19.6`, 2.4.3 = `dev` @a092283, pause behaviour and spike result, DB path
   and liveness rules, channel-DB and local-provider gaps).
-- [ ] `docs/steps.md` OpenCode bullet updated; the three skipped hooks (`permission.ask`,
+- [x] `docs/steps.md` OpenCode bullet updated; the three skipped hooks (`permission.ask`,
   `experimental.chat.messages.transform`, `experimental.text.complete`) recorded as a deviation. Exit Gate boxes are
   NOT ticked (they await the 3-OS CI run and human sign-off).
-- [ ] Spec status set to `ready-for-human`. fmt/clippy/test and pnpm test/typecheck green.
+- [x] Spec status set to `ready-for-human`. fmt/clippy/test and pnpm test/typecheck green.

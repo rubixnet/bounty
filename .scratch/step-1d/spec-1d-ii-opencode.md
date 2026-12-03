@@ -1,6 +1,6 @@
 # Step 1d-ii: OpenCode Adapter (V1/V2 plugin + read-only DB poller + unified live coverage)
 
-Status: ready-for-agent
+Status: ready-for-human
 
 Source: `.scratch/step-1d/notes.md` (facts "1d-ii grill", decisions D7, D8, D9, D10, D17, D20–D30; D18 and D19 are
 superseded by D20 and D25), `docs/roadmap.md` (Step 1d), `docs/steps.md` (Step 1, Build item 4 "OpenCode" and the
