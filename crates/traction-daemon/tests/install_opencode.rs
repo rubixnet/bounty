@@ -417,3 +417,119 @@ fn the_default_config_dir_follows_xdg_config_home() {
             .exists()
     );
 }
+
+#[test]
+fn a_user_plugin_mentioning_the_marker_later_is_refused() {
+    let setup = Setup::new();
+    let path = setup.config_dir().join("plugins").join("traction.ts");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mine = format!("export default {{}}\n// see {PLUGIN_MARKER}\n");
+    fs::write(&path, &mine).unwrap();
+
+    let output = setup.install();
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("not written by Traction"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+}
+
+#[test]
+fn a_command_file_with_the_marker_only_in_its_body_is_refused() {
+    let setup = Setup::new();
+    let path = setup.config_dir().join("command").join("stop-track.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mine = "---\ndescription: mine\n---\n# traction: managed by `traction-daemon install opencode`; rerunning it rewrites this file\n";
+    fs::write(&path, mine).unwrap();
+
+    assert!(!setup.install().status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+}
+
+#[test]
+fn flags_of_the_other_harness_get_a_specific_error() {
+    let setup = Setup::new();
+    for (harness, flag, only) in [
+        ("opencode", "--settings", "claude-code"),
+        ("opencode", "--claude-program", "claude-code"),
+        ("claude-code", "--config-dir", "opencode"),
+        ("claude-code", "--opencode-program", "opencode"),
+    ] {
+        let mut command = Command::new(BIN);
+        command
+            .args(["install", harness, flag, "x"])
+            .env("HOME", setup.home())
+            .env("USERPROFILE", setup.home())
+            .env("XDG_CONFIG_HOME", setup.home().join(".config"));
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(
+            stderr(&output).contains(&format!("`{flag}` is only for `install {only}`")),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn the_missing_opencode_warning_names_the_program_flag() {
+    let setup = Setup::new();
+    let output = setup
+        .command()
+        .arg("--opencode-program")
+        .arg(setup.dir.path().join("no-opencode"))
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&output).contains("--opencode-program <path>"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_huge_opencode_json_skips_the_scan_with_a_warning() {
+    let setup = Setup::new();
+    fs::create_dir_all(setup.config_dir()).unwrap();
+    let mut text = String::from("{\"plugin\": [\"traction\"], \"pad\": \"");
+    text.push_str(&"x".repeat(300 * 1024));
+    text.push_str("\"}");
+    fs::write(setup.config_dir().join("opencode.json"), text).unwrap();
+
+    let output = setup.install_ok();
+
+    assert!(
+        stderr(&output).contains("skipped the duplicate-registration check"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn malformed_opencode_json_never_panics_or_stops_the_install() {
+    let cases: [&[u8]; 4] = [
+        b"{\"plugin\": [\"a\", ",
+        b"{\"plugin\": [\"a\\",
+        b"{\"plugin\": [\"a\\\"",
+        b"{\"plugin\": [\"\xff\xfe traction \xff\"]}",
+    ];
+    for (i, bytes) in cases.iter().enumerate() {
+        let setup = Setup::new();
+        fs::create_dir_all(setup.config_dir()).unwrap();
+        fs::write(setup.config_dir().join("opencode.json"), bytes).unwrap();
+
+        let output = setup.install();
+
+        assert!(output.status.success(), "case {i}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("panicked"), "case {i}");
+    }
+}
+
+#[test]
+fn only_script_files_in_the_plugin_dirs_are_scanned() {
+    let setup = Setup::new();
+    let notes = setup.config_dir().join("plugins").join("notes.md");
+    fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    fs::write(&notes, format!("// {PLUGIN_MARKER}\n")).unwrap();
+
+    assert!(stderr(&setup.install_ok()).is_empty());
+}

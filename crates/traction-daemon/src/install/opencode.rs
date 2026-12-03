@@ -17,7 +17,7 @@
 //! user must export `TRACTION_PORT` themselves.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use std::fmt;
@@ -38,6 +38,10 @@ const PLUGIN_MARKER: &str = "traction-opencode-plugin: managed by traction-daemo
 /// The marker inside the command files' front matter.
 const COMMAND_MARKER: &str =
     "# traction: managed by `traction-daemon install opencode`; rerunning it rewrites this file";
+/// How much of a file is read to find its marker.
+const MARKER_BYTES: usize = 4096;
+/// The largest `opencode.json(c)` scanned for a duplicate registration.
+const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const PLUGIN_FILE: &str = "traction.ts";
 /// The OpenCode majors the plugin supports.
 const SUPPORTED_MAJORS: [u32; 2] = [1, 2];
@@ -93,17 +97,21 @@ impl OpenCodeInstall {
             .ok_or_else(|| InstallError::TokenFileWithoutFolder(self.token_file.clone()))?;
 
         let plugin_path = self.plugins_dir().join(PLUGIN_FILE);
-        let mut files = vec![(plugin_path.clone(), PLUGIN_SOURCE.to_owned(), PLUGIN_MARKER)];
+        let mut files = vec![(
+            plugin_path.clone(),
+            PLUGIN_SOURCE.to_owned(),
+            Marker::Plugin,
+        )];
         for command in Command::ALL {
             files.push((
                 self.config_dir.join("command").join(command.file_name),
                 command_file(command),
-                COMMAND_MARKER,
+                Marker::Command,
             ));
         }
         // Checked for all files before the first write.
         for (path, _, marker) in &files {
-            if is_foreign(path, marker).map_err(|error| InstallError::Write {
+            if is_foreign(path, *marker).map_err(|error| InstallError::Write {
                 path: path.clone(),
                 error,
             })? {
@@ -119,8 +127,8 @@ impl OpenCodeInstall {
                  installing anyway"
             )),
             None => warnings.push(
-                "could not check the OpenCode version (is `opencode` on PATH?); \
-                 installing anyway"
+                "could not check the OpenCode version (is `opencode` on PATH?); installing anyway. Install it, or pass \
+                 `--opencode-program <path>` (on Windows, the path to `opencode.cmd`)"
                     .to_owned(),
             ),
         }
@@ -170,13 +178,22 @@ impl OpenCodeInstall {
         let mut found = Vec::new();
         for name in ["opencode.json", "opencode.jsonc"] {
             let path = self.config_dir.join(name);
-            if let Ok(text) = fs::read_to_string(&path)
-                && registration_mentions_traction(&text)
-            {
-                found.push(format!(
-                    "{} registers a Traction plugin of its own; OpenCode may load it twice",
-                    path.display()
-                ));
+            match read_prefix(&path, MAX_CONFIG_BYTES) {
+                Ok((bytes, true)) if bytes.len() > MAX_CONFIG_BYTES => found.push(format!(
+                    "{} is larger than {} KiB; skipped the duplicate-registration check for it",
+                    path.display(),
+                    MAX_CONFIG_BYTES / 1024
+                )),
+                Ok((bytes, _)) => {
+                    if registration_mentions_traction(&String::from_utf8_lossy(&bytes)) {
+                        found.push(format!(
+                            "{} registers a Traction plugin of its own; \
+                             OpenCode may load it twice",
+                            path.display()
+                        ));
+                    }
+                }
+                Err(_) => {}
             }
         }
         for dir in ["plugin", "plugins"] {
@@ -185,10 +202,15 @@ impl OpenCodeInstall {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path == ours || !path.is_file() {
+                let is_script = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "ts" || ext == "js");
+                if path == ours || !is_script || !path.is_file() {
                     continue;
                 }
-                if fs::read_to_string(&path).is_ok_and(|text| text.contains(PLUGIN_MARKER)) {
+                let head = read_prefix(&path, MARKER_BYTES).map(|(bytes, _)| bytes);
+                if head.is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(PLUGIN_MARKER)) {
                     found.push(format!(
                         "{} is another Traction plugin file; OpenCode may load it twice",
                         path.display()
@@ -253,15 +275,59 @@ fn command_file(command: Command) -> String {
     )
 }
 
-/// Whether `path` exists and does not carry `marker` (non-UTF-8 counts as
-/// foreign).
-fn is_foreign(path: &Path, marker: &str) -> io::Result<bool> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(!text.contains(marker)),
+/// Which marker a Traction-written file carries.
+#[derive(Clone, Copy)]
+enum Marker {
+    /// On the first line of the plugin file.
+    Plugin,
+    /// A line inside the front matter of a command file.
+    Command,
+}
+
+impl Marker {
+    fn present_in(self, head: &str) -> bool {
+        match self {
+            Self::Plugin => head
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains(PLUGIN_MARKER)),
+            Self::Command => {
+                let mut lines = head.lines();
+                lines.next().is_some_and(|l| l.trim_end() == "---")
+                    && lines
+                        .take_while(|l| l.trim_end() != "---")
+                        .any(|l| l.trim_end() == COMMAND_MARKER)
+            }
+        }
+    }
+}
+
+/// Whether `path` exists and does not carry its marker (non-UTF-8 counts as
+/// foreign). Only the first [`MARKER_BYTES`] are read.
+fn is_foreign(path: &Path, marker: Marker) -> io::Result<bool> {
+    match read_prefix(path, MARKER_BYTES) {
+        Ok((bytes, _)) => Ok(match std::str::from_utf8(&bytes) {
+            Ok(text) => !marker.present_in(text),
+            // A cut inside a multi-byte character is still fine: lossy.
+            Err(_) => !marker.present_in(&String::from_utf8_lossy(&bytes)),
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(true),
         Err(e) => Err(e),
     }
+}
+
+/// Up to `max` bytes of `path`, and whether the file held more than `max`
+/// (in which case `max + 1` bytes are returned).
+fn read_prefix(path: &Path, max: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let more = bytes.len() > max;
+    if more && max == MARKER_BYTES {
+        bytes.truncate(max);
+    }
+    Ok((bytes, more))
 }
 
 /// Whether a `"plugin"` or `"plugins"` value in this JSON(C) text mentions

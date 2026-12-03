@@ -217,6 +217,12 @@ fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
                         .ok_or("--windows-env-key needs an HKCU subkey")?,
                 );
             }
+            (Some(flag @ ("--settings" | "--claude-program")), Harness::OpenCode) => {
+                return Err(format!("`{flag}` is only for `install claude-code`"));
+            }
+            (Some(flag @ ("--config-dir" | "--opencode-program")), Harness::ClaudeCode) => {
+                return Err(format!("`{flag}` is only for `install opencode`"));
+            }
             _ => return Err(INSTALL_USAGE.to_owned()),
         }
     }
