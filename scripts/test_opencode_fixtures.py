@@ -254,5 +254,84 @@ class Preflight(unittest.TestCase):
         self.assert_fails("not-logged-in", "--npm", sys.executable)
 
 
+def load_script():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("opencode_fixtures_under_test", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class SandboxCleanup(unittest.TestCase):
+    """A failure while building a sandbox must leave no temp dir and no auth.json copy behind."""
+
+    def setUp(self):
+        self.mod = load_script()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.scratch = self.dir / "scratch"
+        self.scratch.mkdir()
+        self.auth = self.dir / "fake-auth.json"  # never the real login
+        self.auth.write_text('{"fake": true}')
+        self.old_tempdir = tempfile.tempdir
+        tempfile.tempdir = str(self.scratch)
+
+    def tearDown(self):
+        tempfile.tempdir = self.old_tempdir
+        self.tmp.cleanup()
+
+    def capture(self):
+        return type("C", (), {"port": 1})()
+
+    def test_failing_install_leaves_nothing(self):
+        with self.assertRaises(Exception):
+            self.mod.Sandbox(self.auth, self.dir / "no-daemon", self.dir / "no-opencode", self.capture())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_failure_after_the_auth_copy_removes_the_copy(self):
+        real_copy = self.mod.shutil.copyfile
+        seen = []
+
+        def copy_then_fail(src, dst, *a, **k):
+            real_copy(src, dst, *a, **k)
+            seen.append(Path(dst))
+            raise OSError("forced")
+
+        daemon = self.dir / "daemon"
+        daemon.write_text("#!/bin/sh\nexit 0\n")
+        daemon.chmod(0o755)
+        self.mod.shutil.copyfile = copy_then_fail
+        try:
+            with self.assertRaises(OSError):
+                self.mod.Sandbox(self.auth, daemon, self.dir / "opencode", self.capture())
+        finally:
+            self.mod.shutil.copyfile = real_copy
+        self.assertEqual(len(seen), 1, "the auth copy happened")
+        self.assertFalse(seen[0].exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "uses sleep")
+    def test_run_bounded_kills_the_process_group_on_an_exception(self):
+        def boom(proc, sample):
+            raise KeyboardInterrupt
+
+        started = []
+        real = self.mod.popen_group
+
+        def spy(*a, **k):
+            p = real(*a, **k)
+            started.append(p)
+            return p
+
+        self.mod.popen_group = spy
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.mod.run_bounded(["sleep", "60"], 30, dict(os.environ), self.dir, on_tick=boom)
+        finally:
+            self.mod.popen_group = real
+        self.assertIsNotNone(started[0].poll())
+
+
 if __name__ == "__main__":
     unittest.main()

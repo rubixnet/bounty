@@ -167,7 +167,11 @@ impl OpenCodeInstall {
                         path.display()
                     ));
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(error) => warnings.push(format!(
+                    "could not read {} to see whether Traction wrote it ({error}); left it alone",
+                    path.display()
+                )),
             }
         }
         let mut installed = Vec::new();

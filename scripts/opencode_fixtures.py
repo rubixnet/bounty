@@ -454,7 +454,7 @@ class ProcessWatch:
 
     def sample(self, root_pid):
         table = process_table()
-        tree = {root_pid}
+        tree = {root_pid} if root_pid is not None else set()
         changed = True
         while changed:
             changed = False
@@ -478,29 +478,57 @@ class ProcessWatch:
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
                     pass
-        time.sleep(0.5)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            table = process_table()
+            if not any(pid in table and "opencode" in table[pid][1].lower() for pid in self.strays):
+                break
+            time.sleep(0.25)
+        else:
+            for pid in self.strays:
+                try:
+                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    pass
         return sorted(set(self.strays.values()))
 
 
 def run_bounded(argv, timeout, env, cwd, on_tick=None):
-    """Runs argv; on_tick(proc) is called every 0.25 s. Returns (code, output, timed_out)."""
+    """Runs argv; on_tick(proc, sample) is called every 0.25 s. Returns (code, output, timed_out).
+
+    The child's process group is always killed on the way out (Ctrl-C, SIGTERM, any exception).
+    """
     out_f = tempfile.TemporaryFile()
     proc = popen_group(argv, stdin=subprocess.DEVNULL, stdout=out_f, stderr=subprocess.STDOUT, env=env, cwd=cwd)
-    deadline = time.monotonic() + timeout
     timed_out = False
-    last_sample = 0.0
-    while proc.poll() is None:
-        if time.monotonic() > deadline:
-            timed_out = True
-            kill_tree(proc)
-            break
-        if on_tick:
-            on_tick(proc, time.monotonic() - last_sample >= 1.0)
-            if time.monotonic() - last_sample >= 1.0:
-                last_sample = time.monotonic()
-        time.sleep(0.25)
+    try:
+        deadline = time.monotonic() + timeout
+        last_sample = 0.0
+        while proc.poll() is None:
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            if on_tick:
+                sample = time.monotonic() - last_sample >= 1.0
+                on_tick(proc, sample)
+                if sample:
+                    last_sample = time.monotonic()
+            time.sleep(0.25)
+    finally:
+        kill_tree(proc)
     out_f.seek(0)
     return proc.returncode, out_f.read().decode("utf-8", "replace"), timed_out
+
+
+def install_sigterm_as_interrupt():
+    """SIGTERM raises KeyboardInterrupt so the `finally` cleanups (child kill, sandbox removal) run."""
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError):
+        pass
 
 
 # ---------------------------------------------------------------- capture server
@@ -575,57 +603,86 @@ def make_repo(repo: Path, env):
         subprocess.run(git + args, cwd=repo, env=env, check=True, capture_output=True)
 
 
+def windows_env_key():
+    return "Software\\TractionFixture-" + os.urandom(6).hex()
+
+
+def delete_windows_env_key(key):
+    """Removes the scratch HKCU key the installer was pointed at (Windows only; never the real Environment)."""
+    if os.name != "nt" or not key.startswith("Software\\TractionFixture-"):
+        return
+    try:
+        import winreg
+
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+    except OSError:
+        pass
+
+
 class Sandbox:
-    """Temp HOME + XDG dirs + OPENCODE_DB + git repo, the plugin installed, and a capture server."""
+    """Temp HOME + XDG dirs + OPENCODE_DB + git repo, the plugin installed, and a capture server.
+
+    Any failure while building it removes everything again (including a copied auth.json); the login is
+    copied in last.
+    """
 
     def __init__(self, auth_src: Path, daemon: Path, opencode_for_install: Path, capture: Capture):
         self.root = Path(tempfile.mkdtemp(prefix="traction-opencode-"))
-        self.home = self.root / "home"
-        self.repo = self.root / "repo"
-        self.db = self.root / "opencode.db"
-        self.capture = capture
-        for sub in (".config", ".local/share/opencode", ".local/state", ".cache", "tmp"):
-            (self.home / sub).mkdir(parents=True)
-        shutil.copyfile(auth_src, self.home / ".local/share/opencode/auth.json")
-        keep = ["PATH", "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "TERM", "LANG"]
-        self.env = {k: os.environ[k] for k in keep if k in os.environ}
-        self.env.update(
-            {
-                "HOME": str(self.home),
-                "USERPROFILE": str(self.home),
-                "XDG_CONFIG_HOME": str(self.home / ".config"),
-                "XDG_DATA_HOME": str(self.home / ".local/share"),
-                "XDG_STATE_HOME": str(self.home / ".local/state"),
-                "XDG_CACHE_HOME": str(self.home / ".cache"),
-                "TMPDIR": str(self.home / "tmp"),
-                "OPENCODE_DB": str(self.db),
-                "TRACTION_TOKEN": DUMMY_TOKEN,
-                "TRACTION_PORT": str(capture.port),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "NO_COLOR": "1",
-            }
-        )
-        make_repo(self.repo, self.env)
-        self.config_dir = self.home / ".config" / "opencode"
-        self.install_plugin(daemon, opencode_for_install)
+        self.env_key = windows_env_key() if os.name == "nt" else None
+        try:
+            self.home = self.root / "home"
+            self.repo = self.root / "repo"
+            self.db = self.root / "opencode.db"
+            self.capture = capture
+            for sub in (".config", ".local/share/opencode", ".local/state", ".cache", "tmp"):
+                (self.home / sub).mkdir(parents=True)
+            keep = ["PATH", "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "TERM", "LANG"]
+            self.env = {k: os.environ[k] for k in keep if k in os.environ}
+            self.env.update(
+                {
+                    "HOME": str(self.home),
+                    "USERPROFILE": str(self.home),
+                    "XDG_CONFIG_HOME": str(self.home / ".config"),
+                    "XDG_DATA_HOME": str(self.home / ".local/share"),
+                    "XDG_STATE_HOME": str(self.home / ".local/state"),
+                    "XDG_CACHE_HOME": str(self.home / ".cache"),
+                    "TMPDIR": str(self.home / "tmp"),
+                    "TEMP": str(self.home / "tmp"),
+                    "TMP": str(self.home / "tmp"),
+                    "OPENCODE_DB": str(self.db),
+                    "TRACTION_TOKEN": DUMMY_TOKEN,
+                    "TRACTION_PORT": str(capture.port),
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "NO_COLOR": "1",
+                }
+            )
+            make_repo(self.repo, self.env)
+            self.config_dir = self.home / ".config" / "opencode"
+            self.install_plugin(daemon, opencode_for_install)
+            shutil.copyfile(auth_src, self.home / ".local/share/opencode/auth.json")
+        except BaseException:
+            self.close()
+            raise
 
     def install_plugin(self, daemon: Path, opencode_program: Path):
-        r = subprocess.run(
-            [str(daemon), "install", "opencode", "--config-dir", str(self.config_dir),
-             "--opencode-program", str(opencode_program), "--profile", str(self.root / "profile")],
-            env=self.env, capture_output=True, text=True, timeout=60,
-        )
+        argv = [str(daemon), "install", "opencode", "--config-dir", str(self.config_dir),
+                "--opencode-program", str(opencode_program), "--profile", str(self.root / "profile")]
+        if self.env_key:
+            argv += ["--windows-env-key", self.env_key]
+        r = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise RuntimeError(f"install opencode failed: {r.stderr.strip()[-300:]}")
         self.install_output = r.stdout + r.stderr
 
     def close(self):
-        # auth.json lives inside the sandbox; remove it first, then the whole tree.
+        # auth.json lives inside the sandbox; remove it first, then the whole tree and the scratch registry key.
         try:
             (self.home / ".local/share/opencode/auth.json").unlink()
-        except OSError:
+        except (OSError, AttributeError):
             pass
         shutil.rmtree(self.root, ignore_errors=True)
+        if self.env_key:
+            delete_windows_env_key(self.env_key)
 
 
 def read_db(db: Path) -> dict:
@@ -721,6 +778,7 @@ def capture_scenario(sc: Scenario, major, program, version, v1_program, daemon, 
                 argv = run_argv(major, program, Step(**{**step.__dict__, "resume": step.resume or bool(step.command)}),
                                 cfg["model"], session_id)
             code, output, timed_out = run_bounded(argv, timeout, box.env, cwd, on_tick=tick)
+            watch.sample(None)  # one last look after the child exited (strays that outlive it)
             time.sleep(1.0)  # let the plugin's last fire-and-forget posts land
             if session_id is None:
                 session_id = latest_session_id(box.db)
@@ -853,6 +911,7 @@ def capture(args) -> int:
     except PreflightError as e:
         print(f"preflight: {e.reason}: {e.detail}", file=sys.stderr)
         return 2
+    install_sigterm_as_interrupt()
     tmp = Path(tempfile.mkdtemp(prefix="traction-opencode-npm-"))
     try:
         try:
