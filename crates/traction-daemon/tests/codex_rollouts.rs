@@ -75,7 +75,14 @@ fn substitute(value: &mut Value, substitutions: &[(&str, String)]) {
 
 /// `$CODEX_HOME/sessions/2026/12/02/`, created, under the fake home.
 fn day_folder(home: &Path) -> PathBuf {
-    let dir = home.join(".codex/sessions/2026/12/02");
+    // Built per component: a `/` inside `join` stays literal on Windows, and
+    // the stored offset path is compared as a string.
+    let dir = home
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("02");
     fs::create_dir_all(&dir).expect("day folder");
     dir
 }
@@ -349,8 +356,9 @@ fn every_captured_scenario_maps_to_its_exact_event_sequence() {
         Some("traction-no-such-model")
     );
 
-    // The second `cwd-change` turn ran from `<repo>/sub`.
-    let sub = path_str(&repo.join("sub")).to_owned();
+    // The second `cwd-change` turn ran from `<repo>/sub`: the rollout's own
+    // text, stored verbatim (the fixture writes `/` on every OS).
+    let sub = format!("{}/sub", path_str(&repo));
     let cwd_rows = of(4);
     let change = cwd_rows
         .iter()
@@ -733,7 +741,7 @@ fn sqlite_files_under_the_sessions_folder_are_never_opened() {
     let repo = repo_under(&home);
     let day = day_folder(&home);
     let planted = [
-        home.join(".codex/sessions/state_5.sqlite"),
+        home.join(".codex").join("sessions").join("state_5.sqlite"),
         day.join("rollout-2026-12-02T00-00-00-x.sqlite"),
         day.join("rollout-2026-12-02T00-00-00-x.sqlite-wal"),
     ];

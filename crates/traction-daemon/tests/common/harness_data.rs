@@ -101,7 +101,7 @@ pub fn claude_transcript_path(home: &Path, repo: &Path, session: &str) -> PathBu
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let folder = home.join(".claude/projects").join(slug);
+    let folder = home.join(".claude").join("projects").join(slug);
     fs::create_dir_all(&folder).expect("project slug folder");
     folder.join(format!("{session}.jsonl"))
 }
@@ -130,7 +130,13 @@ pub fn codex_rollout(scenario: &str, repo: &Path, home: &Path) -> (String, Vec<S
 
 /// `$CODEX_HOME/sessions/2026/12/02/`, created, under the fake home.
 pub fn codex_day_folder(home: &Path) -> PathBuf {
-    let dir = home.join(".codex/sessions/2026/12/02");
+    // Per component, so the path string matches the stored one on Windows.
+    let dir = home
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("02");
     fs::create_dir_all(&dir).expect("day folder");
     dir
 }
