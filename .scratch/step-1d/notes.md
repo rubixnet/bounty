@@ -115,3 +115,82 @@ OpenCode-only and get re-checked in the 1d-ii grill.
   pause on `command.execute.before` and throws "Traction tracking paused for this session." if a spike shows that
   stops the model call visibly, else lets the body through. The poller also applies a pause for a user message that
   is exactly `/stop-track` / `/resume-track`.
+
+## 1d-ii grill — facts found (2026-12-03)
+
+Sources: OpenCode `v1.19.6` (anomalyco/opencode tag) and `dev` @a092283 (= `@opencode/cli`/`@opencode/plugin` 2.4.3),
+plus a local spike on the installed `opencode 1.19.6` (throwaway project, temp `OPENCODE_DB`, no user config touched).
+
+- **V1 loader** (`plugin/index.ts`, `plugin/shared.ts`): a module whose `default` is an object with `id`/`server` is
+  read as a module plugin (`server(input, options)` → hooks); otherwise every export must be a hook function.
+- **V2 loader** (`core/src/plugin/module.ts`): `default` must be `{ id, setup(ctx) }` (or `{ id, effect }`); discovery
+  reads `plugin/` and `plugins/` (`*.ts`/`*.js`, dirs, symlinks) under each config root. A V1-only file fails with
+  `LoadError` (logged; OpenCode keeps running).
+- So one file `export default { id, server, setup }` is plausibly loadable by both (V1 takes `server`, V2's schema takes
+  `setup`, excess keys ignored) — **unverified until fixtures run on both majors**.
+- **V2 `ctx` API** (`@opencode/plugin` promise domain): `session.hook("prompt" | "context" | "retry" | "experimental.idle"
+  | …)`, `tool.hook("execute.before" | "execute.after")` (after carries `status: completed | error`, `id` = call id),
+  `permission.hook("evaluate")` (`effect`), `command.transform(e => e.add({ name, description, execute }))`,
+  `event.subscribe()` (async iterable). Events include `session.created`, `session.deleted`, `session.execution.started
+  | succeeded | failed | interrupted`, `session.tool.called | success | failed`, `session.error`, `session.idle`.
+- **V2 commands are code**: `Command.execute` just runs the definition; a command reaches the model only if its
+  `execute` calls `session.prompt` (built-ins `/init`, `/review` do). A plugin command can pause with no model call.
+- **V1 command hook** (`session/prompt.ts` ~L1460): `command.execute.before` is triggered after template expansion and
+  *before* `prompt()`; `Plugin.trigger` wraps hooks in `Effect.promise`, so a throw is a defect that aborts the command.
+- **Spike (V1 1.19.6, `opencode run --command stop-track`, throwing `command.execute.before`)**: exit 1, DB has 1
+  session and **0 messages** (no model call, no user message stored). The user sees `UnknownError: Unexpected server
+  error. Check server logs for details. (ref err_…)`, not the thrown text; the text is only in the server log. V1
+  `PluginInput.client` has `tui.showToast` for a visible message in the TUI.
+- **V2 DB**: same path rule (`OPENCODE_DB` ?? `opencode.db` for latest/dev/beta/next/prod channels, else
+  `opencode-<channel>.db`, resolved against the data dir; `:memory:` allowed) but **different tables**: `session_v2`,
+  `session_message` (`id`, `session_id`, `type`, `seq`, `time_created`, `time_updated`, `data`), `session_part`
+  (PK `(message_id, ordinal)`, `type`, `call_id`, `time_*`, `data`). V2 tool state: `streaming | running | completed |
+  error`. V2 ships a V1→V2 migration (`database/v1-migration.bun.ts`).
+- V1 `permission.ask` still has no call site in 1.19.6 (unchanged from Round 1).
+
+## Decisions — 1d-ii grill (2026-12-03)
+
+Approved as recommended, with two guardrails (D25, D26).
+
+- **D20 One dual-major plugin file (revises D18).** `traction.js` = `export default { id: "traction", server: <V1
+  hooks>, setup: <V2 ctx> }`; no version detection. Fixture runs on 1.19.6 and 2.4.3 must prove both majors load it;
+  if either rejects it, fall back to D18 (two files picked by `opencode --version`).
+- **D21 Installer.** `traction-daemon install opencode [--config-dir <dir>]` writes
+  `<$XDG_CONFIG_HOME or ~/.config>/opencode/plugins/traction.js` (same rule on all 3 OSes), idempotently overwrites
+  its own file, never edits `plugin`/`plugins` keys. It warns but still installs when `opencode` is missing, its
+  major is not 1 or 2, or another Traction registration is found.
+- **D22 V2 hook map.** `session.hook("prompt")` → `PROMPT_SUBMIT`; `tool.hook("execute.before"/"execute.after")` →
+  `TOOL_PRE` / `TOOL_POST` (`TOOL_FAIL` when `status: error`); `permission.hook("evaluate")` with `effect: ask` →
+  `PERMISSION_REQUEST`; events `session.created` → `SESSION_START`, `session.execution.succeeded` →
+  `TURN_END{completed}`, `.interrupted` → `TURN_END{aborted}`, `.failed` → `STOP_FAILURE`, `session.deleted` →
+  `SESSION_END`. A child session (`parentID`) sets `parent_orchestrator_id`.
+- **D23 V1 hook map.** `chat.message` → `PROMPT_SUBMIT`; `tool.execute.before/after` → `TOOL_PRE`/`TOOL_POST`;
+  `TOOL_FAIL` from the `event` hook's tool-part `error` state; `session.idle` → `TURN_END{completed}`; `session.error`
+  → `STOP_FAILURE` (abort error → `TURN_END{aborted}`); `session.created`/`session.deleted` → start/end. Not hooked:
+  `permission.ask` (no call site in 1.19.6), `experimental.chat.messages.transform`, `experimental.text.complete`
+  (raw history, no signal) — recorded as a deviation in `docs/steps.md`.
+- **D24 Plugin-side allowlist (tightens D7).** The plugin POSTs only hook name, ids, tool name, status, exit code,
+  cwd, model/provider ids, and prompt text on prompt hooks only. Never tool input or output. The daemon still
+  allowlist-parses.
+- **D25 Session Pause (replaces D19).** V1: installer writes `stop-track.md`/`resume-track.md` command files;
+  `command.execute.before` awaits the pause POST within the 15 ms budget, then calls
+  `client.tui.showToast("Traction tracking paused for this session.")` (or "Traction is busy or not running and did
+  not change tracking" on failure) **inside `try/catch`**, so a headless run (`opencode run`, no TUI) still throws and
+  blocks the model call; it always throws. The command-file body is a harmless line ("Traction isn't running;
+  tracking was not paused") for when the plugin is not loaded. V2: `ctx.command.transform` registers both commands;
+  `execute` only forwards the pause (no throw, no model call, no file). D19's poller pause rule is dropped.
+- **D26 Poller reads both table sets.** Each query checks `sqlite_master` and reads V1 (`session`/`message`/`part`)
+  and/or V2 (`session_v2`/`session_message`/`session_part`). **Each table set has its own cursor, initialised at its
+  own `max(time_updated)` the first time that set is seen**, so a live V1→V2 migration never backfills migrated
+  history. V2 `event_id` from `(message_id, ordinal, status)`; V2 `streaming` state ignored.
+- **D27 DB path.** `$OPENCODE_DB` (resolved against the data dir; `:memory:` → poller off), else
+  `<$XDG_DATA_HOME or ~/.local/share>/opencode/opencode.db` on all 3 OSes. Channel DBs are a documented v1 gap.
+- **D28 Liveness.** Process named `opencode` / `opencode.exe`; the V2 background server's name is confirmed at fixture
+  capture and added if different.
+- **D29 Fixtures.** `scripts/opencode_fixtures.py` installs `opencode-ai@1.19.6` and `@opencode/cli@2.4.3` into temp
+  prefixes, runs real `opencode run` with temp HOME/XDG + temp `OPENCODE_DB`, copies only the user's `auth.json` in
+  (deleted after), records plugin POST bodies via a capture server and DB rows for the poller. Scenarios: multi-tool,
+  tool failure, interrupted, API error, two turns, `/stop-track`. Cheapest model pinned; CI-safe `--check`.
+- **D30 Gate test.** One integration test replays Claude, Codex and OpenCode fixtures through one daemon (plugin +
+  poller live together) asserting unique `event_id`s, zero raw prompt text in SQLite, and correct live-coverage dedupe
+  — closes "zero duplicates across all 3 fixture sets".
