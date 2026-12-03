@@ -42,6 +42,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -619,6 +620,20 @@ def delete_windows_env_key(key):
         pass
 
 
+def _clear_readonly_and_retry(func, path, _exc):
+    # Windows refuses to delete read-only files (git writes its objects read-only).
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def remove_tree(root: Path):
+    """rmtree that also removes read-only files; raises if anything is left."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(root, onexc=_clear_readonly_and_retry)
+    else:
+        shutil.rmtree(root, onerror=_clear_readonly_and_retry)
+
+
 class Sandbox:
     """Temp HOME + XDG dirs + OPENCODE_DB + git repo, the plugin installed, and a capture server.
 
@@ -680,9 +695,15 @@ class Sandbox:
             (self.home / ".local/share/opencode/auth.json").unlink()
         except (OSError, AttributeError):
             pass
-        shutil.rmtree(self.root, ignore_errors=True)
-        if self.env_key:
-            delete_windows_env_key(self.env_key)
+        try:
+            remove_tree(self.root)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"warning: could not remove sandbox {self.root}: {e}", file=sys.stderr)
+        finally:
+            if self.env_key:
+                delete_windows_env_key(self.env_key)
 
 
 def read_db(db: Path) -> dict:

@@ -205,7 +205,7 @@ class CheckMode(unittest.TestCase):
             self.skipTest("short user name")
         p = self.root / "v1" / "api-error" / "posts.jsonl"
         with open(p, "a") as f:
-            f.write(json.dumps({"cwd": f"/Users/{user}/x", "who": user, "email": "a@corp.com"}) + "\n")
+            f.write(json.dumps({"cwd": str(Path.home() / "x"), "who": user, "email": "a@corp.com"}) + "\n")
         d = self.root / "v1" / "api-error" / "db.json"
         data = json.loads(d.read_text())
         data["tables"]["message"][0]["data"]["note"] = f"hello {user}"
@@ -289,6 +289,19 @@ class SandboxCleanup(unittest.TestCase):
             self.mod.Sandbox(self.auth, self.dir / "no-daemon", self.dir / "no-opencode", self.capture())
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_close_removes_read_only_files(self):
+        # git writes its objects read-only; on Windows a plain rmtree leaves them (and the sandbox) behind.
+        box = self.mod.Sandbox.__new__(self.mod.Sandbox)
+        box.root = self.scratch / "traction-opencode-ro"
+        box.home = box.root / "home"
+        box.env_key = None
+        obj = box.root / "repo" / ".git" / "objects" / "ab" / "cdef"
+        obj.parent.mkdir(parents=True)
+        obj.write_text("x")
+        obj.chmod(0o444)
+        box.close()
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
     def test_failure_after_the_auth_copy_removes_the_copy(self):
         real_copy = self.mod.shutil.copyfile
         seen = []
@@ -298,9 +311,14 @@ class SandboxCleanup(unittest.TestCase):
             seen.append(Path(dst))
             raise OSError("forced")
 
-        daemon = self.dir / "daemon"
-        daemon.write_text("#!/bin/sh\nexit 0\n")
-        daemon.chmod(0o755)
+        # A real, runnable stand-in daemon that "installs" successfully on every OS.
+        if os.name == "nt":
+            daemon = self.dir / "daemon.cmd"
+            daemon.write_text("@exit /b 0\r\n")
+        else:
+            daemon = self.dir / "daemon"
+            daemon.write_text("#!/bin/sh\nexit 0\n")
+            daemon.chmod(0o755)
         self.mod.shutil.copyfile = copy_then_fail
         try:
             with self.assertRaises(OSError):
