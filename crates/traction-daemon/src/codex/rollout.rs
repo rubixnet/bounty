@@ -76,7 +76,7 @@ const CLI_ORIGINATORS: [&str; 9] = [
 ];
 
 /// Built-in local model providers (`model_provider`).
-const LOCAL_PROVIDERS: [&str; 3] = ["ollama", "lmstudio", "ollama-chat"];
+pub(crate) const LOCAL_PROVIDERS: [&str; 3] = ["ollama", "lmstudio", "ollama-chat"];
 
 /// User-message text Codex injects (wrapped in a tag) rather than the user
 /// typed, besides the AGENTS.md block below.

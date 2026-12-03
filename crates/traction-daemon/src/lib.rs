@@ -25,6 +25,7 @@ mod install;
 mod lock;
 mod log;
 mod login;
+mod opencode;
 #[cfg(windows)]
 mod owner_only;
 mod paths;
@@ -71,6 +72,7 @@ pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Versio
 pub use lock::LOCK_FILE;
 #[doc(hidden)]
 pub use login::{LoginOptions, login, run_login};
+pub use opencode::plugin::{MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH as OPENCODE_PLUGIN_PATH};
 pub use presence::{DEFAULT_SUBSLOT, PresenceSettings};
 pub use router::RESOLUTION_TTL;
 pub use secret::DEVICE_SECRET_FILE;

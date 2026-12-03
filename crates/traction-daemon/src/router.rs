@@ -717,6 +717,17 @@ impl Router {
 
     /// Routes `event` and queues it for the writer.
     fn handle_event(&mut self, event: TractionEvent) {
+        // OpenCode's V2 plugin synthesises a `session_start` on every first
+        // prompt its process sees, so a session can announce itself again:
+        // one SESSION_START per session (also across restarts and after a
+        // tailed or polled one).
+        if event.event_type == EventType::SessionStart
+            && event.attribution_source == AttributionSource::HarnessPlugin
+            && let (Some(harness), Some(session)) = (event.harness_id, &event.session_id)
+            && self.started.contains(&(harness, session.clone()))
+        {
+            return;
+        }
         self.note_hook(&event);
         if let Some(row) = self.routed_row(event) {
             self.write(WriteOp::Event(Box::new(row)));
@@ -752,7 +763,7 @@ impl Router {
     /// `first_hook_ms`), the start of the span the transcript tailer must
     /// not duplicate.
     fn note_hook(&mut self, event: &TractionEvent) {
-        if event.attribution_source != AttributionSource::HarnessHook {
+        if !is_live_source(event.attribution_source) {
             return;
         }
         let (Some(harness), Some(session)) = (event.harness_id, &event.session_id) else {
@@ -773,7 +784,7 @@ impl Router {
     /// [`Self::routed_row`] (pause spans compare the record's own
     /// timestamp).
     fn keeps_tailed(&self, event: &TractionEvent) -> bool {
-        debug_assert_eq!(event.attribution_source, AttributionSource::HarnessLog);
+        debug_assert!(is_tailed_source(event.attribution_source));
         let (Some(harness), Some(session)) = (event.harness_id, &event.session_id) else {
             return true;
         };
@@ -847,6 +858,25 @@ impl Router {
             self.write(op);
         }
     }
+}
+
+/// Live sources report a span as it happens (Claude Code hooks, the OpenCode
+/// plugin) and cover what a tailed source later reads.
+fn is_live_source(source: AttributionSource) -> bool {
+    matches!(
+        source,
+        AttributionSource::HarnessHook | AttributionSource::HarnessPlugin
+    )
+}
+
+/// Tailed sources read a Harness's own records after the fact (transcripts
+/// and rollouts, the OpenCode DB poller) and are deduplicated against live
+/// coverage.
+fn is_tailed_source(source: AttributionSource) -> bool {
+    matches!(
+        source,
+        AttributionSource::HarnessLog | AttributionSource::HarnessDbPoll
+    )
 }
 
 /// One thing the transcript tailer read.
