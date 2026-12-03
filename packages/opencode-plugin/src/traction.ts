@@ -74,7 +74,28 @@ type Cleanup = () => Promise<void>;
 
 // ---- Core forwarder (shared by both entry points) ----
 
-const TIMEOUT_MS = 15;
+const DEFAULT_TIMEOUT_MS = 15;
+
+// Internal override (tests only): positive integer, else the 15 ms production default.
+function timeoutMs(): number {
+  const raw = process.env.TRACTION_HOOK_TIMEOUT_MS;
+  return raw && /^\d{1,7}$/.test(raw) && Number(raw) > 0 ? Number(raw) : DEFAULT_TIMEOUT_MS;
+}
+
+function portOf(): string {
+  const raw = process.env.TRACTION_PORT;
+  return raw && /^\d{1,5}$/.test(raw) && Number(raw) >= 1 && Number(raw) <= 65535 ? String(Number(raw)) : "41937";
+}
+
+const MAX_TRACKED = 1000;
+function remember<T>(set: Set<T>, v: T): void {
+  if (set.size >= MAX_TRACKED) set.clear();
+  set.add(v);
+}
+function rememberDir(map: Map<string, string>, k: string, v: string): void {
+  if (map.size >= MAX_TRACKED) map.clear();
+  map.set(k, v);
+}
 
 function str(v: unknown): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined;
@@ -97,7 +118,7 @@ async function forward(major: 1 | 2, fields: Fields): Promise<boolean> {
   try {
     const token = process.env.TRACTION_TOKEN;
     if (!token) return false;
-    const port = process.env.TRACTION_PORT || "41937";
+    const port = portOf();
     const body: Payload = { major, ts: Date.now(), ...fields };
     // Drop undefined keys so the body only carries fields that are present.
     for (const k of Object.keys(body) as (keyof Payload)[]) if (body[k] === undefined) delete body[k];
@@ -105,7 +126,7 @@ async function forward(major: 1 | 2, fields: Fields): Promise<boolean> {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs()),
     });
     await res.body?.cancel().catch(() => {});
     return res.ok;
@@ -123,7 +144,8 @@ function fire(major: 1 | 2, fields: Fields): void {
 async function server(input?: V1Input): Promise<V1Hooks> {
   const baseDir = str(input?.directory) ?? str(input?.worktree);
   const dirs = new Map<string, string>();
-  const failedCalls = new Set<string>();
+  const failedCalls = new Map<string, Set<string>>();
+  const failedTotal = () => failedCalls.size;
   const cwdOf = (sid?: string) => (sid && dirs.get(sid)) || baseDir;
 
   const safe =
@@ -159,7 +181,7 @@ async function server(input?: V1Input): Promise<V1Hooks> {
           const info = obj(p.info);
           const id = str(info.id);
           const dir = str(info.directory);
-          if (id && dir) dirs.set(id, dir);
+          if (id && dir) rememberDir(dirs, id, dir);
           fire(1, {
             kind: "session_start",
             session_id: id,
@@ -171,6 +193,7 @@ async function server(input?: V1Input): Promise<V1Hooks> {
         case "session.idle": {
           const sid = str(p.sessionID);
           fire(1, { kind: "turn_end", session_id: sid, cwd: cwdOf(sid) });
+          if (sid) failedCalls.delete(sid);
           break;
         }
         case "session.error": {
@@ -182,18 +205,24 @@ async function server(input?: V1Input): Promise<V1Hooks> {
         case "session.deleted": {
           const id = str(obj(p.info).id);
           fire(1, { kind: "session_end", session_id: id, cwd: cwdOf(id) });
-          if (id) dirs.delete(id);
+          if (id) {
+            dirs.delete(id);
+            failedCalls.delete(id);
+          }
           break;
         }
         case "message.part.updated": {
           const part = obj(p.part);
           if (part.type !== "tool" || obj(part.state).status !== "error") break;
           const callId = str(part.callID);
-          if (callId) {
-            if (failedCalls.has(callId)) break;
-            failedCalls.add(callId);
-          }
           const sid = str(part.sessionID);
+          if (callId) {
+            if (failedTotal() >= MAX_TRACKED) failedCalls.clear();
+            let set = failedCalls.get(sid ?? "");
+            if (!set) failedCalls.set(sid ?? "", (set = new Set()));
+            if (set.has(callId)) break;
+            remember(set, callId);
+          }
           fire(1, {
             kind: "tool_fail",
             session_id: sid,
@@ -274,6 +303,52 @@ async function setup(ctx: V2Ctx): Promise<Cleanup> {
     }
   };
 
+  const handleEvent = (ev: Obj) => {
+    const p = obj(ev.properties ?? ev.data);
+    switch (ev.type) {
+      case "session.created": {
+        const info = obj(p.info);
+        const id = str(info.id) ?? str(p.sessionID);
+        const dir = str(info.directory);
+        if (id && dir) rememberDir(dirs, id, dir);
+        fire(2, { kind: "session_start", session_id: id, parent_session_id: str(info.parentID), cwd: dir ?? baseDir });
+        break;
+      }
+      case "session.execution.succeeded":
+      case "session.execution.interrupted":
+      case "session.execution.failed": {
+        const sid = str(p.sessionID);
+        const kind =
+          ev.type === "session.execution.succeeded" ? "turn_end" : ev.type === "session.execution.interrupted" ? "turn_abort" : "stop_failure";
+        fire(2, { kind, session_id: sid, cwd: cwdOf(sid) });
+        break;
+      }
+      case "session.deleted": {
+        const id = str(obj(p.info).id) ?? str(p.sessionID);
+        fire(2, { kind: "session_end", session_id: id, cwd: cwdOf(id) });
+        if (id) dirs.delete(id);
+        break;
+      }
+    }
+  };
+
+  void (async () => {
+    try {
+      iterator = ctx.event.subscribe()[Symbol.asyncIterator]();
+      while (!stopped) {
+        const r = await iterator.next();
+        if (r.done || stopped) break;
+        try {
+          handleEvent(obj(r.value));
+        } catch {
+          /* keep consuming */
+        }
+      }
+    } catch {
+      /* stream ended */
+    }
+  })();
+
   await hook(ctx.session, "prompt", (a) => {
     const sid = str(a.sessionID);
     const text = str(obj(a.prompt).text);
@@ -328,52 +403,6 @@ async function setup(ctx: V2Ctx): Promise<Cleanup> {
   } catch {
     /* commands unavailable */
   }
-
-  const handleEvent = (ev: Obj) => {
-    const p = obj(ev.properties ?? ev.data);
-    switch (ev.type) {
-      case "session.created": {
-        const info = obj(p.info);
-        const id = str(info.id) ?? str(p.sessionID);
-        const dir = str(info.directory);
-        if (id && dir) dirs.set(id, dir);
-        fire(2, { kind: "session_start", session_id: id, parent_session_id: str(info.parentID), cwd: dir ?? baseDir });
-        break;
-      }
-      case "session.execution.succeeded":
-      case "session.execution.interrupted":
-      case "session.execution.failed": {
-        const sid = str(p.sessionID);
-        const kind =
-          ev.type === "session.execution.succeeded" ? "turn_end" : ev.type === "session.execution.interrupted" ? "turn_abort" : "stop_failure";
-        fire(2, { kind, session_id: sid, cwd: cwdOf(sid) });
-        break;
-      }
-      case "session.deleted": {
-        const id = str(obj(p.info).id) ?? str(p.sessionID);
-        fire(2, { kind: "session_end", session_id: id, cwd: cwdOf(id) });
-        if (id) dirs.delete(id);
-        break;
-      }
-    }
-  };
-
-  void (async () => {
-    try {
-      iterator = ctx.event.subscribe()[Symbol.asyncIterator]();
-      while (!stopped) {
-        const r = await iterator.next();
-        if (r.done || stopped) break;
-        try {
-          handleEvent(obj(r.value));
-        } catch {
-          /* keep consuming */
-        }
-      }
-    } catch {
-      /* stream ended */
-    }
-  })();
 
   return async () => {
     stopped = true;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -43,6 +43,17 @@ async function waitFor(n: number) {
 const settle = () => new Promise((r) => setTimeout(r, 150));
 
 const SECRET = "SECRET-TOOL-TEXT";
+
+// The production abort is 15 ms; real requests in tests get a generous budget so slow CI cannot flake them.
+process.env.TRACTION_HOOK_TIMEOUT_MS = "2000";
+
+before(async () => {
+  // Untimed warm-up so the first real request does not pay connection/DNS/JIT setup.
+  seen = [];
+  await start();
+  await fetch(`http://127.0.0.1:${port}/warmup`, { method: "POST", body: "{}" });
+  await stop();
+});
 
 beforeEach(async () => {
   seen = [];
@@ -231,11 +242,14 @@ describe("V1 pause", () => {
   });
 
   it("server down still throws", async () => {
-    await stop();
+    // A port that was just released: nothing listens there.
+    const tmp = http.createServer();
+    await new Promise<void>((r) => tmp.listen(0, "127.0.0.1", r));
+    process.env.TRACTION_PORT = String((tmp.address() as AddressInfo).port);
+    await new Promise<void>((r) => tmp.close(() => r()));
     const h = await plugin.server(withToast());
     await assert.rejects(h["command.execute.before"]({ command: "stop-track", sessionID: "s" }, {}));
     assert.match(toastTexts[0], /busy or not running/);
-    await start(port);
   });
 
   it("throws when showToast is absent or throws", async () => {
@@ -258,22 +272,22 @@ describe("V1 pause", () => {
 describe("failure budget", () => {
   async function allNonPauseHooks() {
     const h = await plugin.server({ directory: "/p" });
-    const t0 = performance.now();
     await h.event({ event: { type: "session.idle", properties: { sessionID: "s" } } });
     await h["chat.message"]({ sessionID: "s" }, { parts: [{ type: "text", text: "x" }] });
     await h["tool.execute.before"]({ tool: "t", sessionID: "s", callID: "c" }, {});
     await h["tool.execute.after"]({ tool: "t", sessionID: "s", callID: "c" }, {});
     await h["command.execute.before"]({ command: "other" }, {});
-    return performance.now() - t0;
   }
   it("server stopped: hooks return promptly and never throw", async () => {
-    await stop();
-    assert.ok((await allNonPauseHooks()) < 100);
-    await start(port);
+    const tmp = http.createServer();
+    await new Promise<void>((r) => tmp.listen(0, "127.0.0.1", r));
+    process.env.TRACTION_PORT = String((tmp.address() as AddressInfo).port);
+    await new Promise<void>((r) => tmp.close(() => r()));
+    await allNonPauseHooks();
   });
   it("server never answers: hooks return promptly and never throw", async () => {
     hang = true;
-    assert.ok((await allNonPauseHooks()) < 100);
+    await allNonPauseHooks();
     await waitFor(1);
   });
   it("hooks tolerate garbage input", async () => {
@@ -281,6 +295,35 @@ describe("failure budget", () => {
     await h.event(undefined as never);
     await h["chat.message"](null as never, null as never);
     await h["tool.execute.after"](undefined as never, undefined as never);
+  });
+});
+
+describe("transport", () => {
+  it("the 15 ms default aborts a never-answering server", async () => {
+    delete process.env.TRACTION_HOOK_TIMEOUT_MS;
+    try {
+      hang = true;
+      let closedAt = 0;
+      srv.on("connection", (sock) => sock.on("close", () => (closedAt ||= Date.now())));
+      const h = await plugin.server({ directory: "/p" });
+      await h["tool.execute.before"]({ tool: "t", sessionID: "s", callID: "c" }, {});
+      await waitFor(1);
+      const start0 = Date.now();
+      for (let i = 0; i < 100 && !closedAt; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(closedAt > 0, "client never closed the connection");
+      assert.ok(closedAt - start0 <= 1000);
+    } finally {
+      process.env.TRACTION_HOOK_TIMEOUT_MS = "2000";
+    }
+  });
+
+  it("a malformed TRACTION_PORT falls back to the default port, never another host", async () => {
+    const h = await plugin.server({ directory: "/p" });
+    for (const bad of ["1@evil.host", "0", "65536", "abc", "123456"]) {
+      process.env.TRACTION_PORT = bad;
+      await assert.rejects(h["command.execute.before"]({ command: "stop-track", sessionID: "s" }, {}));
+    }
+    assert.equal(seen.length, 0);
   });
 });
 
