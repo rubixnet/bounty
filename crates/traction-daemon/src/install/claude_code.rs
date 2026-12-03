@@ -16,8 +16,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::commands;
-use super::profile::{self, ProfileError};
+use super::profile;
 use super::settings::{self, SettingsError};
+use super::token;
 use super::version;
 use crate::claude_code::config_dir::claude_config_dir;
 use crate::claude_code::hook::Hook;
@@ -92,41 +93,14 @@ impl ClaudeCodeInstall {
             ));
         }
 
-        let mut profiles = Vec::new();
-        for path in &self.profiles {
-            match profile::install(path, &self.token_file) {
-                Ok(_) => profiles.push(path.clone()),
-                Err(ProfileError::UnclosedBlock) => warnings.push(format!(
-                    "{} has a `{}` line without its `{}` line; it was left untouched",
-                    path.display(),
-                    profile::BLOCK_START,
-                    profile::BLOCK_END
-                )),
-                Err(ProfileError::Io(error)) => {
-                    warnings.push(format!("cannot update {}: {error}", path.display()))
-                }
-            }
-        }
-
-        #[cfg(windows)]
-        let user_env = {
-            match super::user_env::set_token(data_dir, &self.windows_env_key) {
-                Ok(()) => Some(format!(
-                    "HKCU\\{}\\{}",
-                    self.windows_env_key,
-                    super::user_env::TOKEN_VAR
-                )),
-                Err(error) => {
-                    warnings.push(format!(
-                        "cannot set TRACTION_TOKEN under HKCU\\{}: {error}",
-                        self.windows_env_key
-                    ));
-                    None
-                }
-            }
-        };
-        #[cfg(not(windows))]
-        let user_env = None;
+        let token = token::install(
+            &self.profiles,
+            &self.token_file,
+            data_dir,
+            #[cfg(windows)]
+            &self.windows_env_key,
+        );
+        warnings.extend(token.warnings);
 
         Ok(InstallReport {
             settings: self.settings.clone(),
@@ -134,8 +108,8 @@ impl ClaudeCodeInstall {
             backup: outcome.backup_written,
             hooks: Hook::ALL.iter().map(|hook| hook.name()).collect(),
             commands: commands.installed,
-            profiles,
-            user_env,
+            profiles: token.profiles,
+            user_env: token.user_env,
             warnings,
         })
     }
@@ -227,6 +201,9 @@ pub enum InstallError {
     /// The token file path names no folder (the daemon's data folder), so
     /// nothing was written rather than guessing the current directory.
     TokenFileWithoutFolder(PathBuf),
+    /// A same-named file Traction did not write; the OpenCode installer
+    /// refuses to replace it and writes nothing.
+    Foreign { path: PathBuf },
     /// A command file or profile could not be written.
     Write {
         path: PathBuf,
@@ -244,6 +221,12 @@ impl fmt::Display for InstallError {
             Self::Settings { path, error } => write!(
                 f,
                 "{} {error}; it was left untouched, fix it and rerun the installer",
+                path.display()
+            ),
+            Self::Foreign { path } => write!(
+                f,
+                "{} exists and was not written by Traction; move it aside and rerun \
+                 the installer (nothing was written)",
                 path.display()
             ),
             Self::Write { path, error } => write!(f, "cannot write {}: {error}", path.display()),

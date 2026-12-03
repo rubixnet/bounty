@@ -66,6 +66,7 @@ pub use finalizer::FinalizerSettings;
 #[doc(hidden)]
 pub use finalizer::finalize_settled;
 pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
+pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};
 pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
 pub use lock::LOCK_FILE;
 #[doc(hidden)]

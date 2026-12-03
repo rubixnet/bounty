@@ -1,0 +1,340 @@
+//! `traction-daemon install opencode`: wires OpenCode into Traction.
+//!
+//! Steps, in order:
+//! 1. refuse (writing nothing) if any file Traction would write already
+//!    exists without the Traction marker;
+//! 2. warnings that never stop the install: the `opencode --version` check
+//!    (major 1 or 2 is supported) and another Traction registration;
+//! 3. `plugins/traction.ts` (the package source, embedded at build time) and
+//!    the V1 `command/stop-track.md` / `command/resume-track.md` files;
+//! 4. the shared `TRACTION_TOKEN` step (profiles, and on Windows `HKCU`).
+//!
+//! `opencode.json` / `opencode.jsonc` are only ever read, to spot a duplicate
+//! registration; they are never written.
+//!
+//! The plugin reads the daemon port from `TRACTION_PORT` (default 41937). A
+//! non-default `--port` is not written anywhere: the installer warns that the
+//! user must export `TRACTION_PORT` themselves.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use std::fmt;
+
+use super::claude_code::InstallError;
+use super::profile;
+use super::token;
+use super::version::{self, Version};
+use crate::claude_code::pause::{Command, PauseAction};
+use crate::config::{DEFAULT_HTTP_PORT, DaemonConfig};
+use crate::fsutil::replace_file;
+use crate::token::TOKEN_FILE;
+
+/// The plugin file, embedded from the package so the two never drift.
+const PLUGIN_SOURCE: &str = include_str!("../../../../packages/opencode-plugin/src/traction.ts");
+/// Text on the plugin's first line that marks the file as Traction's.
+const PLUGIN_MARKER: &str = "traction-opencode-plugin: managed by traction-daemon install opencode";
+/// The marker inside the command files' front matter.
+const COMMAND_MARKER: &str =
+    "# traction: managed by `traction-daemon install opencode`; rerunning it rewrites this file";
+const PLUGIN_FILE: &str = "traction.ts";
+/// The OpenCode majors the plugin supports.
+const SUPPORTED_MAJORS: [u32; 2] = [1, 2];
+
+/// The OpenCode installer's inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeInstall {
+    /// OpenCode's config folder (holds `plugins/`, `command/`, `opencode.json`).
+    pub config_dir: PathBuf,
+    /// The program run as `<opencode_program> --version`.
+    pub opencode_program: PathBuf,
+    /// The daemon's loopback HTTP port (only checked against the default).
+    pub port: u16,
+    /// The shell profiles that get the `TRACTION_TOKEN` block.
+    pub profiles: Vec<PathBuf>,
+    /// The daemon's token file the profile block reads at shell start.
+    pub token_file: PathBuf,
+    /// The `HKCU` subkey `TRACTION_TOKEN` is set under.
+    #[cfg(windows)]
+    pub windows_env_key: String,
+}
+
+impl OpenCodeInstall {
+    /// The defaults: `<$XDG_CONFIG_HOME or ~/.config>/opencode` on every OS
+    /// (OpenCode uses xdg-basedir semantics everywhere), `opencode` on
+    /// `PATH`, port 41937, the user's existing profiles.
+    pub fn for_user() -> Result<Self, InstallError> {
+        let data_dir = DaemonConfig::default_for_user()
+            .map_err(|_| InstallError::NoHomeDir)?
+            .data_dir;
+        let home = data_dir.parent().ok_or(InstallError::NoHomeDir)?;
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        Ok(Self {
+            config_dir: config_home.join("opencode"),
+            opencode_program: PathBuf::from("opencode"),
+            port: DEFAULT_HTTP_PORT,
+            profiles: profile::default_profiles(home),
+            token_file: data_dir.join(TOKEN_FILE),
+            #[cfg(windows)]
+            windows_env_key: super::user_env::ENVIRONMENT_KEY.to_owned(),
+        })
+    }
+
+    /// Runs every install step.
+    pub fn run(&self) -> Result<OpenCodeInstallReport, InstallError> {
+        let data_dir = self
+            .token_file
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .ok_or_else(|| InstallError::TokenFileWithoutFolder(self.token_file.clone()))?;
+
+        let plugin_path = self.plugins_dir().join(PLUGIN_FILE);
+        let mut files = vec![(plugin_path.clone(), PLUGIN_SOURCE.to_owned(), PLUGIN_MARKER)];
+        for command in Command::ALL {
+            files.push((
+                self.config_dir.join("command").join(command.file_name),
+                command_file(command),
+                COMMAND_MARKER,
+            ));
+        }
+        // Checked for all files before the first write.
+        for (path, _, marker) in &files {
+            if is_foreign(path, marker).map_err(|error| InstallError::Write {
+                path: path.clone(),
+                error,
+            })? {
+                return Err(InstallError::Foreign { path: path.clone() });
+            }
+        }
+
+        let mut warnings = Vec::new();
+        match version::probe(&self.opencode_program) {
+            Some(Version(major, ..)) if SUPPORTED_MAJORS.contains(&major) => {}
+            Some(found) => warnings.push(format!(
+                "OpenCode {found} is not major 1 or 2, which the plugin was built for; \
+                 installing anyway"
+            )),
+            None => warnings.push(
+                "could not check the OpenCode version (is `opencode` on PATH?); \
+                 installing anyway"
+                    .to_owned(),
+            ),
+        }
+        warnings.extend(self.duplicate_registrations(&plugin_path));
+        if self.port != DEFAULT_HTTP_PORT {
+            warnings.push(format!(
+                "the plugin calls port {DEFAULT_HTTP_PORT} unless TRACTION_PORT is set; \
+                 export TRACTION_PORT={} for OpenCode",
+                self.port
+            ));
+        }
+
+        let mut installed = Vec::new();
+        for (path, contents, _) in &files {
+            replace_file(path, contents.as_bytes()).map_err(|error| InstallError::Write {
+                path: path.clone(),
+                error,
+            })?;
+            installed.push(path.clone());
+        }
+
+        let token = token::install(
+            &self.profiles,
+            &self.token_file,
+            data_dir,
+            #[cfg(windows)]
+            &self.windows_env_key,
+        );
+        warnings.extend(token.warnings);
+
+        Ok(OpenCodeInstallReport {
+            files: installed,
+            profiles: token.profiles,
+            user_env: token.user_env,
+            warnings,
+        })
+    }
+
+    fn plugins_dir(&self) -> PathBuf {
+        self.config_dir.join("plugins")
+    }
+
+    /// Warnings for other Traction registrations: a `plugin`/`plugins` entry
+    /// in `opencode.json(c)` mentioning traction, or another file under
+    /// `plugin/` or `plugins/` carrying the plugin marker.
+    fn duplicate_registrations(&self, ours: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let path = self.config_dir.join(name);
+            if let Ok(text) = fs::read_to_string(&path)
+                && registration_mentions_traction(&text)
+            {
+                found.push(format!(
+                    "{} registers a Traction plugin of its own; OpenCode may load it twice",
+                    path.display()
+                ));
+            }
+        }
+        for dir in ["plugin", "plugins"] {
+            let Ok(entries) = fs::read_dir(self.config_dir.join(dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == ours || !path.is_file() {
+                    continue;
+                }
+                if fs::read_to_string(&path).is_ok_and(|text| text.contains(PLUGIN_MARKER)) {
+                    found.push(format!(
+                        "{} is another Traction plugin file; OpenCode may load it twice",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        found
+    }
+}
+
+/// What an OpenCode install did, printed as the summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeInstallReport {
+    /// The plugin and command files, written or already current.
+    pub files: Vec<PathBuf>,
+    /// The profiles holding the `TRACTION_TOKEN` block.
+    pub profiles: Vec<PathBuf>,
+    /// Where the per-user `TRACTION_TOKEN` was set (Windows only).
+    pub user_env: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+impl fmt::Display for OpenCodeInstallReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, file) in self.files.iter().enumerate() {
+            let kind = if i == 0 { "plugin" } else { "command" };
+            writeln!(f, "{kind}: {}", file.display())?;
+        }
+        for profile in &self.profiles {
+            writeln!(f, "profile: {} (exports TRACTION_TOKEN)", profile.display())?;
+        }
+        if self.profiles.is_empty() {
+            writeln!(
+                f,
+                "profiles: none found (pass --profile <path> so new terminals get TRACTION_TOKEN)"
+            )?;
+        }
+        if let Some(user_env) = &self.user_env {
+            writeln!(f, "user environment variable: {user_env}")?;
+        }
+        for warning in &self.warnings {
+            writeln!(f, "warning: {warning}")?;
+        }
+        writeln!(
+            f,
+            "open a new terminal (and restart OpenCode) so the plugin can authenticate"
+        )
+    }
+}
+
+/// The full text of `command`'s file (V1: only runs when the plugin is not
+/// loaded, so the body says nothing was paused).
+fn command_file(command: Command) -> String {
+    let verb = match command.action {
+        PauseAction::Stop => "paused",
+        PauseAction::Resume => "resumed",
+    };
+    format!(
+        "---\ndescription: {}\n{COMMAND_MARKER}\n---\nTraction isn't running; tracking was not {verb}.\n",
+        command.description
+    )
+}
+
+/// Whether `path` exists and does not carry `marker` (non-UTF-8 counts as
+/// foreign).
+fn is_foreign(path: &Path, marker: &str) -> io::Result<bool> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(!text.contains(marker)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a `"plugin"` or `"plugins"` value in this JSON(C) text mentions
+/// traction (case-insensitive). A light scan: it finds the key, takes the
+/// bracket-balanced value after it (string-aware) and searches that.
+fn registration_mentions_traction(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let end = string_end(bytes, i);
+        let key = &bytes[i + 1..end.saturating_sub(1).max(i + 1)];
+        i = end;
+        if key != b"plugin" && key != b"plugins" {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b':') {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if !matches!(bytes.get(j), Some(b'[' | b'{')) {
+            continue;
+        }
+        let start = j;
+        let mut depth = 0usize;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'"' => {
+                    j = string_end(bytes, j);
+                    continue;
+                }
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        j += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if text[start..j.min(text.len())]
+            .to_ascii_lowercase()
+            .contains("traction")
+        {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
+/// The index just past the string literal starting at `start` (a `"`).
+fn string_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}

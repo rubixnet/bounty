@@ -54,23 +54,24 @@ impl VersionCheck {
 
 /// Runs `<program> --version` with [`VERSION_TIMEOUT`].
 pub fn check(program: &Path) -> VersionCheck {
+    match probe(program) {
+        Some(found) if found >= MIN_ON_FAILURE_VERSION => VersionCheck::Supported(found),
+        Some(found) => VersionCheck::TooOld(found),
+        None => VersionCheck::Unknown,
+    }
+}
+
+/// The version `<program> --version` prints, or `None` when the program is
+/// missing, failed, timed out or printed no version.
+pub fn probe(program: &Path) -> Option<Version> {
     let child = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(child) = child else {
-        return VersionCheck::Unknown;
-    };
-    let Ok(stdout) = wait_bounded(child, VERSION_TIMEOUT) else {
-        return VersionCheck::Unknown;
-    };
-    match parse(&String::from_utf8_lossy(&stdout)) {
-        Some(found) if found >= MIN_ON_FAILURE_VERSION => VersionCheck::Supported(found),
-        Some(found) => VersionCheck::TooOld(found),
-        None => VersionCheck::Unknown,
-    }
+    let stdout = wait_bounded(child.ok()?, VERSION_TIMEOUT).ok()?;
+    parse(&String::from_utf8_lossy(&stdout))
 }
 
 /// The first `major.minor.patch` word in `output` (e.g. `2.1.332 (Claude
