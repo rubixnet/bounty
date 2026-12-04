@@ -43,16 +43,28 @@ jobs:
       - name: Install Xvfb and xdotool
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb xdotool
+      # Red-team attack 1 drives the real `opencode` (the version Step 1d
+      # pins) against a local test LLM; no key, no network beyond npm.
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
+      - name: Install OpenCode (pinned)
+        if: runner.os == 'Linux'
+        run: npm install -g opencode-ai@1.19.6
       - name: Test
         if: runner.os != 'Linux'
         run: cargo test --workspace --no-fail-fast
       # TRACTION_REQUIRE_X11=1: the attack 2 jiggler test (real xdotool under
       # the real Presence Sensor) fails here instead of skipping if the X
       # server or xdotool is missing, so it can never be skipped silently.
+      # TRACTION_REQUIRE_OPENCODE=1: likewise for the attack 1 real-OpenCode
+      # loop.
       - name: Test (under Xvfb)
         if: runner.os == 'Linux'
         env:
           TRACTION_REQUIRE_X11: "1"
+          TRACTION_REQUIRE_OPENCODE: "1"
         run: xvfb-run -a cargo test --workspace --no-fail-fast
       # macOS has no prompt-free injection signal: the injection test skips
       # loudly. Surface that in the job summary so it is never silent.
@@ -71,6 +83,14 @@ jobs:
         run: |
           cargo test -p traction-daemon --test redteam_attack2 --no-fail-fast -- --nocapture | tee attack2-skip.log
           grep 'SKIPPED (attack 2 real jiggler' attack2-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
+      # Red-team attack 1 needs the real `opencode`, installed on Linux only:
+      # elsewhere it reports a reason-coded skip, surfaced here.
+      - name: Report skipped attack 1 real OpenCode loop (macOS, Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p traction-daemon --test redteam_attack1 --no-fail-fast -- --nocapture | tee attack1-skip.log
+          grep 'SKIPPED (attack 1 scripted opencode loop' attack1-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Step 1d-ii: the zero-dependency OpenCode plugin (V1 + V2 in one file),
   # tested with Node's built-in runner against a real loopback HTTP server.
@@ -122,6 +142,9 @@ jobs:
     env:
       TRACTION_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       TRACTION_REQUIRE_DB: "1"
+      # Red-team attack 1 runs the real OpenCode (installed below); a missing
+      # binary fails instead of skipping.
+      TRACTION_REQUIRE_OPENCODE: "1"
       # S3a: the R2BlobStore round trip runs against a real S3-compatible
       # store, started below. TRACTION_REQUIRE_MINIO=1 forbids a silent skip.
       # (The MINIO names predate the switch to versitygw and are kept so the
@@ -135,6 +158,11 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install pinned toolchain
         run: rustup toolchain install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install OpenCode (pinned)
+        run: npm install -g opencode-ai@1.19.6
       # A service container cannot take a command, so the S3 store is started
       # in a step. MinIO no longer publishes images (minio/minio is gone from
       # Docker Hub and quay.io answers 401), so this is versitygw with its

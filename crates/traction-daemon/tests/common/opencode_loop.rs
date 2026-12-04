@@ -171,13 +171,19 @@ fn serve(stream: TcpStream, agent_requests: &AtomicUsize) -> std::io::Result<()>
     }
     if !offers_tools || last_role == "tool" {
         // OpenCode's title request, or the closing answer after a tool ran.
-        out += &chunk(json!({"role": "assistant", "content": "Loop step done."}), Value::Null);
+        out += &chunk(
+            json!({"role": "assistant", "content": "Loop step done."}),
+            Value::Null,
+        );
         out += &chunk(json!({}), json!("stop"));
     } else {
         let n = agent_requests.fetch_add(1, Ordering::Relaxed);
         // Harmless, read-only tool calls only.
-        let (tool, args) = if n % 2 == 0 {
-            ("bash", json!({"command": "ls", "description": "List the folder"}))
+        let (tool, args) = if n.is_multiple_of(2) {
+            (
+                "bash",
+                json!({"command": "ls", "description": "List the folder"}),
+            )
         } else {
             ("read", json!({"filePath": "TODO.txt"}))
         };
@@ -209,6 +215,9 @@ pub struct OpencodeSandbox {
     pub project_dir: PathBuf,
     env: Vec<(String, String)>,
     program: PathBuf,
+    /// Whether OpenCode has started once here (its first start installs the
+    /// plugin SDK from the npm registry into the config folder).
+    warm: std::cell::Cell<bool>,
 }
 
 impl OpencodeSandbox {
@@ -246,7 +255,9 @@ impl OpencodeSandbox {
             #[cfg(windows)]
             windows_env_key: format!("Software\\TractionTest\\attack1-{daemon_port}"),
         };
-        install.run().expect("the OpenCode installer writes the plugin");
+        install
+            .run()
+            .expect("the OpenCode installer writes the plugin");
         assert!(config_dir.join("plugins/traction.ts").is_file());
         std::fs::write(
             config_dir.join("opencode.json"),
@@ -270,10 +281,17 @@ impl OpencodeSandbox {
         let token = std::fs::read_to_string(data_dir.join(traction_daemon::TOKEN_FILE))
             .expect("the daemon's token");
         let path = |p: &Path| p.to_string_lossy().into_owned();
-        let mut env: Vec<(String, String)> = ["PATH", "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "LANG"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
-            .collect();
+        let mut env: Vec<(String, String)> = [
+            "PATH",
+            "SYSTEMROOT",
+            "SystemRoot",
+            "COMSPEC",
+            "PATHEXT",
+            "LANG",
+        ]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+        .collect();
         env.extend([
             ("HOME".into(), path(home)),
             ("USERPROFILE".into(), path(home)),
@@ -297,35 +315,53 @@ impl OpencodeSandbox {
             project_dir,
             env,
             program,
+            warm: std::cell::Cell::new(false),
         }
     }
 
     /// `opencode run <prompt>` as a script would run it: no TTY, no human.
     pub fn run_prompt(&self, prompt: &str) {
-        let mut child = Command::new(&self.program)
-            .args(["run", "-m", "loop/loop-1", prompt])
-            .current_dir(&self.project_dir)
-            .env_clear()
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn opencode");
-        let started = Instant::now();
-        loop {
-            match child.try_wait().expect("wait for opencode") {
-                Some(status) => {
-                    assert!(status.success(), "opencode run failed: {status}");
-                    return;
+        // A run that hangs (a script would time it out and go on) is killed
+        // and tried again; `compress_loop` only templates complete turns.
+        let log = self.home.join("tmp").join("opencode-run.log");
+        let mut last = String::new();
+        for _attempt in 0..3 {
+            let out = std::fs::File::create(&log).unwrap();
+            let mut child = Command::new(&self.program)
+                .args(["run", "-m", "loop/loop-1", prompt])
+                .current_dir(&self.project_dir)
+                .env_clear()
+                .envs(self.env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::null())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out)
+                .spawn()
+                .expect("spawn opencode");
+            let started = Instant::now();
+            // The cold start waits on the npm registry; later runs do not.
+            let limit = Duration::from_secs(if self.warm.get() { 60 } else { 300 });
+            loop {
+                match child.try_wait().expect("wait for opencode") {
+                    Some(status) if status.success() => {
+                        self.warm.set(true);
+                        return;
+                    }
+                    Some(status) => {
+                        last = format!("exited {status}");
+                        break;
+                    }
+                    None if started.elapsed() > limit => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        last = "timed out".into();
+                        break;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(50)),
                 }
-                None if started.elapsed() > Duration::from_secs(120) => {
-                    let _ = child.kill();
-                    panic!("opencode run timed out");
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
             }
         }
+        let tail = std::fs::read_to_string(&log).unwrap_or_default();
+        panic!("opencode run failed 3 times ({last}); last output:\n{tail}");
     }
 
     pub fn home(&self) -> &Path {
@@ -397,14 +433,25 @@ pub fn compress_loop(db: &Connection, project: &str, start_ms: u64, minutes: u64
     let mut turns: Vec<Vec<Row>> = Vec::new();
     for row in events {
         let starts_turn = is_session_start(&row)
-            || turns.last().is_none_or(|t| is_prompt(&row) && t.iter().any(is_prompt));
+            || turns
+                .last()
+                .is_none_or(|t| is_prompt(&row) && t.iter().any(is_prompt));
         if starts_turn {
             turns.push(Vec::new());
         }
         turns.last_mut().unwrap().push(row);
     }
+    // Only complete turns (a killed, retried run leaves a partial one).
+    turns.retain(|t| {
+        t.iter()
+            .any(|r| matches!(&r[6], rusqlite::types::Value::Text(x) if x == "TURN_END"))
+    });
+    assert!(!turns.is_empty(), "the real loop completed a turn");
     let total = minutes * 60_000 / TURN_PERIOD_MS;
-    let placeholders = (1..=20).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+    let placeholders = (1..=20)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut insert = db
         .prepare(&format!(
             "INSERT INTO traction_event ({EVENT_COLUMNS}) VALUES ({placeholders})"
@@ -412,7 +459,10 @@ pub fn compress_loop(db: &Connection, project: &str, start_ms: u64, minutes: u64
         .unwrap();
     for i in 0..total {
         let template = &turns[(i as usize) % turns.len()];
-        let prompt_at = template.iter().find(|r| is_prompt(r)).map_or(ts(&template[0]), ts);
+        let prompt_at = template
+            .iter()
+            .find(|r| is_prompt(r))
+            .map_or(ts(&template[0]), ts);
         let end_at = template
             .iter()
             .rfind(|r| matches!(&r[6], rusqlite::types::Value::Text(t) if t == "TURN_END"))

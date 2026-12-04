@@ -440,14 +440,33 @@ pub async fn sync_project(
         .shutdown()
         .unwrap();
     seed(data.path(), t0);
-    // The finalizer's clock is an argument: seal everything as of just after
-    // the last minute.
+    seal_and_sync(
+        server,
+        data,
+        home,
+        project,
+        t0 + MINUTES * MIN,
+        offline_after,
+    )
+    .await
+}
+
+/// Seals everything of a stopped daemon's data folder up to `end_ms`, pairs
+/// it with the server and syncs the whole chain. `home` is the daemon's
+/// `home_dir` (canonical). The finalizer's clock is an argument: everything
+/// is sealed as of just after `end_ms`.
+pub async fn seal_and_sync(
+    server: &TestServer,
+    data: tempfile::TempDir,
+    home: tempfile::TempDir,
+    project: &str,
+    end_ms: u64,
+    offline_after: Duration,
+) -> Synced {
+    let mut config = daemon_config(data.path(), home.path());
     let sealed = finalize_settled(
         data.path(),
-        t0 + MINUTES * MIN
-            + TRACTION_RULES_2.bucket_settle_ms
-            + TRACTION_RULES_2.context_fwd_ms()
-            + WINDOW,
+        end_ms + TRACTION_RULES_2.bucket_settle_ms + TRACTION_RULES_2.context_fwd_ms() + WINDOW,
     )
     .unwrap();
     assert!(sealed > 0);

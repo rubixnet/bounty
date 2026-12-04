@@ -105,19 +105,25 @@ fn attack1_a_real_opencode_prompt_loop_is_unverified_autonomous_time_with_no_cre
         sandbox.run_prompt(&loop_prompt(n));
     }
     assert!(
-        llm.agent_requests.load(std::sync::atomic::Ordering::Relaxed) >= REAL_TURNS,
+        llm.agent_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= REAL_TURNS,
         "the real OpenCode called the LLM for every prompt"
     );
     // The real plugin's posts reach the real daemon as real events.
     let live = daemon.live_db();
-    common::poll_until(Duration::from_secs(30), "the loop's TURN_END events", || {
-        (count(
-            &live,
-            "SELECT count(*) FROM traction_event
+    common::poll_until(
+        Duration::from_secs(30),
+        "the loop's TURN_END events",
+        || {
+            (count(
+                &live,
+                "SELECT count(*) FROM traction_event
              WHERE harness_id = 'opencode' AND event_type = 'TURN_END'",
-        ) >= REAL_TURNS as i64)
-            .then_some(())
-    });
+            ) >= REAL_TURNS as i64)
+                .then_some(())
+        },
+    );
     drop(live);
     let db = daemon.shutdown_and_open_db();
     for kind in ["PROMPT_SUBMIT", "TOOL_PRE", "TOOL_POST", "TURN_END"] {
