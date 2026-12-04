@@ -170,6 +170,40 @@ fn rules2_counts_the_cloud_session_but_not_the_local_one_in_one_minute() {
 }
 
 #[test]
+fn rules2_a_same_project_cloud_and_local_overlap_counts_as_cloud() {
+    let mut events = turn(
+        1,
+        T0,
+        T0 + 40_000,
+        "cloud",
+        HarnessId::ClaudeCode,
+        NetworkClass::CloudApi,
+    );
+    events.extend(turn(
+        10,
+        T0,
+        T0 + 40_000,
+        "local",
+        HarnessId::OpenCode,
+        NetworkClass::LocalModel,
+    ));
+    let b = run(&TRACTION_RULES_2, &events);
+    assert_eq!(at(&b, 0).agent_compute_sec, 40);
+    assert_eq!(at(&b, 0).agent_cloud_sec, Some(40));
+}
+
+#[test]
+fn rules2_a_mutation_only_bucket_has_no_human_agent_or_credit_seconds() {
+    let b = run(&TRACTION_RULES_2, &[manual_mutation(1, T0 + 1_000)]);
+    let bucket = at(&b, 0);
+    assert_eq!(bucket.file_mutations, Some(1));
+    assert_eq!(bucket.human_active_sec, 0);
+    assert_eq!(bucket.agent_compute_sec, 0);
+    assert_eq!(bucket.agent_cloud_sec, Some(0));
+    assert_eq!(bucket.struggle_credit_sec, 0);
+}
+
+#[test]
 fn rules2_cloud_seconds_never_exceed_agent_seconds() {
     let mut events = turn(
         1,
