@@ -864,3 +864,24 @@ async fn an_airtable_outage_or_a_private_repo_never_undoes_the_verdict() {
     assert_eq!(stored, 2);
     assert!(fake.records().is_empty());
 }
+
+#[tokio::test]
+async fn the_triage_colour_check_constraint_carries_the_colour_name() {
+    let Some(url) = database_url() else { return };
+    let server = start(&url, config("rev", &["rev"]), None).await;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint
+         WHERE conrelid = 'triage_decisions'::regclass AND contype = 'c'",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert!(
+        names.iter().any(|n| n == "triage_decisions_colour_check"),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("verdict")),
+        "stale name in {names:?}"
+    );
+}

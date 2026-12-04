@@ -272,6 +272,7 @@ pub fn review_page(
     colour: &str,
     reasons: &[String],
     pins: &[AnomalyPin],
+    note_max_chars: usize,
 ) -> String {
     let reasons = reasons
         .iter()
@@ -283,7 +284,7 @@ pub fn review_page(
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>Traction review: submission</title>\n\
 <link rel=\"stylesheet\" href=\"/review/style.css\">\n</head>\n\
-<body data-bundle=\"{id}\">\n\
+<body data-bundle=\"{id}\" data-note-max=\"{note_max_chars}\">\n\
 <header><h1>Traction review</h1><a href=\"/review/\">All submissions</a></header>\n\
 <main>\n\
 <section aria-labelledby=\"pins-h\"><h2 id=\"pins-h\">Anomaly Pins</h2>\n\
@@ -502,7 +503,7 @@ mod tests {
             pin(PinKind::ChainFailure, PinSeverity::Red, 1, 0),
             pin(PinKind::ZeroChangeStretch, PinSeverity::Yellow, 90, 60_000),
         ];
-        let html = review_page("b\"<x>", "red", &["anchor_missing".into()], &pins);
+        let html = review_page("b\"<x>", "red", &["anchor_missing".into()], &pins, 2000);
         let first = html.find("pin-red").expect("red pin");
         let second = html.find("pin-yellow").expect("yellow pin");
         assert!(first < second);
@@ -512,7 +513,10 @@ mod tests {
         assert!(html.contains("data-bundle=\"b&quot;&lt;x&gt;\""));
         assert!(!html.contains("<x>"));
         assert!(html.contains("tabindex=\"0\""));
-        assert!(!review_page("b", "green", &[], &[]).contains("pin-list"));
-        assert!(review_page("b", "green", &[], &[]).contains("No Anomaly Pins"));
+        // The note cap the form enforces is the server's, not a constant.
+        assert!(html.contains("data-note-max=\"2000\""));
+        assert!(review_page("b", "green", &[], &[], 10).contains("data-note-max=\"10\""));
+        assert!(!review_page("b", "green", &[], &[], 2000).contains("pin-list"));
+        assert!(review_page("b", "green", &[], &[], 2000).contains("No Anomaly Pins"));
     }
 }

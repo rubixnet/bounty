@@ -282,6 +282,11 @@ pub async fn verdicts(
     })))
 }
 
+/// A reviewer cannot give a Verdict on a submission they made themselves.
+fn is_self_review(submitter_user_id: &str, reviewer_user_id: &str) -> bool {
+    submitter_user_id == reviewer_user_id
+}
+
 /// `POST /v1/review/submissions/{id}/verdicts`: appends one Verdict. Needs
 /// the session, the CSRF token and a same-origin request; a reviewer cannot
 /// Verdict their own submission. The log only ever grows.
@@ -293,7 +298,7 @@ pub async fn append_verdict(
 ) -> Result<Response, ApiError> {
     let viewer = write_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
-    if s.user_id == viewer.user_id {
+    if is_self_review(&s.user_id, &viewer.user_id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "self_review"));
     }
     let request: VerdictRequest =
@@ -615,7 +620,13 @@ pub async fn page(
 ) -> Result<Response, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
-    let html = review_page(&bundle_id, &s.colour, &s.reasons, &ranked_pins(&s.pins));
+    let html = review_page(
+        &bundle_id,
+        &s.colour,
+        &s.reasons,
+        &ranked_pins(&s.pins),
+        state.config.review.note_max_chars,
+    );
     Ok(asset_response(
         "text/html; charset=utf-8",
         html.into_response(),
@@ -693,6 +704,14 @@ pub async fn frame(
 mod tests {
     use super::*;
     use crate::decision::{MinuteEvidence, Slot};
+
+    #[test]
+    fn a_reviewer_is_barred_only_from_their_own_submission() {
+        assert!(is_self_review("u1", "u1"));
+        assert!(!is_self_review("u1", "u2"));
+        assert!(!is_self_review("u1", "U1"));
+        assert!(!is_self_review("", "u1"));
+    }
 
     fn input(slots: Vec<Slot>) -> TriageInput {
         TriageInput {

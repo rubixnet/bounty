@@ -475,7 +475,8 @@
     "visual_proof_failure", "other_reviewed",
   ];
   var KINDS = ["approve", "deflate", "flag"];
-  var NOTE_MAX = 2000;
+  // The server's `[review] note_max_chars`, rendered into the page.
+  var NOTE_MAX = Number(document.body.getAttribute("data-note-max")) || 2000;
   var VERDICT_ERRORS = {
     self_review: "You cannot give a Verdict on your own submission.",
     reason_required: "Pick at least one reason.",
