@@ -400,3 +400,57 @@ fn check_content_free(value: &serde_json::Value, enums: &[&str], answer: &str) {
         _ => {}
     }
 }
+
+/// Step 1e: a Device Pause row is three integers (start, planned end, early
+/// Resume), never text. The table's columns are all `INTEGER` (and the table
+/// is `STRICT`), every stored cell is an integer or null, and the data
+/// folder's path (a canary) is in no cell.
+#[test]
+fn device_pause_rows_carry_integers_only() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join(FILE_STEM);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut daemon = TestDaemon::start_with(|c| c.data_dir = dir.clone());
+    let now = common::wall_ms();
+    daemon.pause_device(Some(now + 3_600_000));
+    daemon.resume_device();
+    daemon.pause_device(None);
+    daemon.shutdown();
+
+    let db = common::open_db_read_only(&dir);
+    let mut stmt = db
+        .prepare("SELECT name, type FROM pragma_table_info('device_pause') ORDER BY cid")
+        .unwrap();
+    let columns: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        columns,
+        ["from_ms", "until_ms", "resumed_ms"]
+            .map(|name| (name.to_owned(), "INTEGER".to_owned()))
+            .to_vec()
+    );
+    let strict: i64 = db
+        .query_row(
+            "SELECT strict FROM pragma_table_list('device_pause')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(strict, 1);
+    let (rows, text_cells): (i64, i64) = db
+        .query_row(
+            "SELECT count(*),
+                    count(*) FILTER (WHERE typeof(from_ms) <> 'integer'
+                                        OR typeof(until_ms) NOT IN ('integer', 'null')
+                                        OR typeof(resumed_ms) NOT IN ('integer', 'null'))
+             FROM device_pause",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, 2);
+    assert_eq!(text_cells, 0);
+}

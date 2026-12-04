@@ -168,6 +168,34 @@ impl TestDaemon {
         });
     }
 
+    /// Starts a Device Pause now, until `until_ms` (`None` = until Resume),
+    /// through the Router's queue. Returns once it is committed.
+    pub fn pause_device(&self, until_ms: Option<i64>) -> traction_daemon::DevicePauseStatus {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .device_pause(wall_ms(), until_ms)
+            .expect("the Router answers")
+    }
+
+    /// Ends the Device Pause now (a no-op when not paused).
+    pub fn resume_device(&self) -> traction_daemon::DevicePauseStatus {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .device_resume(wall_ms())
+            .expect("the Router answers")
+    }
+
+    /// The Device Pause state now.
+    pub fn device_status(&self) -> traction_daemon::DevicePauseStatus {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .device_pause_status(wall_ms())
+            .expect("the Router answers")
+    }
+
     /// Graceful shutdown: flushes pending events, then stops. Idempotent.
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -200,6 +228,15 @@ impl TestDaemon {
             (rows.len() == count).then_some(rows)
         })
     }
+}
+
+/// The wall clock, as the signed milliseconds the daemon stores.
+pub fn wall_ms() -> i64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    i64::try_from(ms).expect("fits")
 }
 
 /// How long a test waits for the watcher: generous, for loaded CI runners.
@@ -805,4 +842,4 @@ pub fn assert_no_file_contains(data_dir: &Path, needle: &str) -> Vec<String> {
 /// The daemon's current SQLite `user_version` (the number of migrations in
 /// `storage::MIGRATIONS`). Bump it here, once, when a migration is appended.
 #[allow(dead_code)]
-pub const LATEST_SCHEMA_VERSION: i64 = 17;
+pub const LATEST_SCHEMA_VERSION: i64 = 18;
