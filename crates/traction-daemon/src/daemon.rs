@@ -480,16 +480,28 @@ impl DaemonHandle {
     /// planned end. Blocks until the Router has applied and committed it;
     /// `None` when the Router is busy or gone. The bus routes (ticket 03)
     /// send the same command through the Router's queue.
+    ///
+    /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
+    /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
+    /// asynchronously instead.
     pub fn device_pause(&self, from_ms: i64, until_ms: Option<i64>) -> Option<DevicePauseStatus> {
         self.device_pause_command(DevicePauseCommand::Pause { from_ms, until_ms })
     }
 
     /// Ends the Device Pause at `at_ms` (now); a no-op when not paused.
+    ///
+    /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
+    /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
+    /// asynchronously instead.
     pub fn device_resume(&self, at_ms: i64) -> Option<DevicePauseStatus> {
         self.device_pause_command(DevicePauseCommand::Resume { at_ms })
     }
 
     /// Whether the device is paused at `now_ms`, and until when.
+    ///
+    /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
+    /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
+    /// asynchronously instead.
     pub fn device_pause_status(&self, now_ms: i64) -> Option<DevicePauseStatus> {
         self.device_pause_command(DevicePauseCommand::Status { now_ms })
     }

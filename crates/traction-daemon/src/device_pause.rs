@@ -84,7 +84,10 @@ impl DevicePauseHandle {
     }
 
     /// Whether any span overlaps `[start_ms, end_ms)`: a Presence Minute
-    /// that straddles a boundary is dropped.
+    /// that straddles a boundary is dropped, once the Router has published
+    /// the span. A minute completed in the few milliseconds between the
+    /// Pause request and that publication can still be stored (a race, not
+    /// a guarantee).
     pub fn overlaps(&self, start_ms: i64, end_ms: i64) -> bool {
         self.rows()
             .iter()
@@ -156,7 +159,8 @@ impl DevicePause {
         let mut writes = Vec::new();
         let mut entered = false;
         if let Some(row) = self.rows.last_mut().filter(|row| row.active_at(from_ms)) {
-            row.until_ms = until_ms;
+            // A clock that stepped back never ends the span before it began.
+            row.until_ms = until_ms.map(|until| until.max(row.from_ms + 1));
             writes.push(*row);
         } else {
             writes.extend(self.close_expired());
@@ -168,7 +172,7 @@ impl DevicePause {
                 .map_or(from_ms, |r| from_ms.max(r.from_ms + 1));
             let row = DevicePauseRow {
                 from_ms,
-                until_ms,
+                until_ms: until_ms.map(|until| until.max(from_ms + 1)),
                 resumed_ms: None,
             };
             self.rows.push(row);
@@ -274,6 +278,34 @@ mod tests {
         let applied = pause.pause(100, None);
         assert!(applied.entered);
         assert_eq!(applied.writes[0].from_ms, 101);
+    }
+
+    fn assert_rows_valid(pause: &DevicePause, applied: &Applied) {
+        for row in applied.writes.iter().chain(&pause.rows) {
+            assert!(row.until_ms.is_none_or(|u| u >= row.from_ms), "{row:?}");
+            assert!(row.resumed_ms.is_none_or(|r| r >= row.from_ms), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_clock_stepped_back_never_writes_an_end_before_the_start() {
+        // Replacing the planned end of an active span.
+        let mut pause = DevicePause::new(Vec::new());
+        pause.pause(1_000, None);
+        let applied = pause.pause(500, Some(600));
+        assert!(!applied.entered);
+        assert_rows_valid(&pause, &applied);
+        assert_eq!(applied.writes[0].from_ms, 1_000);
+        // Resume with a backwards clock.
+        let applied = pause.resume(100);
+        assert_rows_valid(&pause, &applied);
+        // A new span after a stepped-back clock, whose start is bumped.
+        let mut pause = DevicePause::new(Vec::new());
+        pause.pause(1_000, None);
+        pause.resume(1_500);
+        let applied = pause.pause(900, Some(1_200));
+        assert!(applied.entered);
+        assert_rows_valid(&pause, &applied);
     }
 
     #[test]
