@@ -100,7 +100,7 @@ pub use capture::settings::{
 pub use capture::triggers::{EventTriggers, RateFloor, read_activity};
 pub use capture::vault::{VAULT_DIR, VAULT_KEY_FILE};
 #[doc(hidden)]
-pub use capture::vault::{VaultKey, frame_path, read_frame};
+pub use capture::vault::{VaultKey, frame_path, read_frame, write_frame};
 pub use capture::{
     CAPTURE_ACTIVE_WINDOW, CAPTURE_CHILD_TIMEOUT, CAPTURE_MIN_GAP, CAPTURE_NONCE_MAX_AGE,
     DEFAULT_VAULT_MAX_BYTES, DEFAULT_WEBP_QUALITY, DHASH_SKIP_DISTANCE, RETENTION_INTERVAL,

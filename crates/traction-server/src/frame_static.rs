@@ -44,8 +44,9 @@ pub fn luma_stddev(pixels: &[u8], channels: usize) -> Option<f64> {
 }
 
 /// Counts the near-uniform and duplicate Frames of `frames`. A Frame that does
-/// not decode, is animated, oversize or over budget is counted only in
-/// `skipped_frames`.
+/// not decode, is animated or oversize is counted in `skipped_frames` and in
+/// `undecodable_frames` (a verified Frame the check cannot see: Yellow
+/// `frame_check_failed`); one over the pixel budget only in `skipped_frames`.
 ///
 /// The work is bounded: each Frame's header pixels are charged to
 /// `pixel_budget` before it is decoded, and a Frame that would overspend it
@@ -61,11 +62,13 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u
     for frame in frames {
         let Ok(mut decoder) = WebPDecoder::new(Cursor::new(frame.webp)) else {
             out.skipped_frames += 1;
+            out.undecodable_frames += 1;
             continue;
         };
         let (width, height) = decoder.dimensions();
         if decoder.is_animated() || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
             out.skipped_frames += 1;
+            out.undecodable_frames += 1;
             continue;
         }
         let cost = u64::from(width) * u64::from(height);
@@ -79,11 +82,13 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u
         let channels = if decoder.has_alpha() { 4 } else { 3 };
         let Some(size) = decoder.output_buffer_size() else {
             out.skipped_frames += 1;
+            out.undecodable_frames += 1;
             continue;
         };
         let mut pixels = vec![0u8; size];
         if decoder.read_image(&mut pixels).is_err() {
             out.skipped_frames += 1;
+            out.undecodable_frames += 1;
             continue;
         }
         out.checked_frames += 1;
@@ -149,9 +154,23 @@ mod tests {
             out,
             FrameStatic {
                 skipped_frames: 1,
+                undecodable_frames: 1,
                 ..FrameStatic::default()
             }
         );
+    }
+
+    #[test]
+    fn budget_skips_are_not_undecodable_frames() {
+        let out = check(
+            &[VerifiedFrame {
+                frame_hash: "a",
+                webp: FIXTURE,
+            }],
+            2.0,
+            1000,
+        );
+        assert_eq!((out.skipped_frames, out.undecodable_frames), (1, 0));
     }
 
     fn blank_webp(side: u32) -> Vec<u8> {

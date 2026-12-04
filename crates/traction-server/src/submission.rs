@@ -707,6 +707,7 @@ fn frame_check_or_unavailable(
         );
         crate::decision::FrameStatic {
             skipped_frames: sat32(sampled_frames as u64),
+            check_failed: true,
             ..Default::default()
         }
     })
@@ -738,6 +739,7 @@ mod frame_check_tests {
         assert_eq!(out.skipped_frames, 7);
         assert_eq!(out.checked_frames, 0);
         assert_eq!(out.static_frames, 0);
+        assert!(out.check_failed, "the failure is explicit, not inferred");
     }
 
     #[tokio::test]
@@ -748,6 +750,8 @@ mod frame_check_tests {
             duplicate_frames: 0,
             static_frames: 1,
             skipped_frames: 2,
+            undecodable_frames: 0,
+            check_failed: false,
         };
         let joined = tokio::task::spawn_blocking(move || done).await;
         assert_eq!(frame_check_or_unavailable(joined, 6), done);

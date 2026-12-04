@@ -651,7 +651,7 @@ An Anomaly Pin (`traction-core::audit::AnomalyPin`, canonical lower-snake JSON):
 
 ```text
 { "kind": "chain_failure" | "redacted_share" | "impossible_offline_cloud_session"
-        | "synthetic_hid" | "zero_change_stretch" | "static_frames" | "engine_reason",
+        | "synthetic_hid" | "zero_change_stretch" | "static_frames" | "frame_check_failed" | "engine_reason",
   "start_ms": u64, "end_ms": u64 (exclusive; 0..0 when the bundle has no minutes),
   "severity": "info" | "yellow" | "red",
   "reason_code": "<stable code>",
@@ -669,6 +669,7 @@ An Anomaly Pin (`traction-core::audit::AnomalyPin`, canonical lower-snake JSON):
 | `synthetic_hid` | signed `injected_hid_detected` minutes | red or yellow by `red_injected_share` of the injected minutes' signed time (an injected minute credits no Human Active Time, so its whole `human + agent` time counts) | run of minutes |
 | `zero_change_stretch` | signed `file_mutations`, `commits_human`, `commits_agent` vs `human_active_sec`, `agent_compute_sec` | yellow | stretch of at least `zero_change_stretch_minutes` (magnitude: minutes) |
 | `static_frames` | decoded verified Frame pixels, in memory only (`frame_static`): near-uniform images (luma stddev at or below `static_frame_max_luma_stddev`) and repeats of an earlier Frame's pixels or `frame_hash` | yellow | static Frames at or above `static_frame_share` of at least `static_frame_min_frames` checked Frames (magnitude: static Frames). Yellow only; a flat idle desktop can trip it. The check samples at most `static_frame_max_checked` Frames evenly and stops at `static_frame_pixel_budget` decoded pixels, so the share is over the Frames actually checked |
+| `frame_check_failed` | the static Frame check (`frame_static`) did not run to completion: its blocking task panicked or was cancelled, or a hash-verified Frame would not decode (undecodable, animated or oversize); skips for the sample or pixel budget never raise it | yellow | `FrameStatic.check_failed` or `undecodable_frames > 0` (magnitude: undecodable Frames). Yellow only, never Red on its own: a Frame the check cannot see must not read as a clean one |
 | `engine_reason` | a colour-changing reason with no stretch of its own: `clock_skew`, `key_discontinuity`, `late_anchor`, `frame_timing_mismatch` (info below its share), `multi_device_overlap`, `self_built`, `low_credit_ratio`, `unanchored_tail`, `offline_buffered`, and Jev `jev_*` / `frame_skip_share` / `engine_error` codes | by the engine's colour for it | submission |
 
 **`HeuristicEngine` (`heuristic/2`).** Pure function of `TriageInput`, zero network. New reason codes: `zero_change_stretch` (Yellow), `impossible_offline_cloud_session` (Yellow), `redacted_share` (Yellow), `repo_visibility_changed` (flag only, never changes the colour). `long_run_without_marks` is retired (`docs/adr/0008`). `JevEngine` is unchanged: it can only escalate and is still skipped when Red.

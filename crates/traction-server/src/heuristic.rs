@@ -294,6 +294,11 @@ impl HeuristicEngine {
         {
             yellow.push(reasons::STATIC_FRAMES.to_owned());
         }
+        // A check that did not run, or a verified Frame it could not decode,
+        // must not read as clean: Yellow, never Red on its own.
+        if st.check_failed || st.undecodable_frames > 0 {
+            yellow.push(reasons::FRAME_CHECK_FAILED.to_owned());
+        }
         if timing.local_jitter_frames > 0 {
             info.push(reasons::LOCAL_JITTER_FRAMES.to_owned());
         }
@@ -881,5 +886,37 @@ mod tests {
         let (colour, why) = with(0, 10);
         assert_eq!(colour, TriageColour::Green);
         assert_eq!(why, vec![reasons::LOCAL_JITTER_FRAMES.to_owned()]);
+    }
+
+    #[test]
+    fn a_failed_or_undecodable_frame_check_is_yellow_and_never_red() {
+        let with = |st: crate::decision::FrameStatic| {
+            let mut input = green_input();
+            input.frame_static = st;
+            verdict_of(&input)
+        };
+        let (colour, why) = with(crate::decision::FrameStatic {
+            check_failed: true,
+            skipped_frames: 5,
+            ..Default::default()
+        });
+        assert_eq!(colour, TriageColour::Yellow);
+        assert!(why.contains(&reasons::FRAME_CHECK_FAILED.to_owned()));
+        let (colour, why) = with(crate::decision::FrameStatic {
+            checked_frames: 9,
+            skipped_frames: 1,
+            undecodable_frames: 1,
+            ..Default::default()
+        });
+        assert_eq!(colour, TriageColour::Yellow, "never Red on its own");
+        assert!(why.contains(&reasons::FRAME_CHECK_FAILED.to_owned()));
+        // Frames skipped only for the budget are a deliberate bound.
+        let (colour, why) = with(crate::decision::FrameStatic {
+            checked_frames: 9,
+            skipped_frames: 40,
+            ..Default::default()
+        });
+        assert_eq!(colour, TriageColour::Green);
+        assert!(!why.contains(&reasons::FRAME_CHECK_FAILED.to_owned()));
     }
 }

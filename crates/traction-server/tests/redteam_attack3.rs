@@ -107,6 +107,41 @@ fn legitimate(dir: &Path, t0: u64) {
     seed_frames(dir, t0, &FRAME_WINDOWS);
 }
 
+/// A fork that ships legitimate Frames plus one whose bytes are not a WebP at
+/// all but whose salted `frame_hash` is correct, so the bundle verifies and
+/// only the server-side decode can notice. Without a pin for it, a Frame that
+/// breaks (or panics) the decoder would be a free way to hide a blank screen.
+fn undecodable(dir: &Path, t0: u64) {
+    seed_project_a(dir, t0);
+    seed_frames(dir, t0, &FRAME_WINDOWS);
+    let key = traction_daemon::VaultKey::load(dir).unwrap().unwrap();
+    let at = t0 + FRAME_WINDOWS[0] * WINDOW + 50_000;
+    let webp: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 not a decodable bitstream";
+    let salt = [0x5au8; traction_core::FRAME_SALT_LEN];
+    let hash = traction_core::frame_hash(webp, &salt);
+    let frame_id = traction_core::frame_id(at, 0).unwrap();
+    traction_daemon::write_frame(dir, &key, &frame_id, &hash, &salt, webp).unwrap();
+    assert!(
+        traction_daemon::record_frame(
+            dir,
+            traction_daemon::FrameRecordWrite {
+                record: traction_core::FrameRecord {
+                    frame_id: frame_id.clone(),
+                    frame_hash: traction_core::frame_hash_hex(webp, &salt),
+                    captured_at_ms: at,
+                    trigger: traction_core::FrameTrigger::ToolFail,
+                    scheduled_at_ms: None,
+                    nonce_id: None,
+                },
+                width: 1280,
+                height: 800,
+                vault_file: traction_daemon::frame_path(dir, &frame_id),
+            },
+        )
+        .unwrap()
+    );
+}
+
 struct Submitted {
     stack: Stack,
     bundle: String,
@@ -215,4 +250,23 @@ async fn attack3_legitimate_varied_frames_get_no_static_frames_pin() {
     );
     let page = s.page().await;
     assert!(pin_with(&page, "static_frames").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn attack3_a_hash_verified_but_undecodable_frame_is_a_yellow_frame_check_failed_pin() {
+    let Some(s) = submit_forged(undecodable).await else {
+        return;
+    };
+    let (colour, failure, reasons) = s.triage().await;
+    assert_eq!(failure, None, "the bundle verifies: {reasons:?}");
+    assert_eq!(colour, "yellow", "{reasons:?}");
+    assert!(
+        reasons.contains(&"frame_check_failed".to_owned()),
+        "{reasons:?}"
+    );
+    let page = s.page().await;
+    let pin = pin_with(&page, "frame_check_failed")
+        .unwrap_or_else(|| panic!("a frame_check_failed pin in {page}"));
+    assert!(pin.starts_with("pin-yellow\">"), "{pin}");
+    assert!(!page.contains("pin-red"), "{page}");
 }

@@ -166,6 +166,17 @@ pub fn build_pins(input: &TriageInput, triage: &Triage, c: &Heuristic) -> Vec<An
         ));
     }
 
+    // A failed or blind Frame check (attack 3 evasion): one pin, ranked by the
+    // number of Frames it could not decode.
+    if fired(reasons::FRAME_CHECK_FAILED) {
+        pins.push(whole(
+            PinKind::FrameCheckFailed,
+            PinSeverity::Yellow,
+            reasons::FRAME_CHECK_FAILED,
+            Some(u64::from(input.frame_static.undecodable_frames)),
+        ));
+    }
+
     // Colour-changing engine reasons with no stretch of their own.
     let flags = &input.flags;
     let timing = &input.frame_timing;
@@ -300,6 +311,7 @@ mod tests {
             duplicate_frames: 4,
             uniform_frames: 0,
             skipped_frames: 0,
+            ..Default::default()
         };
         let (triage, pins) = pins_of(&input);
         assert_eq!(triage.colour, TriageColour::Yellow);
@@ -316,6 +328,40 @@ mod tests {
         input.frame_static = crate::decision::FrameStatic {
             checked_frames: 3,
             static_frames: 3,
+            ..Default::default()
+        };
+        assert!(pins_of(&input).1.is_empty());
+    }
+
+    #[test]
+    fn a_failed_or_undecodable_frame_check_is_one_yellow_pin_and_a_budget_skip_nothing() {
+        let mut input = input_of((0..40).map(evidence).collect());
+        input.frame_static = crate::decision::FrameStatic {
+            checked_frames: 2,
+            skipped_frames: 3,
+            undecodable_frames: 3,
+            ..Default::default()
+        };
+        let (triage, pins) = pins_of(&input);
+        assert_eq!(triage.colour, TriageColour::Yellow);
+        let pin = pins
+            .iter()
+            .find(|p| p.kind == PinKind::FrameCheckFailed)
+            .expect("a frame check failed pin");
+        assert_eq!(pin.reason_code, reasons::FRAME_CHECK_FAILED);
+        assert_eq!(pin.severity, PinSeverity::Yellow);
+        assert_eq!(pin.magnitude, Some(3));
+        input.frame_static = crate::decision::FrameStatic {
+            check_failed: true,
+            skipped_frames: 9,
+            ..Default::default()
+        };
+        let pins = pins_of(&input).1;
+        assert!(pins.iter().any(|p| p.kind == PinKind::FrameCheckFailed));
+        // Budget skips alone are a deliberate bound, not a failure.
+        input.frame_static = crate::decision::FrameStatic {
+            checked_frames: 3,
+            skipped_frames: 50,
             ..Default::default()
         };
         assert!(pins_of(&input).1.is_empty());

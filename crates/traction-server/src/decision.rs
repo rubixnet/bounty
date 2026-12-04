@@ -74,6 +74,11 @@ pub mod reasons {
     /// `[heuristic] static_frame_share` of the checked Frames (and at least
     /// `static_frame_min_frames`); never Red on its own.
     pub const STATIC_FRAMES: &str = "static_frames";
+    /// Yellow (5c): the static Frame check could not run to completion, because
+    /// its task panicked or was cancelled, or because a hash-verified Frame
+    /// would not decode (a Frame the check cannot see must not read as clean).
+    /// Budget skips never raise it; never Red on its own.
+    pub const FRAME_CHECK_FAILED: &str = "frame_check_failed";
     /// Informational: scheduled Frames from local jitter (no nonce).
     pub const LOCAL_JITTER_FRAMES: &str = "local_jitter_frames";
     /// Informational: an `expired` claim on a Frame younger than 45 days
@@ -243,6 +248,15 @@ pub struct FrameStatic {
     /// animated or undecodable): a reviewer sees when the check was truncated.
     #[serde(default)]
     pub skipped_frames: u32,
+    /// Of the skipped, hash-verified Frames that could not be examined for a
+    /// reason other than the deliberate sample and pixel budget: undecodable,
+    /// animated or oversize. Never a budget skip.
+    #[serde(default)]
+    pub undecodable_frames: u32,
+    /// The blocking check task panicked or was cancelled: no Frame was
+    /// examined. Explicit, never inferred from the counts.
+    #[serde(default)]
+    pub check_failed: bool,
 }
 
 /// Anchor-derived flags, counted over the submitted Project.

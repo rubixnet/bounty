@@ -22,6 +22,8 @@ pub enum PinKind {
     ZeroChangeStretch,
     /// Near-uniform or duplicate Frames over the configured share (Yellow).
     StaticFrames,
+    /// The static Frame check failed or met an undecodable Frame (Yellow).
+    FrameCheckFailed,
     /// A colour-changing reason code of the engine with no stretch of its own
     /// (`clock_skew`, `key_discontinuity`, `late_anchor`, ...).
     EngineReason,
