@@ -15,8 +15,9 @@
 //!
 //! Memory semantics (the gate uses each OS's true RSS analogue):
 //! - Linux: `VmRSS` gated (resident pages incl. shared); `RssAnon` recorded.
-//! - macOS: `ri_resident_size` gated; `ri_phys_footprint` recorded. Pages are
-//!   16 KiB on Apple Silicon, so page-granular figures round in big steps.
+//! - macOS: `ri_phys_footprint` gated; `ri_resident_size` recorded (it counts
+//!   shared framework `__TEXT` pages, ~12 MiB of the daemon's figure; human
+//!   decision after ticket 01). Pages are 16 KiB on Apple Silicon.
 //! - Windows: `WorkingSetSize` gated (includes shared DLL pages);
 //!   `PrivateUsage` recorded.
 //!
@@ -53,7 +54,7 @@ const fn metric_names() -> (&'static str, &'static str) {
     if cfg!(target_os = "linux") {
         ("VmRSS", "RssAnon")
     } else if cfg!(target_os = "macos") {
-        ("resident_size", "phys_footprint")
+        ("phys_footprint", "resident_size")
     } else {
         ("WorkingSetSize", "PrivateUsage")
     }
@@ -189,8 +190,8 @@ fn read_process(pid: u32) -> std::io::Result<Reading> {
     let ticks = info.ri_user_time.saturating_add(info.ri_system_time);
     let cpu_ns = u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom);
     Ok(Reading {
-        gated_bytes: info.ri_resident_size,
-        recorded_bytes: info.ri_phys_footprint,
+        gated_bytes: info.ri_phys_footprint,
+        recorded_bytes: info.ri_resident_size,
         cpu_ns: u64::try_from(cpu_ns).unwrap_or(u64::MAX),
     })
 }
@@ -628,6 +629,40 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(read_process(pid).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_gates_phys_footprint_and_records_resident_size() {
+        assert_eq!(metric_names(), ("phys_footprint", "resident_size"));
+        let raw = |pid: libc::c_int| {
+            // SAFETY: zeroed is valid for this C struct; the kernel fills it.
+            let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pid_rusage(
+                    pid,
+                    libc::RUSAGE_INFO_V4,
+                    (&raw mut info).cast::<libc::rusage_info_t>(),
+                )
+            };
+            assert_eq!(rc, 0);
+            (info.ri_phys_footprint, info.ri_resident_size)
+        };
+        let pid = std::process::id();
+        let (fp_before, res_before) = raw(pid as libc::c_int);
+        let r = read_process(pid).unwrap();
+        let (fp_after, res_after) = raw(pid as libc::c_int);
+        let slack = MIB;
+        assert!(
+            r.gated_bytes + slack >= fp_before.min(fp_after)
+                && r.gated_bytes <= fp_before.max(fp_after) + slack,
+            "gated must be phys_footprint: {r:?} {fp_before} {fp_after}"
+        );
+        assert!(
+            r.recorded_bytes + slack >= res_before.min(res_after)
+                && r.recorded_bytes <= res_before.max(res_after) + slack,
+            "recorded must be resident_size: {r:?} {res_before} {res_after}"
+        );
     }
 
     #[cfg(target_os = "linux")]
