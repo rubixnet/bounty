@@ -26,7 +26,7 @@ use opencode_loop::*;
 use rusqlite::Connection;
 
 const LOOP_MINUTES: u64 = HOURS * 60;
-/// Real `opencode run`s (about ten seconds each).
+/// Real `opencode run`s (a few seconds each once warm).
 const REAL_TURNS: usize = 4;
 
 struct Submitted {

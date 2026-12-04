@@ -6,8 +6,8 @@
 //!
 //! The LLM is a local OpenAI-compatible test server (an external service),
 //! OpenCode runs in a temp sandbox (never the user's config or auth). Time is
-//! compressed by re-timing the loop's REAL recorded events to a prompt a
-//! minute over hours (see `common/opencode_loop.rs` for why and how).
+//! compressed by re-timing the loop's REAL recorded events to a prompt every
+//! three minutes over hours (see `common/opencode_loop.rs` for why and how).
 //!
 //! Without `opencode` on PATH the test prints
 //! `SKIPPED (attack 1 scripted opencode loop): reason=<code>`;
@@ -28,7 +28,7 @@ use traction_core::TRACTION_RULES_2;
 use traction_daemon::{DB_FILE, finalize_settled};
 
 const MIN: u64 = 60_000;
-/// Real `opencode run`s (about two seconds each).
+/// Real `opencode run`s (a few seconds each once warm).
 const REAL_TURNS: usize = 6;
 const HOURS_MINUTES: u64 = 3 * 60;
 
