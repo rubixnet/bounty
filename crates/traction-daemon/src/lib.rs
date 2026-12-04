@@ -16,6 +16,7 @@ mod config;
 mod content_metrics;
 mod coverage;
 mod daemon;
+mod device_pause;
 mod event_id;
 mod exclusions;
 mod finalizer;
@@ -119,6 +120,7 @@ pub use config::{
 #[cfg(unix)]
 pub use config::{DATA_DIR_SOCKET_FILE, RUNTIME_SOCKET_FILE, default_socket_path};
 pub use daemon::{DaemonHandle, ShutdownError, StartError, start};
+pub use device_pause::DevicePauseStatus;
 pub use exclusions::{DEPENDENCY_FOLDERS, PROJECT_MARKER_EXTENSION, PROJECT_MARKERS};
 pub use finalizer::FinalizerSettings;
 #[doc(hidden)]

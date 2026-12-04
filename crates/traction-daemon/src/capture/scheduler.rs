@@ -30,6 +30,7 @@ use super::{
     retention, runner,
 };
 use crate::clock::now_ms;
+use crate::device_pause::DevicePauseHandle;
 use crate::log;
 use crate::storage::{FrameRecordWrite, WriteOp};
 use crate::writer::WriterSender;
@@ -127,6 +128,7 @@ pub fn spawn(
     writer: WriterSender,
     in_flight: InFlight,
     settings: CaptureSettings,
+    device_pause: DevicePauseHandle,
 ) -> std::io::Result<CaptureThread> {
     let program = match &settings.program {
         Some(program) => program.clone(),
@@ -167,7 +169,16 @@ pub fn spawn(
                 let proof = VisualProof::load(&data_dir);
                 // Off, unsupported here or not permitted by the OS: no
                 // children. Everything restarts when it is usable again.
-                let usable = proof.enabled && grab::support().is_ok() && grab::permission_granted();
+                // A Device Pause takes no screenshot at all, and what happened
+                // during it (a trigger, an active Project) is forgotten, so
+                // nothing is grabbed on Resume for the paused time.
+                let paused = device_pause.is_paused_at(i64::try_from(now).unwrap_or(i64::MAX));
+                let usable = grab_allowed(
+                    proof.enabled,
+                    paused,
+                    grab::support().is_ok(),
+                    grab::permission_granted,
+                );
                 if !usable {
                     engine.reset();
                     events = EventTriggers::new(now);
@@ -228,6 +239,19 @@ pub fn spawn(
             }
         })?;
     Ok(CaptureThread { stop, handle })
+}
+
+/// Whether this tick may look at the screen. Visual proof must be on, the
+/// OS must support and permit grabs, and no Device Pause may be running.
+/// The permission check is only asked once the cheaper answers allow it,
+/// and never during a pause.
+fn grab_allowed(
+    enabled: bool,
+    device_paused: bool,
+    supported: bool,
+    permitted: impl FnOnce() -> bool,
+) -> bool {
+    enabled && !device_paused && supported && permitted()
 }
 
 /// Sleeps up to `pause`; `false` when the thread must stop.
@@ -318,6 +342,23 @@ fn frame_op(data_dir: &Path, report: Option<&ChildReport>, attempt: &Attempt) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_pause_forbids_every_grab_and_skips_the_permission_check() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        let permitted = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(!grab_allowed(true, true, true, permitted));
+        assert_eq!(asked.get(), 0, "a paused tick never asks the OS");
+        assert!(grab_allowed(true, false, true, permitted));
+        assert_eq!(asked.get(), 1);
+        assert!(!grab_allowed(false, false, true, permitted));
+        assert!(!grab_allowed(true, false, false, permitted));
+        assert!(!grab_allowed(true, false, true, || false));
+    }
 
     #[test]
     fn the_in_flight_window_holds_back_sealing_it() {

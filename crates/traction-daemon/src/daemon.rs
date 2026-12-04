@@ -29,6 +29,7 @@ use crate::claude_code::tailer::{self, TailerThread};
 use crate::codex;
 use crate::commits::{self, CommitObserver};
 use crate::config::{DaemonConfig, GLOBAL_IGNORE_FILE};
+use crate::device_pause::DevicePauseStatus;
 use crate::exclusions::Exclusions;
 use crate::finalizer::{self, FinalizerThread};
 use crate::git::Git;
@@ -36,7 +37,7 @@ use crate::http::Listeners;
 use crate::lock::{InstanceLock, LockError};
 use crate::opencode::poller::{self as opencode_poller, PollerThread};
 use crate::presence::{self, PresenceSensor};
-use crate::router::{self, Router, RouterThread};
+use crate::router::{self, DevicePauseCommand, Router, RouterSender, RouterThread};
 use crate::secret::DeviceSecret;
 use crate::signing_key;
 #[cfg(unix)]
@@ -71,6 +72,9 @@ pub struct DaemonHandle {
     /// The Visual Proof Mode scheduler.
     capture: Option<crate::capture::scheduler::CaptureThread>,
     sync: Option<SyncThread>,
+    /// The Router's queue, for the Device Pause API. Dropped first when the
+    /// daemon stops, so it never holds the Router open.
+    control: Option<RouterSender>,
     router: Option<RouterThread>,
     writer: Option<WriterThread>,
     #[cfg(unix)]
@@ -165,6 +169,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let in_flight = crate::capture::scheduler::InFlight::new();
     let mut router = Router::new(git, exclusions, device_secret, writer_sender, registry);
     router.set_attribution_timing(&config.watcher);
+    let device_pause = router.device_pause_handle();
     // Re-attach every stored (non-merged) Project before anything can edit
     // unobserved; later registrations attach on the Router thread before
     // they are answered.
@@ -281,6 +286,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     };
 
     let hints = tailer_thread.as_ref().map(tailer::hints);
+    let control = router_sender.clone();
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
             .with_transcript_hints(hints)
@@ -310,6 +316,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         Err(error) => {
             // The closure (and its Router sender) was dropped; flush the
             // watcher, then let the Router, then the writer, exit.
+            drop(control);
             if let Some(tailer) = tailer_thread {
                 let _ = tailer.stop();
             }
@@ -334,6 +341,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             presence::detect(),
             presence_writer,
             config.presence.subslot,
+            device_pause.clone(),
         ) {
             Ok(sensor) => Some(sensor),
             Err(error) => {
@@ -368,6 +376,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             capture_writer,
             in_flight,
             config.capture.clone(),
+            device_pause,
         ) {
             Ok(thread) => Some(thread),
             Err(error) => {
@@ -405,6 +414,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         finalizer,
         capture,
         sync: sync_thread,
+        control: Some(control),
         router: Some(router_thread),
         writer: Some(writer_thread),
         #[cfg(unix)]
@@ -465,6 +475,30 @@ impl DaemonHandle {
             .map_or(0, CommitObserver::baselined_worktrees)
     }
 
+    /// Starts a Device Pause at `from_ms` (now), ending at `until_ms`
+    /// (`None` = until Resume). Repeating it while paused replaces the
+    /// planned end. Blocks until the Router has applied and committed it;
+    /// `None` when the Router is busy or gone. The bus routes (ticket 03)
+    /// send the same command through the Router's queue.
+    pub fn device_pause(&self, from_ms: i64, until_ms: Option<i64>) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Pause { from_ms, until_ms })
+    }
+
+    /// Ends the Device Pause at `at_ms` (now); a no-op when not paused.
+    pub fn device_resume(&self, at_ms: i64) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Resume { at_ms })
+    }
+
+    /// Whether the device is paused at `now_ms`, and until when.
+    pub fn device_pause_status(&self, now_ms: i64) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Status { now_ms })
+    }
+
+    fn device_pause_command(&self, command: DevicePauseCommand) -> Option<DevicePauseStatus> {
+        let answer = self.control.as_ref()?.try_device_pause(command).ok()?;
+        answer.blocking_recv().ok()
+    }
+
     /// Stops accepting requests, commits every accepted Traction Event and
     /// waits for all daemon threads to finish.
     pub fn shutdown(mut self) -> Result<(), ShutdownError> {
@@ -472,6 +506,7 @@ impl DaemonHandle {
     }
 
     fn stop(&mut self) -> Result<(), ShutdownError> {
+        self.control.take();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

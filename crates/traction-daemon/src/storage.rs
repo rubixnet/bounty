@@ -18,6 +18,7 @@ pub use chain_store::{
     user_error, verify_database, verify_database_with,
 };
 
+use crate::device_pause::DevicePauseRow;
 use rusqlite::{Connection, params};
 use traction_core::sync::TimelineMark;
 use traction_core::{
@@ -66,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_15,
     MIGRATION_16,
     MIGRATION_17,
+    MIGRATION_18,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -575,6 +577,24 @@ const MIGRATION_17: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+/// Step 1e: Device Pause spans (tray, hotkey or CLI).
+///
+/// One row per span, keyed by its start. `until_ms` is the planned end
+/// (`NULL` = until Resume) and `resumed_ms` an early Resume; the effective
+/// end is the earlier of the two. At most one row is open (no `resumed_ms`).
+/// Integers only, so no text can enter it. Only the daemon's single writer
+/// changes it; the Router loads it at startup.
+const MIGRATION_18: &str = "
+    CREATE TABLE device_pause (
+        from_ms    INTEGER PRIMARY KEY NOT NULL,
+        until_ms   INTEGER,
+        resumed_ms INTEGER,
+        CHECK (until_ms IS NULL OR until_ms >= from_ms),
+        CHECK (resumed_ms IS NULL OR resumed_ms >= from_ms)
+    ) STRICT;
+    CREATE UNIQUE INDEX device_pause_open ON device_pause ((1)) WHERE resumed_ms IS NULL;
+";
+
 /// The alias-aware events view (see [`MIGRATION_3`]).
 pub const PROJECT_EVENT_VIEW: &str = "project_event";
 
@@ -761,6 +781,9 @@ pub enum WriteOp {
     PauseStart(PauseSpanRow),
     /// Closes the session's open span starting at `from_ms` at `to_ms`.
     PauseEnd(PauseSpanRow),
+    /// Inserts or updates a Device Pause span by its start (a planned-end
+    /// change, an early Resume, or the close of an expired span).
+    DevicePause(DevicePauseRow),
     /// Events read from one transcript and the offset just past them,
     /// stored together in one transaction.
     Tailed(TailedBatch),
@@ -874,6 +897,7 @@ impl WriteOp {
             | Self::Migration(_)
             | Self::PauseStart(_)
             | Self::PauseEnd(_)
+            | Self::DevicePause(_)
             | Self::TailerStart(_)
             | Self::ForgetOffset(_)
             | Self::RunStart(_)
@@ -1047,6 +1071,8 @@ pub struct StoredRegistry {
     pub sessions: Vec<SessionRow>,
     /// Every Session Pause span, open and closed.
     pub pauses: Vec<PauseSpanRow>,
+    /// Every Device Pause span, open and closed.
+    pub device_pauses: Vec<DevicePauseRow>,
     /// Sessions with a stored `SESSION_START`.
     pub started_sessions: Vec<(HarnessId, String)>,
     /// Every earlier daemon run.
@@ -1062,6 +1088,7 @@ pub fn load_registry(conn: &Connection) -> rusqlite::Result<StoredRegistry> {
         aliases: load_aliases(conn)?,
         sessions: load_sessions(conn)?,
         pauses: load_pauses(conn)?,
+        device_pauses: load_device_pauses(conn)?,
         started_sessions: load_started_sessions(conn)?,
         runs: load_runs(conn)?,
         hook_runs: load_hook_runs(conn)?,
@@ -1220,6 +1247,20 @@ pub fn load_pauses(conn: &Connection) -> rusqlite::Result<Vec<PauseSpanRow>> {
     Ok(pauses)
 }
 
+/// Every stored Device Pause span, oldest first.
+pub fn load_device_pauses(conn: &Connection) -> rusqlite::Result<Vec<DevicePauseRow>> {
+    let mut stmt =
+        conn.prepare("SELECT from_ms, until_ms, resumed_ms FROM device_pause ORDER BY from_ms")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(DevicePauseRow {
+            from_ms: row.get(0)?,
+            until_ms: row.get(1)?,
+            resumed_ms: row.get(2)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// The Harness stored as `name` (only daemon-written spellings exist).
 fn harness_by_name(name: &str) -> Option<HarnessId> {
     HarnessId::ALL.into_iter().find(|h| h.as_str() == name)
@@ -1253,6 +1294,7 @@ pub fn apply_batch_with(
             WriteOp::Migration(migration) => migrate_project(&tx, migration)?,
             WriteOp::PauseStart(span) => start_pause(&tx, span)?,
             WriteOp::PauseEnd(span) => end_pause(&tx, span)?,
+            WriteOp::DevicePause(row) => upsert_device_pause(&tx, row)?,
             WriteOp::Tailed(batch) => {
                 for row in &batch.events {
                     insert_event(&tx, row)?;
@@ -1840,6 +1882,16 @@ fn end_pause(conn: &Connection, row: &PauseSpanRow) -> rusqlite::Result<()> {
         row.from_ms,
         row.to_ms,
     ])?;
+    Ok(())
+}
+
+fn upsert_device_pause(conn: &Connection, row: &DevicePauseRow) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO device_pause (from_ms, until_ms, resumed_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT (from_ms) DO UPDATE SET
+             until_ms = excluded.until_ms, resumed_ms = excluded.resumed_ms",
+    )?
+    .execute(params![row.from_ms, row.until_ms, row.resumed_ms])?;
     Ok(())
 }
 

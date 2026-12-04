@@ -13,8 +13,8 @@
 //! part-way is dropped. After a stall (a suspended machine) the minute it
 //! interrupted is written with only the sub-slots actually observed, and a
 //! minute nothing was observed in has no row, so nothing is written for
-//! time the daemon was not watching. Presence is device-wide: tray and session
-//! pause do not touch it.
+//! time the daemon was not watching. Presence is device-wide: Session Pause
+//! does not touch it, but a Device Pause drops every minute it overlaps.
 
 pub mod aggregate;
 pub mod category;
@@ -32,6 +32,7 @@ use traction_core::{
 };
 
 use crate::clock::now_ms;
+use crate::device_pause::DevicePauseHandle;
 use crate::storage::WriteOp;
 use crate::writer::WriterSender;
 use aggregate::{Aggregator, InputKind, Sample};
@@ -204,11 +205,34 @@ impl Tracker {
     }
 }
 
+/// Sends the completed minutes to the writer, except those a Device Pause
+/// overlaps (a minute straddling a boundary included: rounding toward
+/// recording less). `false` when the writer is gone.
+fn send_ready(
+    ready: &mut Vec<PresenceMinute>,
+    writer: &WriterSender,
+    device_pause: &DevicePauseHandle,
+    minute_ms: u64,
+) -> bool {
+    for minute in ready.drain(..) {
+        let start = i64::try_from(minute.minute_start_ms).unwrap_or(i64::MAX);
+        let end = start.saturating_add(i64::try_from(minute_ms).unwrap_or(i64::MAX));
+        if device_pause.overlaps(start, end) {
+            continue;
+        }
+        if writer.send(WriteOp::Presence(minute)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn spawn(
     rules: &'static Ruleset,
     mut backend: Box<dyn Backend>,
     writer: WriterSender,
     subslot: Duration,
+    device_pause: DevicePauseHandle,
 ) -> io::Result<PresenceSensor> {
     let (tx, rx) = mpsc::channel();
     backend.start_input(tx.clone());
@@ -221,14 +245,13 @@ pub fn spawn(
         .name("traction-presence".to_owned())
         .spawn(move || {
             let mut tracker = Tracker::new(rules, slot_ms, now_ms(), None, backend.as_ref());
+            let minute_ms = slot_ms * u64::from(SUBSLOTS_PER_MINUTE);
             let mut ready = Vec::new();
             loop {
                 let now = now_ms();
                 tracker.tick(now, backend.as_mut(), &mut ready);
-                for minute in ready.drain(..) {
-                    if writer.send(WriteOp::Presence(minute)).is_err() {
-                        return;
-                    }
+                if !send_ready(&mut ready, &writer, &device_pause, minute_ms) {
+                    return;
                 }
                 let deadline = tracker.deadline();
                 let wait = deadline.saturating_sub(now_ms()).max(1);
@@ -247,10 +270,8 @@ pub fn spawn(
                         // The timer fired for `deadline`: count it as reached
                         // even if the wall clock reads a hair early.
                         tracker.tick(now_ms().max(deadline), backend.as_mut(), &mut ready);
-                        for minute in ready.drain(..) {
-                            if writer.send(WriteOp::Presence(minute)).is_err() {
-                                return;
-                            }
+                        if !send_ready(&mut ready, &writer, &device_pause, minute_ms) {
+                            return;
                         }
                     }
                 }
@@ -378,6 +399,7 @@ mod tests {
             Box::new(backend),
             sender,
             slot,
+            DevicePauseHandle::default(),
         )
         .unwrap();
         wait_for_rows(&db, 3);
@@ -479,6 +501,7 @@ mod tests {
             Box::new(backend),
             sender,
             slot,
+            DevicePauseHandle::default(),
         )
         .unwrap();
         let tx = input_tx.lock().unwrap().clone().unwrap();
@@ -542,6 +565,7 @@ mod tests {
             Box::new(backend),
             sender,
             slot,
+            DevicePauseHandle::default(),
         )
         .unwrap();
         thread::sleep(Duration::from_millis(minute + 300));
