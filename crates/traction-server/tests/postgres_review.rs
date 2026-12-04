@@ -174,6 +174,11 @@ async fn anonymous_is_401_and_a_session_whose_role_was_removed_is_403() {
         let denied = get(&removed, path, browser.cookies()).await;
         assert_eq!(denied.status, 403, "{path}");
     }
+    // The Review Page and its combined view data are gated the same way.
+    for path in ["/v1/review/submissions/x/view", "/review/submissions/x"] {
+        let denied = get(&removed, path, browser.cookies()).await;
+        assert_eq!(denied.status, 403, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -306,4 +311,54 @@ async fn deleting_the_user_deletes_their_sessions() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn a_reviewer_sign_in_through_oidc_hops_back_to_auth_review_and_gets_a_session() {
+    let Some(url) = database_url() else { return };
+    const NOW: u64 = 1_795_694_400_000 + 600_000;
+    let idp = common::idp::start(NOW).await;
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("oidc.secret");
+    std::fs::write(&secret_file, format!("{}\n", common::idp::CLIENT_SECRET)).unwrap();
+    let mut cfg = Config::default();
+    cfg.auth = common::idp::auth_config(&idp, &secret_file);
+    // The recorded identity provider signs in the `sub` `hc-user-1`.
+    cfg.roles.reviewers = vec!["hc-user-1".into()];
+    let server = start(&url, cfg, Some(fixed_clock(NOW))).await;
+
+    // No provider session yet: the entry point sends the browser to the IdP,
+    // which sends it back to the callback.
+    let entry = get(&server, "/auth/review", vec![]).await;
+    assert_eq!(entry.status, 302);
+    let authorize = entry.location.unwrap();
+    assert!(authorize.starts_with(&idp.base), "{authorize}");
+    assert!(entry.set_cookies.is_empty());
+    let back = http("GET", authorize, None, vec![], None).await;
+    assert_eq!(back.status, 302);
+    let callback = http("GET", back.location.unwrap(), None, vec![], None).await;
+    assert_eq!(callback.status, 302, "{}", callback.body);
+    // The callback returns to the reviewer entry point, not to Pairing.
+    assert_eq!(callback.location.as_deref(), Some("/auth/review"));
+    let provider_session = callback
+        .set_cookie
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(provider_session.starts_with("traction_session="));
+
+    // With the provider session the entry point issues the review session.
+    let signed_in = get(&server, "/auth/review", vec![("cookie", provider_session)]).await;
+    assert_eq!(signed_in.status, 302, "{}", signed_in.body);
+    let session = cookie_for(&signed_in, "traction_review", "/v1/review").expect("session cookie");
+    let me = get(
+        &server,
+        "/v1/review/me",
+        vec![("cookie", session.split(';').next().unwrap().to_owned())],
+    )
+    .await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert!(me.body.contains("reviewer"));
 }

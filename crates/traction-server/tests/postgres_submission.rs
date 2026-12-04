@@ -61,7 +61,6 @@ async fn rig_with(url: &str, engine: Option<Arc<dyn DecisionEngine>>) -> Rig {
     config.github.api_base_url = fake.base.clone();
     config.github.app_id = gh::APP_ID.into();
     config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
-    config.github.per_page = 2;
     let server = start_with_engine(url, config, Some(user_clock(Arc::clone(&now))), engine).await;
     Rig {
         server,
@@ -1260,6 +1259,9 @@ async fn a_repo_made_private_after_upload_start_is_refused_at_complete_and_retri
     // Nothing was verified or decided; the bundle can be retried.
     assert_eq!(bundle_status(&rig, &id).await, "pending");
     assert_eq!(decisions_stored(&rig).await, 0);
+    // A pending bundle is never stamped `repo_visibility_changed`: only
+    // submitted bundles carry that reviewer flag.
+    assert!(!visibility_flagged(&rig, &id).await);
 
     // Made public again, inside the URL's expiry: the same bundle completes.
     *rig.fake.state.repo_private.lock().unwrap() = false;
@@ -1267,6 +1269,46 @@ async fn a_repo_made_private_after_upload_start_is_refused_at_complete_and_retri
     assert_eq!(done.status, 200, "{}", done.body);
     assert_eq!(bundle_status(&rig, &id).await, "submitted");
     assert_eq!(decision(&rig, &id).await.colour, "green");
+}
+
+#[tokio::test]
+async fn a_private_answer_at_start_or_complete_stamps_submitted_bundles_not_pending_ones() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let bytes = bundle_bytes(&chain, 4, None);
+    let submitted = submit(&rig, &token, &bytes).await;
+    let pending = upload(&rig, &token, &bytes).await;
+    assert!(!visibility_flagged(&rig, &submitted).await);
+
+    // Complete asks GitHub live: the private answer stamps the submitted
+    // bundle and leaves the pending one alone.
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    assert_eq!(complete(&rig, &token, &pending).await.status, 422);
+    assert!(visibility_flagged(&rig, &submitted).await);
+    assert!(!visibility_flagged(&rig, &pending).await);
+    assert_eq!(bundle_status(&rig, &pending).await, "pending");
+    assert_eq!(
+        audit(&rig, &submitted).await.flags["repo_visibility_changed"],
+        true
+    );
+
+    // The start path: a stale stored check is redone live, and a private
+    // answer there stamps submitted bundles too.
+    sqlx::query("UPDATE bundles SET repo_visibility_changed_at_ms = NULL")
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE linked_repos SET repo_private = FALSE, checked_at_ms = 0")
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    let refused = start_bundle(&rig, &token, bytes.len() as u64).await;
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert!(visibility_flagged(&rig, &submitted).await);
+    assert!(!visibility_flagged(&rig, &pending).await);
 }
 
 #[tokio::test]

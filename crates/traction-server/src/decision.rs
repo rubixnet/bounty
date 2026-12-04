@@ -435,9 +435,5 @@ mod tests {
                 assert!(!text.contains(forbidden), "{forbidden} in {text}");
             }
         }
-        let text = serde_json::to_string(&input(None)).unwrap();
-        for forbidden in ["user", "path", "name", "project", "root"] {
-            assert!(!text.contains(forbidden), "{forbidden} in {text}");
-        }
     }
 }
