@@ -198,6 +198,7 @@ jobs:
   # of the `rust` job: own runner, no shared cache, release binaries only.
   budget:
     name: Idle Budget (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
