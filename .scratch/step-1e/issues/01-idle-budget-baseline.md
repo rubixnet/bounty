@@ -4,7 +4,7 @@
 
 **Blocked by:** none
 
-**Status:** needs-info
+**Status:** ready-for-agent
 
 **Spec:** `.scratch/step-1e/spec.md`, "Budget measurement"; notes decisions 7, 14, 16.
 
@@ -30,3 +30,8 @@ Acceptance criteria:
   - Reading: `resident_size` includes shared system-library pages (dyld shared cache) mapped into the process; `phys_footprint` is the process's own dirty/compressed memory. Decision needed: keep gating `resident_size` (the daemon must then shrink ~2.4 MiB), or pick `phys_footprint` as the macOS gated figure (notes decision 16 forbids switching silently).
   - Harness detail: `traction-budget` runs the daemon with a scratch `$HOME` (the OS temp folder may never be a Project Root; a folder below `$HOME` may), so no real Harness data is read.
   - Linux and Windows figures wait for the human's push and the `budget` CI job.
+- **Resolved by the human (Option 1), 2026-12-04:** macOS gates `phys_footprint`; `resident_size` is recorded. Linux `VmRSS` and Windows `WorkingSetSize` stay gated. Scratch HOME and `#[allow(deprecated)]` on `mach_timebase_info` approved.
+- **Re-run, macOS release, defaults 30 s / 60 s, 61 samples, page size 16384: PASS (exit 0).**
+  - `phys_footprint` (gated): peak 5,980,664 B (5.70 MiB), mean 5,958,908 B (5.68 MiB); limit 15,728,640 B.
+  - `resident_size` (recorded): peak 18,382,848 B (17.53 MiB), mean 18,361,092 B (17.51 MiB).
+  - CPU: 46,280,625 ns / 60.005 s = ratio 0.000771 (limit 0.01).
