@@ -650,18 +650,21 @@ pub async fn evaluate(
         state.config.heuristic.static_frame_max_luma_stddev,
         state.config.heuristic.static_frame_pixel_budget,
     );
-    let frame_static = tokio::task::spawn_blocking(move || {
-        let to_check: Vec<crate::frame_static::VerifiedFrame<'_>> = owned
-            .iter()
-            .map(|(hash, webp)| crate::frame_static::VerifiedFrame {
-                frame_hash: hash,
-                webp,
-            })
-            .collect();
-        crate::frame_static::check(&to_check, max_stddev, budget)
-    })
-    .await
-    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "frame_check"))?;
+    let sampled = owned.len();
+    let frame_static = frame_check_or_unavailable(
+        tokio::task::spawn_blocking(move || {
+            let to_check: Vec<crate::frame_static::VerifiedFrame<'_>> = owned
+                .iter()
+                .map(|(hash, webp)| crate::frame_static::VerifiedFrame {
+                    frame_hash: hash,
+                    webp,
+                })
+                .collect();
+            crate::frame_static::check(&to_check, max_stddev, budget)
+        })
+        .await,
+        sampled,
+    );
 
     frame_index.extend(bundle.frames.iter().cloned());
     let chain = &report.chain;
@@ -688,6 +691,27 @@ pub async fn evaluate(
     })
 }
 
+/// The static Frame check is an optional signal: when its blocking task
+/// panics or is cancelled the submission is still decided, without that
+/// signal. The loss is logged with a reason code and shows to the reviewer as
+/// every sampled Frame `skipped` (the same "check was truncated" mark as an
+/// over-budget Frame), never as a clean result.
+fn frame_check_or_unavailable(
+    joined: Result<crate::decision::FrameStatic, tokio::task::JoinError>,
+    sampled_frames: usize,
+) -> crate::decision::FrameStatic {
+    joined.unwrap_or_else(|error| {
+        eprintln!(
+            "traction-server: static frame check unavailable: reason=frame_check_task_failed panic={}",
+            error.is_panic()
+        );
+        crate::decision::FrameStatic {
+            skipped_frames: sat32(sampled_frames as u64),
+            ..Default::default()
+        }
+    })
+}
+
 /// The blob keys of every bundle of `user_id` (for `DELETE /v1/me`).
 pub async fn blob_keys_of_user(
     pool: &sqlx::PgPool,
@@ -697,4 +721,35 @@ pub async fn blob_keys_of_user(
         .bind(user_id)
         .fetch_all(pool)
         .await
+}
+
+#[cfg(test)]
+mod frame_check_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_frame_check_degrades_to_unavailable_with_every_frame_skipped() {
+        let joined = tokio::task::spawn_blocking(|| -> crate::decision::FrameStatic {
+            panic!("decoder bug")
+        })
+        .await;
+        assert!(joined.is_err());
+        let out = frame_check_or_unavailable(joined, 7);
+        assert_eq!(out.skipped_frames, 7);
+        assert_eq!(out.checked_frames, 0);
+        assert_eq!(out.static_frames, 0);
+    }
+
+    #[tokio::test]
+    async fn a_finished_frame_check_passes_through_untouched() {
+        let done = crate::decision::FrameStatic {
+            checked_frames: 4,
+            uniform_frames: 1,
+            duplicate_frames: 0,
+            static_frames: 1,
+            skipped_frames: 2,
+        };
+        let joined = tokio::task::spawn_blocking(move || done).await;
+        assert_eq!(frame_check_or_unavailable(joined, 6), done);
+    }
 }

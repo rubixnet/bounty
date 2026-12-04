@@ -270,11 +270,42 @@ fn x11_skip_reason() -> Option<&'static str> {
     if set("WAYLAND_DISPLAY") {
         return Some("wayland_session");
     }
-    let xdotool = std::process::Command::new("xdotool")
-        .arg("version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let xdotool = xdotool_succeeds(&["version"]);
     (!xdotool).then_some("no_xdotool")
+}
+
+/// How long one `xdotool` call may run before it is killed. A hung X server
+/// then fails the test at once instead of waiting for the CI job timeout.
+#[cfg(target_os = "linux")]
+const XDOTOOL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs `xdotool` with `args`, killing and reaping the child if it outlives
+/// [`XDOTOOL_TIMEOUT`]. True only for a clean exit within the limit; a
+/// missing binary or a timeout is false.
+#[cfg(target_os = "linux")]
+fn xdotool_succeeds(args: &[&str]) -> bool {
+    let Ok(mut child) = std::process::Command::new("xdotool")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + XDOTOOL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Real XTEST input under the real sensor, sealed by the real finalizer.
@@ -301,11 +332,10 @@ fn attack2_x11_xdotool_jiggler_is_injected_hid_detected_in_the_signed_bucket() {
     let first = (started / MIN + 1) * MIN;
     let stop_jiggling = first + 2 * MIN + 2_000;
     while wall_ms() < stop_jiggling {
-        let moved = std::process::Command::new("xdotool")
-            .args(["mousemove_relative", "--", "2", "2"])
-            .status()
-            .expect("run xdotool");
-        assert!(moved.success());
+        assert!(
+            xdotool_succeeds(&["mousemove_relative", "--", "2", "2"]),
+            "xdotool mousemove_relative failed or ran past {XDOTOOL_TIMEOUT:?}"
+        );
         std::thread::sleep(Duration::from_millis(40));
     }
     // Let the last minute's row be written.

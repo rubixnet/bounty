@@ -321,8 +321,10 @@ async fn a_reviewer_sign_in_through_oidc_hops_back_to_auth_review_and_gets_a_ses
     let secret_dir = tempfile::tempdir().unwrap();
     let secret_file = secret_dir.path().join("oidc.secret");
     std::fs::write(&secret_file, format!("{}\n", common::idp::CLIENT_SECRET)).unwrap();
-    let mut cfg = Config::default();
-    cfg.auth = common::idp::auth_config(&idp, &secret_file);
+    let mut cfg = Config {
+        auth: common::idp::auth_config(&idp, &secret_file),
+        ..Config::default()
+    };
     // The recorded identity provider signs in the `sub` `hc-user-1`.
     cfg.roles.reviewers = vec!["hc-user-1".into()];
     let server = start(&url, cfg, Some(fixed_clock(NOW))).await;
