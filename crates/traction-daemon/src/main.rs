@@ -45,12 +45,19 @@
 //!   On Windows it also sets `TRACTION_TOKEN` under `HKCU\Environment`
 //!   (the test-only `--windows-env-key <subkey>` redirects that to a scratch
 //!   key; it is deliberately left out of the usage text).
+//! - `install opencode [--config-dir <dir>] [--opencode-program <path>]
+//!   [--port <n>] [--profile <path>]...` writes `plugins/traction.ts` and the
+//!   V1 `command/stop-track.md` / `command/resume-track.md` files into
+//!   OpenCode's config folder (default `$XDG_CONFIG_HOME/opencode`, else
+//!   `~/.config/opencode`, on every OS), never touching `opencode.json(c)`,
+//!   and sets `TRACTION_TOKEN` like the Claude Code installer. A non-default
+//!   `--port` only produces a warning: export `TRACTION_PORT` for OpenCode.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use traction_daemon::{ClaudeCodeInstall, DaemonConfig};
+use traction_daemon::{ClaudeCodeInstall, DaemonConfig, OpenCodeInstall};
 
 fn main() -> ExitCode {
     match run() {
@@ -178,59 +185,131 @@ fn finish(outcome: traction_daemon::Outcome) -> Result<(), String> {
 
 /// `install <harness> [options]`.
 fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
-    match args.next().as_ref().and_then(|arg| arg.to_str()) {
-        Some("claude-code") => {}
+    let harness = match args.next().as_ref().and_then(|arg| arg.to_str()) {
+        Some("claude-code") => Harness::ClaudeCode,
+        Some("opencode") => Harness::OpenCode,
         _ => return Err(INSTALL_USAGE.to_owned()),
-    }
-    let mut install = ClaudeCodeInstall::for_user().map_err(|e| e.to_string())?;
+    };
+    let mut config_path: Option<PathBuf> = None;
+    let mut program: Option<PathBuf> = None;
+    let mut port: Option<u16> = None;
     let mut profiles: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    let mut env_key: Option<String> = None;
     while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--settings") => {
-                install.settings = PathBuf::from(args.next().ok_or("--settings needs a path")?);
+        match (arg.to_str(), harness) {
+            (Some("--settings"), Harness::ClaudeCode) => {
+                config_path = Some(PathBuf::from(args.next().ok_or("--settings needs a path")?));
             }
-            Some("--claude-program") => {
-                install.claude_program =
-                    PathBuf::from(args.next().ok_or("--claude-program needs a path")?);
+            (Some("--claude-program"), Harness::ClaudeCode) => {
+                program = Some(PathBuf::from(
+                    args.next().ok_or("--claude-program needs a path")?,
+                ));
             }
-            Some("--port") => {
-                install.port = args
-                    .next()
-                    .as_ref()
-                    .and_then(|v| v.to_str())
-                    .and_then(|v| v.parse().ok())
-                    .filter(|&port| port != 0)
-                    .ok_or("--port needs a number from 1 to 65535")?;
+            (Some("--config-dir"), Harness::OpenCode) => {
+                config_path = Some(PathBuf::from(
+                    args.next().ok_or("--config-dir needs a path")?,
+                ));
             }
-            Some("--profile") => {
+            (Some("--opencode-program"), Harness::OpenCode) => {
+                program = Some(PathBuf::from(
+                    args.next().ok_or("--opencode-program needs a path")?,
+                ));
+            }
+            (Some("--port"), _) => {
+                port = Some(
+                    args.next()
+                        .as_ref()
+                        .and_then(|v| v.to_str())
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&port| port != 0)
+                        .ok_or("--port needs a number from 1 to 65535")?,
+                );
+            }
+            (Some("--profile"), _) => {
                 profiles.push(PathBuf::from(args.next().ok_or("--profile needs a path")?));
             }
             // Test-only (the Seam B tests' scratch `HKCU` key): left out of
             // INSTALL_USAGE so users never see or rely on it.
             #[cfg(windows)]
-            Some("--windows-env-key") => {
-                install.windows_env_key = args
-                    .next()
-                    .and_then(|v| v.into_string().ok())
-                    .filter(|v| !v.is_empty())
-                    .ok_or("--windows-env-key needs an HKCU subkey")?;
+            (Some("--windows-env-key"), _) => {
+                env_key = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .filter(|v| !v.is_empty())
+                        .ok_or("--windows-env-key needs an HKCU subkey")?,
+                );
+            }
+            (Some(flag @ ("--settings" | "--claude-program")), Harness::OpenCode) => {
+                return Err(format!("`{flag}` is only for `install claude-code`"));
+            }
+            (Some(flag @ ("--config-dir" | "--opencode-program")), Harness::ClaudeCode) => {
+                return Err(format!("`{flag}` is only for `install opencode`"));
             }
             _ => return Err(INSTALL_USAGE.to_owned()),
         }
     }
-    if !profiles.is_empty() {
-        install.profiles = profiles;
-    }
-    let report = install.run().map_err(|e| e.to_string())?;
-    for warning in &report.warnings {
+    let (report, warnings) = match harness {
+        Harness::ClaudeCode => {
+            let mut install = ClaudeCodeInstall::for_user().map_err(|e| e.to_string())?;
+            if let Some(path) = config_path {
+                install.settings = path;
+            }
+            if let Some(path) = program {
+                install.claude_program = path;
+            }
+            if let Some(port) = port {
+                install.port = port;
+            }
+            if !profiles.is_empty() {
+                install.profiles = profiles;
+            }
+            #[cfg(windows)]
+            if let Some(key) = env_key {
+                install.windows_env_key = key;
+            }
+            let report = install.run().map_err(|e| e.to_string())?;
+            (report.to_string(), report.warnings)
+        }
+        Harness::OpenCode => {
+            let mut install = OpenCodeInstall::for_user().map_err(|e| e.to_string())?;
+            if let Some(path) = config_path {
+                install.config_dir = path;
+            }
+            if let Some(path) = program {
+                install.opencode_program = path;
+            }
+            if let Some(port) = port {
+                install.port = port;
+            }
+            if !profiles.is_empty() {
+                install.profiles = profiles;
+            }
+            #[cfg(windows)]
+            if let Some(key) = env_key {
+                install.windows_env_key = key;
+            }
+            let report = install.run().map_err(|e| e.to_string())?;
+            (report.to_string(), report.warnings)
+        }
+    };
+    for warning in &warnings {
         eprintln!("traction-daemon: warning: {warning}");
     }
     print!("{report}");
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Harness {
+    ClaudeCode,
+    OpenCode,
+}
+
 const INSTALL_USAGE: &str = "usage: traction-daemon install claude-code \
-    [--settings <path>] [--claude-program <path>] [--port <n>] [--profile <path>]...";
+    [--settings <path>] [--claude-program <path>] [--port <n>] [--profile <path>]...\n       \
+    traction-daemon install opencode \
+    [--config-dir <dir>] [--opencode-program <path>] [--port <n>] [--profile <path>]...";
 
 #[cfg(unix)]
 const USAGE: &str = "unknown argument (use --data-dir <path>, --port <n>, --socket-path <path>)";

@@ -1,0 +1,5 @@
+{"major":2,"ts":1796274305745,"kind":"session_start","session_id":"ses_dc5b5474dffeoADNU326a3OVly","cwd":"<REPO>"}
+{"major":2,"ts":1796274305745,"kind":"prompt","session_id":"ses_dc5b5474dffeoADNU326a3OVly","message_id":"msg_23a4aba79001D4mDNWlTy0uKky","cwd":"<REPO>","prompt":"Reply with the phrase TRACTION-CANARY-command-collision and do nothing else."}
+{"major":2,"ts":1796274308550,"kind":"turn_end","session_id":"ses_dc5b5474dffeoADNU326a3OVly","cwd":"<REPO>"}
+{"major":2,"ts":1796274310189,"kind":"session_start","session_id":"ses_dc5b5474dffeoADNU326a3OVly","cwd":"<REPO>"}
+{"major":2,"ts":1796274310189,"kind":"prompt","session_id":"ses_dc5b5474dffeoADNU326a3OVly","message_id":"msg_23a4acc2c0025R37NpIEhNir5A","cwd":"<REPO>","prompt":"Traction isn't running; tracking was not paused."}

@@ -166,7 +166,13 @@ impl Attribution {
                 last_ms: ts,
                 asked_ms: None,
             });
-        state.network_class = event.network_class;
+        // A session that showed a local model stays local: only the prompt
+        // (OpenCode) or the session start (Codex) may carry the provider.
+        if event.network_class == NetworkClass::LocalModel
+            || state.network_class != NetworkClass::LocalModel
+        {
+            state.network_class = event.network_class;
+        }
         state.last_ms = state.last_ms.max(ts);
         if state.project != event.project_id {
             state.move_to(event.project_id.clone(), ts);

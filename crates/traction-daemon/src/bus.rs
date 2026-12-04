@@ -39,6 +39,18 @@
 //!    gets `200 {"decision":"block","reason":"..."}`, so the command never
 //!    reaches the model, and stores no event
 //!
+//! And for `/v1/hooks/opencode` (a Traction OpenCode plugin post):
+//!
+//! 6. map to at most one content-free Traction Event (see
+//!    [`crate::opencode::plugin`]); the body buffer is dropped right after
+//! 7. queue it to the Project Router, never waiting for an answer
+//! 8. `200 {}`: an unusable post, a kind outside the mapping and a full
+//!    Router queue all get the same non-blocking answer. The exception is a
+//!    `pause` / `resume` post (Session Pause), which gets
+//!    `200 {"paused":true}` / `200 {"resumed":true}` once queued, or
+//!    `503 {"error":"busy"}` when the Router queue is full, so the V1 plugin
+//!    can pick its toast
+//!
 //! And for `/v1/review` (`{"project_id": "<id>"}`): a one-time code that
 //! opens the Review & Redact page, `200 {"code": "<32 hex>"}`, or `422
 //! unknown_project` (see [`crate::review`]).
@@ -71,9 +83,10 @@ use serde::Deserialize;
 use traction_core::{AttributionSource, EventType, HarnessId, MAX_CWD_LEN, TractionEvent};
 
 use crate::claude_code::hook::{self, HOOK_PATH, HookAction, MAX_HOOK_BODY_BYTES};
-use crate::claude_code::pause::BUSY_REASON;
+use crate::claude_code::pause::{BUSY_REASON, PauseAction};
 use crate::claude_code::tailer::TranscriptHints;
 use crate::log;
+use crate::opencode::plugin::{self as opencode, MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH, PluginAction};
 use crate::review::{REVIEW_CODE_PATH, Review, SUBMIT_PATH};
 use crate::router::{Pause, RouterSender};
 use crate::storage::EventRow;
@@ -167,6 +180,9 @@ enum Reply {
     BlockHook(&'static str),
     /// A response built in full elsewhere (the review routes).
     Raw(BusResponse),
+    /// `200` with a fixed body: an OpenCode plugin post (`{}`, or the
+    /// answer to a pause or resume).
+    Plugin(&'static str),
 }
 
 /// The `/v1/project` body.
@@ -225,6 +241,7 @@ impl Bus {
                 serde_json::json!({"decision": "block", "reason": reason}).to_string(),
             ),
             Ok(Reply::Raw(response)) => response,
+            Ok(Reply::Plugin(body)) => respond_json(StatusCode::OK, body.to_owned()),
             Err(rejection) => {
                 let mut response = respond(rejection.status, "error", rejection.code);
                 if rejection == Rejection::METHOD_NOT_ALLOWED {
@@ -282,7 +299,12 @@ impl Bus {
         let review = (path == REVIEW_CODE_PATH)
             .then_some(self.review.as_ref())
             .flatten();
-        if path != EVENT_PATH && path != PROJECT_PATH && path != HOOK_PATH && review.is_none() {
+        if path != EVENT_PATH
+            && path != PROJECT_PATH
+            && path != HOOK_PATH
+            && path != PLUGIN_PATH
+            && review.is_none()
+        {
             return Err(Rejection::NOT_FOUND);
         }
         if parts.method != Method::POST {
@@ -300,6 +322,12 @@ impl Bus {
                 hints.hint(path);
             }
             return Ok(self.queue_hook(mapped.action));
+        }
+        if path == PLUGIN_PATH {
+            let body = read_capped_body(body, read, MAX_PLUGIN_BODY_BYTES).await?;
+            let action = opencode::map_post(&body, now_ms(), &self.symbols);
+            drop(body);
+            return self.queue_plugin(action);
         }
         let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
         if path == PROJECT_PATH {
@@ -357,6 +385,44 @@ impl Bus {
             );
         }
         Reply::Hook
+    }
+
+    /// Queues what an OpenCode plugin post asked for, without waiting.
+    fn queue_plugin(&self, action: PluginAction) -> Result<Reply, Rejection> {
+        let queued = match action {
+            PluginAction::Nothing => return Ok(Reply::Plugin("{}")),
+            PluginAction::Pause {
+                action,
+                session_id,
+                at_ms,
+            } => {
+                let pause = Pause {
+                    action,
+                    harness: HarnessId::OpenCode,
+                    session_id,
+                    at_ms,
+                };
+                return match self.router.try_pause(pause) {
+                    Ok(()) => Ok(Reply::Plugin(match action {
+                        PauseAction::Stop => r#"{"paused":true}"#,
+                        PauseAction::Resume => r#"{"resumed":true}"#,
+                    })),
+                    Err(_) => {
+                        log::warn("could not queue a Session Pause command: the Router is full");
+                        Err(Rejection::BUSY)
+                    }
+                };
+            }
+            PluginAction::Event(event) => self.router.try_route(*event),
+        };
+        if queued.is_err() {
+            let count = self.dropped_hooks.fetch_add(1, Ordering::Relaxed) + 1;
+            log::warn_counted(
+                "dropped an OpenCode plugin event: the Project Router queue is full",
+                count,
+            );
+        }
+        Ok(Reply::Plugin("{}"))
     }
 
     /// `/v1/project`: asks the Router to register the body's path.

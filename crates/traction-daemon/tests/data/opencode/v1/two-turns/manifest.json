@@ -1,0 +1,76 @@
+{
+  "scenario": "two-turns",
+  "major": "v1",
+  "opencode_version": "1.19.6",
+  "package": "opencode-ai@1.19.6",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "The second turn continues the first turn's session.",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Reply with the phrase TRACTION-CANARY-two-turns-1 and do nothing else.",
+    "Run the shell command `ls` and reply with the phrase TRACTION-CANARY-two-turns-2."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b68b12ffeL1fUizJwg58cb2"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "turn_end",
+    "prompt",
+    "tool_pre",
+    "tool_post",
+    "turn_end"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 1
+    },
+    {
+      "user": 2,
+      "assistant": 3
+    }
+  ],
+  "assistant_messages_after_first_turn": 1,
+  "process_names": [
+    "(git)",
+    "opencode"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts",
+    "stop-track.md",
+    "resume-track.md"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "> build · hy4-flash-free\n\nTRACTION-CANARY-two-turns-1"
+    },
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "> build · hy4-flash-free\n\n$ ls\nREADME.md\n\nTRACTION-CANARY-two-turns-2"
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}

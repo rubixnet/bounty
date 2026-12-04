@@ -1,6 +1,9 @@
-//! Hook coverage: which spans of a session its hooks already reported, so
-//! the transcript tailer never stores the same event twice
-//! (`docs/protocol.md`, "Hook coverage").
+//! Live coverage (formerly "hook coverage"): which spans of a session its
+//! live source (Claude Code hooks, the OpenCode plugin) already reported, so
+//! a tailed source (transcripts, rollouts, the OpenCode DB poller) never
+//! stores the same event twice (`docs/protocol.md`, "Live coverage"). The
+//! source predicates live in the Router; this module is source-agnostic and
+//! keeps its `hook` names (and the stored `session_hook_run` rows).
 //!
 //! Each daemon start is a run. For every session the daemon keeps, per run,
 //! the timestamp of the first accepted hook event (`first_hook_ms`). A run's

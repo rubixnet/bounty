@@ -10,6 +10,7 @@ mod bus;
 mod capture;
 mod claude_code;
 mod clock;
+mod codex;
 mod commits;
 mod config;
 mod content_metrics;
@@ -25,6 +26,7 @@ mod install;
 mod lock;
 mod log;
 mod login;
+mod opencode;
 #[cfg(windows)]
 mod owner_only;
 mod paths;
@@ -41,6 +43,7 @@ mod storage;
 mod submit;
 mod symbol_index;
 mod sync;
+mod tail;
 mod token;
 mod watcher;
 mod writer;
@@ -121,10 +124,12 @@ pub use finalizer::FinalizerSettings;
 #[doc(hidden)]
 pub use finalizer::finalize_settled;
 pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
+pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};
 pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
 pub use lock::LOCK_FILE;
 #[doc(hidden)]
 pub use login::{LoginOptions, login, run_login};
+pub use opencode::plugin::{MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH as OPENCODE_PLUGIN_PATH};
 pub use presence::{DEFAULT_SUBSLOT, PresenceSettings};
 pub use review::{
     COOKIE_NAME as REVIEW_COOKIE_NAME, REVIEW_CODE_PATH, REVIEW_CODE_TTL, REVIEW_SESSION_TTL,

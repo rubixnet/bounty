@@ -45,6 +45,8 @@ fn command_without_socket_path(data_dir: &Path, port: u16) -> Command {
         .arg(port.to_string())
         // Hermetic: the tailer never reads the developer's real transcripts.
         .env("CLAUDE_CONFIG_DIR", data_dir.join("claude-config"))
+        // ... nor the developer's real OpenCode database (`:memory:` is off).
+        .env("OPENCODE_DB", ":memory:")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

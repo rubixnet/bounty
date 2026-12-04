@@ -1,0 +1,62 @@
+{
+  "scenario": "tool-failure",
+  "major": "v1",
+  "opencode_version": "1.19.6",
+  "package": "opencode-ai@1.19.6",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "One shell command that exits non-zero and one read of a missing file.",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Run exactly this shell command once: `ls missing-TRACTION-CANARY-tool-failure.txt` (it fails). Then read the file missing-TRACTION-CANARY-tool-failure.txt with your read tool (it does not exist). Do not retry either. Report both failures in one sentence."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b8ee55ffedtIFRoz2S3e0sg"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "tool_pre",
+    "tool_post",
+    "tool_pre",
+    "tool_fail",
+    "turn_end"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 3
+    }
+  ],
+  "assistant_messages_after_first_turn": 3,
+  "process_names": [
+    "opencode"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts",
+    "stop-track.md",
+    "resume-track.md"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": " not found: <REPO>/missing-TRACTION-CANARY-tool-failure.txt\nBoth failed as expected: `ls` reported \"No such file or directory\" and the read tool reported \"File not found\" for `missing-TRACTION-CANARY-tool-failure.txt`."
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}

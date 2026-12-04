@@ -1,0 +1,735 @@
+{
+ "sqlite_master": [
+  {
+   "type": "table",
+   "name": "account",
+   "tbl_name": "account",
+   "sql": "CREATE TABLE `account` (\n          `id` text PRIMARY KEY,\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "account_state",
+   "tbl_name": "account_state",
+   "sql": "CREATE TABLE `account_state` (\n          `id` integer PRIMARY KEY,\n          `active_account_id` text,\n          `active_org_id` text,\n          CONSTRAINT `fk_account_state_active_account_id_account_id_fk` FOREIGN KEY (`active_account_id`) REFERENCES `account`(`id`) ON DELETE SET NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "control_account",
+   "tbl_name": "control_account",
+   "sql": "CREATE TABLE `control_account` (\n          `email` text NOT NULL,\n          `url` text NOT NULL,\n          `access_token` text NOT NULL,\n          `refresh_token` text NOT NULL,\n          `token_expiry` integer,\n          `active` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `control_account_pk` PRIMARY KEY(`email`, `url`)\n        )"
+  },
+  {
+   "type": "table",
+   "name": "credential",
+   "tbl_name": "credential",
+   "sql": "CREATE TABLE `credential` (\n          `id` text PRIMARY KEY,\n          `integration_id` text,\n          `label` text NOT NULL,\n          `value` text NOT NULL,\n          `connector_id` text,\n          `method_id` text,\n          `active` integer,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "data_migration",
+   "tbl_name": "data_migration",
+   "sql": "CREATE TABLE `data_migration` (\n          `name` text PRIMARY KEY,\n          `time_completed` integer NOT NULL\n        )"
+  },
+  {
+   "type": "table",
+   "name": "event",
+   "tbl_name": "event",
+   "sql": "CREATE TABLE `event` (\n          `id` text PRIMARY KEY,\n          `aggregate_id` text NOT NULL,\n          `seq` integer NOT NULL,\n          `type` text NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_event_aggregate_id_event_sequence_aggregate_id_fk` FOREIGN KEY (`aggregate_id`) REFERENCES `event_sequence`(`aggregate_id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "event_aggregate_seq_idx",
+   "tbl_name": "event",
+   "sql": "CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`)"
+  },
+  {
+   "type": "index",
+   "name": "event_aggregate_type_seq_idx",
+   "tbl_name": "event",
+   "sql": "CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`)"
+  },
+  {
+   "type": "table",
+   "name": "event_sequence",
+   "tbl_name": "event_sequence",
+   "sql": "CREATE TABLE `event_sequence` (\n          `aggregate_id` text PRIMARY KEY,\n          `seq` integer NOT NULL,\n          `owner_id` text\n        )"
+  },
+  {
+   "type": "table",
+   "name": "message",
+   "tbl_name": "message",
+   "sql": "CREATE TABLE `message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "message_session_time_created_id_idx",
+   "tbl_name": "message",
+   "sql": "CREATE INDEX `message_session_time_created_id_idx` ON `message` (`session_id`,`time_created`,`id`)"
+  },
+  {
+   "type": "table",
+   "name": "migration",
+   "tbl_name": "migration",
+   "sql": "CREATE TABLE \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)"
+  },
+  {
+   "type": "table",
+   "name": "part",
+   "tbl_name": "part",
+   "sql": "CREATE TABLE `part` (\n          `id` text PRIMARY KEY,\n          `message_id` text NOT NULL,\n          `session_id` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_part_message_id_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `message`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "part_message_id_id_idx",
+   "tbl_name": "part",
+   "sql": "CREATE INDEX `part_message_id_id_idx` ON `part` (`message_id`,`id`)"
+  },
+  {
+   "type": "index",
+   "name": "part_session_idx",
+   "tbl_name": "part",
+   "sql": "CREATE INDEX `part_session_idx` ON `part` (`session_id`)"
+  },
+  {
+   "type": "table",
+   "name": "permission",
+   "tbl_name": "permission",
+   "sql": "CREATE TABLE `permission` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `action` text NOT NULL,\n          `resource` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_permission_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "permission_project_action_resource_idx",
+   "tbl_name": "permission",
+   "sql": "CREATE UNIQUE INDEX `permission_project_action_resource_idx` ON `permission` (`project_id`,`action`,`resource`)"
+  },
+  {
+   "type": "table",
+   "name": "project",
+   "tbl_name": "project",
+   "sql": "CREATE TABLE `project` (\n          `id` text PRIMARY KEY,\n          `worktree` text NOT NULL,\n          `vcs` text,\n          `name` text,\n          `icon_url` text,\n          `icon_url_override` text,\n          `icon_color` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_initialized` integer,\n          `sandboxes` text NOT NULL,\n          `commands` text\n        )"
+  },
+  {
+   "type": "table",
+   "name": "project_directory",
+   "tbl_name": "project_directory",
+   "sql": "CREATE TABLE `project_directory` (\n          `project_id` text NOT NULL,\n          `directory` text NOT NULL,\n          `type` text,\n          `strategy` text,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `project_directory_pk` PRIMARY KEY(`project_id`, `directory`),\n          CONSTRAINT `fk_project_directory_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "table",
+   "name": "session",
+   "tbl_name": "session",
+   "sql": "CREATE TABLE `session` (\n          `id` text PRIMARY KEY,\n          `project_id` text NOT NULL,\n          `workspace_id` text,\n          `parent_id` text,\n          `slug` text NOT NULL,\n          `directory` text NOT NULL,\n          `path` text,\n          `title` text NOT NULL,\n          `version` text NOT NULL,\n          `share_url` text,\n          `summary_additions` integer,\n          `summary_deletions` integer,\n          `summary_files` integer,\n          `summary_diffs` text,\n          `metadata` text,\n          `cost` real DEFAULT 0 NOT NULL,\n          `tokens_input` integer DEFAULT 0 NOT NULL,\n          `tokens_output` integer DEFAULT 0 NOT NULL,\n          `tokens_reasoning` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_read` integer DEFAULT 0 NOT NULL,\n          `tokens_cache_write` integer DEFAULT 0 NOT NULL,\n          `revert` text,\n          `permission` text,\n          `agent` text,\n          `model` text,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `time_compacting` integer,\n          `time_archived` integer,\n          CONSTRAINT `fk_session_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "table",
+   "name": "session_context_epoch",
+   "tbl_name": "session_context_epoch",
+   "sql": "CREATE TABLE `session_context_epoch` (\n          `session_id` text PRIMARY KEY,\n          `baseline` text NOT NULL,\n          `snapshot` text NOT NULL,\n          `baseline_seq` integer NOT NULL,\n          CONSTRAINT `fk_session_context_epoch_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "table",
+   "name": "session_input",
+   "tbl_name": "session_input",
+   "sql": "CREATE TABLE `session_input` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `prompt` text NOT NULL,\n          `delivery` text NOT NULL,\n          `admitted_seq` integer NOT NULL,\n          `promoted_seq` integer,\n          `time_created` integer NOT NULL,\n          CONSTRAINT `fk_session_input_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "session_input_session_admitted_seq_idx",
+   "tbl_name": "session_input",
+   "sql": "CREATE UNIQUE INDEX `session_input_session_admitted_seq_idx` ON `session_input` (`session_id`,`admitted_seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_input_session_pending_delivery_seq_idx",
+   "tbl_name": "session_input",
+   "sql": "CREATE INDEX `session_input_session_pending_delivery_seq_idx` ON `session_input` (`session_id`,`promoted_seq`,`delivery`,`admitted_seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_input_session_promoted_seq_idx",
+   "tbl_name": "session_input",
+   "sql": "CREATE UNIQUE INDEX `session_input_session_promoted_seq_idx` ON `session_input` (`session_id`,`promoted_seq`)"
+  },
+  {
+   "type": "table",
+   "name": "session_message",
+   "tbl_name": "session_message",
+   "sql": "CREATE TABLE `session_message` (\n          `id` text PRIMARY KEY,\n          `session_id` text NOT NULL,\n          `type` text NOT NULL,\n          `seq` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          `data` text NOT NULL,\n          CONSTRAINT `fk_session_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "session_message_session_seq_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_message_session_time_created_id_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE INDEX `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`)"
+  },
+  {
+   "type": "index",
+   "name": "session_message_session_type_seq_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE INDEX `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`)"
+  },
+  {
+   "type": "index",
+   "name": "session_message_time_created_idx",
+   "tbl_name": "session_message",
+   "sql": "CREATE INDEX `session_message_time_created_idx` ON `session_message` (`time_created`)"
+  },
+  {
+   "type": "index",
+   "name": "session_parent_idx",
+   "tbl_name": "session",
+   "sql": "CREATE INDEX `session_parent_idx` ON `session` (`parent_id`)"
+  },
+  {
+   "type": "index",
+   "name": "session_project_idx",
+   "tbl_name": "session",
+   "sql": "CREATE INDEX `session_project_idx` ON `session` (`project_id`)"
+  },
+  {
+   "type": "table",
+   "name": "session_share",
+   "tbl_name": "session_share",
+   "sql": "CREATE TABLE `session_share` (\n          `session_id` text PRIMARY KEY,\n          `id` text NOT NULL,\n          `secret` text NOT NULL,\n          `url` text NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `fk_session_share_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "session_workspace_idx",
+   "tbl_name": "session",
+   "sql": "CREATE INDEX `session_workspace_idx` ON `session` (`workspace_id`)"
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_account_1",
+   "tbl_name": "account",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_control_account_1",
+   "tbl_name": "control_account",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_credential_1",
+   "tbl_name": "credential",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_data_migration_1",
+   "tbl_name": "data_migration",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_event_1",
+   "tbl_name": "event",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_event_sequence_1",
+   "tbl_name": "event_sequence",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_message_1",
+   "tbl_name": "message",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_migration_1",
+   "tbl_name": "migration",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_part_1",
+   "tbl_name": "part",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_permission_1",
+   "tbl_name": "permission",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_project_1",
+   "tbl_name": "project",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_project_directory_1",
+   "tbl_name": "project_directory",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_1",
+   "tbl_name": "session",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_context_epoch_1",
+   "tbl_name": "session_context_epoch",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_input_1",
+   "tbl_name": "session_input",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_message_1",
+   "tbl_name": "session_message",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_session_share_1",
+   "tbl_name": "session_share",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_todo_1",
+   "tbl_name": "todo",
+   "sql": null
+  },
+  {
+   "type": "index",
+   "name": "sqlite_autoindex_workspace_1",
+   "tbl_name": "workspace",
+   "sql": null
+  },
+  {
+   "type": "table",
+   "name": "todo",
+   "tbl_name": "todo",
+   "sql": "CREATE TABLE `todo` (\n          `session_id` text NOT NULL,\n          `content` text NOT NULL,\n          `status` text NOT NULL,\n          `priority` text NOT NULL,\n          `position` integer NOT NULL,\n          `time_created` integer NOT NULL,\n          `time_updated` integer NOT NULL,\n          CONSTRAINT `todo_pk` PRIMARY KEY(`session_id`, `position`),\n          CONSTRAINT `fk_todo_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE\n        )"
+  },
+  {
+   "type": "index",
+   "name": "todo_session_idx",
+   "tbl_name": "todo",
+   "sql": "CREATE INDEX `todo_session_idx` ON `todo` (`session_id`)"
+  },
+  {
+   "type": "table",
+   "name": "workspace",
+   "tbl_name": "workspace",
+   "sql": "CREATE TABLE `workspace` (\n          `id` text PRIMARY KEY,\n          `type` text NOT NULL,\n          `name` text DEFAULT '' NOT NULL,\n          `branch` text,\n          `directory` text,\n          `extra` text,\n          `project_id` text NOT NULL,\n          `time_used` integer NOT NULL,\n          CONSTRAINT `fk_workspace_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE\n        )"
+  }
+ ],
+ "tables": {
+  "session": [
+   {
+    "id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "project_id": "5b0728608108d9431dcdbe862db80a7d7d06a731",
+    "workspace_id": null,
+    "parent_id": null,
+    "slug": "calm-falcon",
+    "directory": "<REPO>",
+    "path": "",
+    "title": "TRACTION-CANARY-two-turns-1 phrase reply",
+    "version": "1.19.6",
+    "share_url": null,
+    "summary_additions": 0,
+    "summary_deletions": 0,
+    "summary_files": 0,
+    "summary_diffs": null,
+    "metadata": null,
+    "cost": 0.0,
+    "tokens_input": 8033,
+    "tokens_output": 39,
+    "tokens_reasoning": 54,
+    "tokens_cache_read": 15360,
+    "tokens_cache_write": 0,
+    "revert": null,
+    "permission": "[{\"permission\":\"question\",\"pattern\":\"*\",\"action\":\"deny\"},{\"permission\":\"plan_enter\",\"pattern\":\"*\",\"action\":\"deny\"},{\"permission\":\"plan_exit\",\"pattern\":\"*\",\"action\":\"deny\"}]",
+    "agent": "build",
+    "model": "{\"id\":\"hy4-flash-free\",\"providerID\":\"opencode\",\"variant\":\"default\"}",
+    "time_created": 1796274222317,
+    "time_updated": 1796274232542,
+    "time_compacting": null,
+    "time_archived": null
+   }
+  ],
+  "message": [
+   {
+    "id": "msg_23a4974f7001eeE67C0Vcpjlra",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274222327,
+    "time_updated": 1796274222621,
+    "data": {
+     "role": "user",
+     "time": {
+      "created": 1796274222327
+     },
+     "agent": "build",
+     "model": {
+      "providerID": "opencode",
+      "modelID": "hy4-flash-free"
+     },
+     "summary": {
+      "diffs": []
+     }
+    }
+   },
+   {
+    "id": "msg_23a497595001WAVdcT6hvPIHhd",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274222485,
+    "time_updated": 1796274226293,
+    "data": {
+     "parentID": "msg_23a4974f7001eeE67C0Vcpjlra",
+     "role": "assistant",
+     "mode": "build",
+     "agent": "build",
+     "path": {
+      "cwd": "<REPO>",
+      "root": "<REPO>"
+     },
+     "cost": 0,
+     "tokens": {
+      "total": 7769,
+      "input": 7731,
+      "output": 13,
+      "reasoning": 25,
+      "cache": {
+       "write": 0,
+       "read": 0
+      }
+     },
+     "modelID": "hy4-flash-free",
+     "providerID": "opencode",
+     "time": {
+      "created": 1796274222485,
+      "completed": 1796274226293
+     },
+     "finish": "stop"
+    }
+   },
+   {
+    "id": "msg_23a498a7a001Du74bHXftkH7a5",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274227834,
+    "time_updated": 1796274230523,
+    "data": {
+     "role": "user",
+     "time": {
+      "created": 1796274227834
+     },
+     "agent": "build",
+     "model": {
+      "providerID": "opencode",
+      "modelID": "hy4-flash-free"
+     },
+     "summary": {
+      "diffs": []
+     }
+    }
+   },
+   {
+    "id": "msg_23a498b15001fNgx9yWaLG1RpN",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274227989,
+    "time_updated": 1796274230454,
+    "data": {
+     "parentID": "msg_23a498a7a001Du74bHXftkH7a5",
+     "role": "assistant",
+     "mode": "build",
+     "agent": "build",
+     "path": {
+      "cwd": "<REPO>",
+      "root": "<REPO>"
+     },
+     "cost": 0,
+     "tokens": {
+      "total": 7845,
+      "input": 123,
+      "output": 13,
+      "reasoning": 29,
+      "cache": {
+       "write": 0,
+       "read": 7680
+      }
+     },
+     "modelID": "hy4-flash-free",
+     "providerID": "opencode",
+     "time": {
+      "created": 1796274227989,
+      "completed": 1796274230453
+     },
+     "finish": "tool-calls"
+    }
+   },
+   {
+    "id": "msg_23a4994b6001l7KYIL3fllt2o7",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274230454,
+    "time_updated": 1796274232540,
+    "data": {
+     "parentID": "msg_23a498a7a001Du74bHXftkH7a5",
+     "role": "assistant",
+     "mode": "build",
+     "agent": "build",
+     "path": {
+      "cwd": "<REPO>",
+      "root": "<REPO>"
+     },
+     "cost": 0,
+     "tokens": {
+      "total": 7872,
+      "input": 179,
+      "output": 13,
+      "reasoning": 0,
+      "cache": {
+       "write": 0,
+       "read": 7680
+      }
+     },
+     "modelID": "hy4-flash-free",
+     "providerID": "opencode",
+     "time": {
+      "created": 1796274230454,
+      "completed": 1796274232540
+     },
+     "finish": "stop"
+    }
+   }
+  ],
+  "part": [
+   {
+    "id": "prt_23a4974f9001spZ5iajO1S7PG5",
+    "message_id": "msg_23a4974f7001eeE67C0Vcpjlra",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274222330,
+    "time_updated": 1796274222330,
+    "data": {
+     "type": "text",
+     "text": "\"Reply with the phrase TRACTION-CANARY-two-turns-1 and do nothing else.\""
+    }
+   },
+   {
+    "id": "prt_23a498366001puVoXpoI8vJl9p",
+    "message_id": "msg_23a497595001WAVdcT6hvPIHhd",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274226022,
+    "time_updated": 1796274226025,
+    "data": {
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-start"
+    }
+   },
+   {
+    "id": "prt_23a49836c00128bZp4KLz0lF0Z",
+    "message_id": "msg_23a497595001WAVdcT6hvPIHhd",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274226028,
+    "time_updated": 1796274226169,
+    "data": {
+     "type": "reasoning",
+     "text": "The user wants me to reply with a specific phrase and do nothing else. This is a simple instruction. Let me comply.",
+     "time": {
+      "start": 1796274226028,
+      "end": 1796274226167
+     }
+    }
+   },
+   {
+    "id": "prt_23a4983fb001YZItthUBmST3sF",
+    "message_id": "msg_23a497595001WAVdcT6hvPIHhd",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274226171,
+    "time_updated": 1796274226194,
+    "data": {
+     "type": "text",
+     "text": "TRACTION-CANARY-two-turns-1",
+     "time": {
+      "start": 1796274226171,
+      "end": 1796274226193
+     }
+    }
+   },
+   {
+    "id": "prt_23a498452001Iv715ChcO2W0Jq",
+    "message_id": "msg_23a497595001WAVdcT6hvPIHhd",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274226258,
+    "time_updated": 1796274226258,
+    "data": {
+     "reason": "stop",
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-finish",
+     "tokens": {
+      "total": 7769,
+      "input": 7731,
+      "output": 13,
+      "reasoning": 25,
+      "cache": {
+       "write": 0,
+       "read": 0
+      }
+     },
+     "cost": 0
+    }
+   },
+   {
+    "id": "prt_23a498a7b001TTzuJ146PQz090",
+    "message_id": "msg_23a498a7a001Du74bHXftkH7a5",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274227838,
+    "time_updated": 1796274227838,
+    "data": {
+     "type": "text",
+     "text": "\"Run the shell command `ls` and reply with the phrase TRACTION-CANARY-two-turns-2.\""
+    }
+   },
+   {
+    "id": "prt_23a4992f7001Ob3oJzfPyXwOl9",
+    "message_id": "msg_23a498b15001fNgx9yWaLG1RpN",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274230007,
+    "time_updated": 1796274230010,
+    "data": {
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-start"
+    }
+   },
+   {
+    "id": "prt_23a4992fc0012GhHJ1njqjPPWk",
+    "message_id": "msg_23a498b15001fNgx9yWaLG1RpN",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274230012,
+    "time_updated": 1796274230179,
+    "data": {
+     "type": "reasoning",
+     "text": "The user wants me to run `ls` and reply with the phrase. Let me do both: run the command and reply with the phrase.",
+     "time": {
+      "start": 1796274230012,
+      "end": 1796274230177
+     }
+    }
+   },
+   {
+    "id": "prt_23a4993a6001B2cX3qQwjKYxWc",
+    "message_id": "msg_23a498b15001fNgx9yWaLG1RpN",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274230182,
+    "time_updated": 1796274230250,
+    "data": {
+     "type": "tool",
+     "tool": "bash",
+     "callID": "chatcmpl-tool-b7bfed8a82acf8c5",
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "ls"
+      },
+      "output": "README.md\n",
+      "metadata": {
+       "output": "README.md\n",
+       "exit": 0,
+       "truncated": false
+      },
+      "title": "ls",
+      "time": {
+       "start": 1796274230202,
+       "end": 1796274230249
+      }
+     }
+    }
+   },
+   {
+    "id": "prt_23a499496001tpi45fCMadI4pT",
+    "message_id": "msg_23a498b15001fNgx9yWaLG1RpN",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274230422,
+    "time_updated": 1796274230423,
+    "data": {
+     "reason": "tool-calls",
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-finish",
+     "tokens": {
+      "total": 7845,
+      "input": 123,
+      "output": 13,
+      "reasoning": 29,
+      "cache": {
+       "write": 0,
+       "read": 7680
+      }
+     },
+     "cost": 0
+    }
+   },
+   {
+    "id": "prt_23a499c73001d7VHR5Wz5482uv",
+    "message_id": "msg_23a4994b6001l7KYIL3fllt2o7",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274232435,
+    "time_updated": 1796274232437,
+    "data": {
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-start"
+    }
+   },
+   {
+    "id": "prt_23a499c780016vBIpHSdz15ewC",
+    "message_id": "msg_23a4994b6001l7KYIL3fllt2o7",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274232440,
+    "time_updated": 1796274232446,
+    "data": {
+     "type": "text",
+     "text": "TRACTION-CANARY-two-turns-2",
+     "time": {
+      "start": 1796274232440,
+      "end": 1796274232445
+     }
+    }
+   },
+   {
+    "id": "prt_23a499cbe001Na7o5AUtm96F71",
+    "message_id": "msg_23a4994b6001l7KYIL3fllt2o7",
+    "session_id": "ses_dc5b68b12ffeL1fUizJwg58cb2",
+    "time_created": 1796274232510,
+    "time_updated": 1796274232511,
+    "data": {
+     "reason": "stop",
+     "snapshot": "3bc6c5ebb53b12c57dad25738198d2ab2bfdffc8",
+     "type": "step-finish",
+     "tokens": {
+      "total": 7872,
+      "input": 179,
+      "output": 13,
+      "reasoning": 0,
+      "cache": {
+       "write": 0,
+       "read": 7680
+      }
+     },
+     "cost": 0
+    }
+   }
+  ],
+  "session_message": []
+ }
+}

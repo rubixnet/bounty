@@ -1,0 +1,77 @@
+{
+  "scenario": "command-collision",
+  "major": "v2",
+  "opencode_version": "2.4.3",
+  "package": "@opencode/cli@2.4.3",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "Major 2 with the V1 `command/stop-track.md` file also installed: which one runs?",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Reply with the phrase TRACTION-CANARY-command-collision and do nothing else."
+  ],
+  "commands": [
+    "stop-track"
+  ],
+  "session_ids": [
+    "ses_dc5b5474dffeoADNU326a3OVly"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "turn_end",
+    "session_start",
+    "prompt"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 1
+    },
+    {
+      "user": 2,
+      "assistant": 1
+    }
+  ],
+  "assistant_messages_after_first_turn": 1,
+  "process_names": [
+    "opencode",
+    "opencode.exe"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts",
+    "stop-track.md",
+    "resume-track.md"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "> build · hy4-flash-free\nTRACTION-CANARY-command-collision"
+    },
+    {
+      "kind": "command",
+      "command": "stop-track",
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": ""
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ],
+  "winner": "markdown",
+  "user_messages_stored": 2
+}

@@ -1,0 +1,62 @@
+{
+  "scenario": "interrupted-turn",
+  "major": "v2",
+  "opencode_version": "2.4.3",
+  "package": "@opencode/cli@2.4.3",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "SIGINT sent to `opencode run` about two seconds after the first tool_pre post arrived.",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Run the shell command `sleep 60 && echo TRACTION-CANARY-interrupted-turn` and wait for it."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b7e09dffeTGEp4V2D952Mh5"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "tool_pre",
+    "tool_fail",
+    "turn_abort"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 1
+    }
+  ],
+  "assistant_messages_after_first_turn": 1,
+  "process_names": [
+    "opencode",
+    "opencode-pty",
+    "opencode.exe",
+    "sleep",
+    "zsh"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 130,
+      "timed_out": false,
+      "interrupted": true,
+      "output_tail": "> build · hy4-flash-free"
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}

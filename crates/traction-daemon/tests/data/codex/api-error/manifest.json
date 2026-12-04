@@ -1,0 +1,29 @@
+{
+  "scenario": "api-error",
+  "codex_version": "0.169.0",
+  "captured_at": "2026-12-02",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "Forced with a model id the API rejects.",
+  "model": "gpt-5.6-luna",
+  "prompts": [
+    "Reply with the phrase TRACTION-CANARY-api-error."
+  ],
+  "thread_ids": [
+    "01a232f7-59c6-7920-8b05-ef559d28af1a"
+  ],
+  "originators": [
+    "codex_exec"
+  ],
+  "rollouts": [
+    "rollout-2026-12-02T00-26-41-01a232f7-59c6-7920-8b05-ef559d28af1a.jsonl"
+  ],
+  "runs": [
+    {
+      "exit_code": 1,
+      "timed_out": false,
+      "interrupted": false
+    }
+  ]
+}

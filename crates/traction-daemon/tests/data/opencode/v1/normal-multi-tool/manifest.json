@@ -1,0 +1,64 @@
+{
+  "scenario": "normal-multi-tool",
+  "major": "v1",
+  "opencode_version": "1.19.6",
+  "package": "opencode-ai@1.19.6",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Use your file tools to create a file named notes.txt containing the line TRACTION-CANARY-normal-multi-tool, then run the shell command `ls`. Then reply with one short sentence."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b9de9fffemWWG2LYSREHKKJ"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "tool_pre",
+    "tool_post",
+    "tool_pre",
+    "tool_post",
+    "turn_end"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 3
+    }
+  ],
+  "assistant_messages_after_first_turn": 3,
+  "process_names": [
+    "(git)",
+    "<defunct>",
+    "opencode"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts",
+    "stop-track.md",
+    "resume-track.md"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "> build · hy4-flash-free\n\n← Write notes.txt\nWrote file successfully.\n\n$ ls\nnotes.txt\nREADME.md\n\nCreated notes.txt and confirmed it appears in the directory listing."
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}

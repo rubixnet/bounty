@@ -1,0 +1,7 @@
+{"major":1,"ts":1796274065837,"kind":"session_start","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","cwd":"<REPO>"}
+{"major":1,"ts":1796274065853,"kind":"prompt","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","message_id":"msg_23a4711b6001V0kMbtuGBjCuem","cwd":"<REPO>","model_id":"hy4-flash-free","provider_id":"opencode","prompt":"\"Run exactly this shell command once: `ls missing-TRACTION-CANARY-tool-failure.txt` (it fails). Then read the file missing-TRACTION-CANARY-tool-failure.txt with your read tool (it does not exist). Do not retry either. Report both failures in one sentence.\""}
+{"major":1,"ts":1796274069593,"kind":"tool_pre","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","call_id":"chatcmpl-tool-9f5afdc8fa6bec0a","tool":"bash","cwd":"<REPO>"}
+{"major":1,"ts":1796274069628,"kind":"tool_post","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","call_id":"chatcmpl-tool-9f5afdc8fa6bec0a","tool":"bash","exit_code":1,"cwd":"<REPO>"}
+{"major":1,"ts":1796274072120,"kind":"tool_pre","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","call_id":"chatcmpl-tool-86ffdd2a60a9e78a","tool":"read","cwd":"<REPO>"}
+{"major":1,"ts":1796274072134,"kind":"tool_fail","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","message_id":"msg_23a4720be001zmu2nMbYDoZ6HA","call_id":"chatcmpl-tool-86ffdd2a60a9e78a","tool":"read","cwd":"<REPO>"}
+{"major":1,"ts":1796274074310,"kind":"turn_end","session_id":"ses_dc5b8ee55ffedtIFRoz2S3e0sg","cwd":"<REPO>"}

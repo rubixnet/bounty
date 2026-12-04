@@ -60,8 +60,9 @@ use crate::paths::{self, is_within, same};
 use crate::pause::Pauses;
 use crate::secret::DeviceSecret;
 use crate::storage::{
-    EventRow, MigrationRow, ProjectKind, ProjectRow, RunRow, SessionRow, StoredRegistry,
-    TailedBatch, TailerStartRow, TranscriptOffset, WriteOp, final_alias,
+    EventRow, MigrationRow, OffsetKey, PollCursor, PolledBatch, ProjectKind, ProjectRow, RunRow,
+    SessionRow, StoredRegistry, TailedBatch, TailerStartRow, TranscriptOffset, WriteOp,
+    final_alias,
 };
 use crate::writer::WriterSender;
 
@@ -717,6 +718,17 @@ impl Router {
 
     /// Routes `event` and queues it for the writer.
     fn handle_event(&mut self, event: TractionEvent) {
+        // OpenCode's V2 plugin synthesises a `session_start` on every first
+        // prompt its process sees, so a session can announce itself again:
+        // one SESSION_START per session (also across restarts and after a
+        // tailed or polled one).
+        if event.event_type == EventType::SessionStart
+            && event.attribution_source == AttributionSource::HarnessPlugin
+            && let (Some(harness), Some(session)) = (event.harness_id, &event.session_id)
+            && self.started.contains(&(harness, session.clone()))
+        {
+            return;
+        }
         self.note_hook(&event);
         if let Some(row) = self.routed_row(event) {
             self.write(WriteOp::Event(Box::new(row)));
@@ -752,7 +764,7 @@ impl Router {
     /// `first_hook_ms`), the start of the span the transcript tailer must
     /// not duplicate.
     fn note_hook(&mut self, event: &TractionEvent) {
-        if event.attribution_source != AttributionSource::HarnessHook {
+        if !is_live_source(event.attribution_source) {
             return;
         }
         let (Some(harness), Some(session)) = (event.harness_id, &event.session_id) else {
@@ -773,7 +785,7 @@ impl Router {
     /// [`Self::routed_row`] (pause spans compare the record's own
     /// timestamp).
     fn keeps_tailed(&self, event: &TractionEvent) -> bool {
-        debug_assert_eq!(event.attribution_source, AttributionSource::HarnessLog);
+        debug_assert!(is_tailed_source(event.attribution_source));
         let (Some(harness), Some(session)) = (event.harness_id, &event.session_id) else {
             return true;
         };
@@ -795,6 +807,26 @@ impl Router {
     /// (Claude Code records one only when no hook handled it), and its
     /// write is queued before the offset that passes it.
     fn handle_tailed(&mut self, items: Vec<TailedItem>, offset: TranscriptOffset) {
+        let rows = self.route_tailed(items);
+        self.write(WriteOp::Tailed(TailedBatch {
+            events: rows,
+            offset,
+        }));
+    }
+
+    /// Routes what the OpenCode DB poller read from one table set, like
+    /// [`Self::handle_tailed`], with the set's new cursor in the same write.
+    fn handle_polled(&mut self, items: Vec<TailedItem>, cursor: PollCursor) {
+        let rows = self.route_tailed(items);
+        self.write(WriteOp::Polled(PolledBatch {
+            events: rows,
+            cursor,
+        }));
+    }
+
+    /// The rows a tailed or polled batch keeps, in order. A recorded pause
+    /// command is applied (and its write queued) on the way.
+    fn route_tailed(&mut self, items: Vec<TailedItem>) -> Vec<EventRow> {
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
             match item {
@@ -818,10 +850,7 @@ impl Router {
                 }
             }
         }
-        self.write(WriteOp::Tailed(TailedBatch {
-            events: rows,
-            offset,
-        }));
+        rows
     }
 }
 
@@ -847,6 +876,25 @@ impl Router {
             self.write(op);
         }
     }
+}
+
+/// Live sources report a span as it happens (Claude Code hooks, the OpenCode
+/// plugin) and cover what a tailed source later reads.
+fn is_live_source(source: AttributionSource) -> bool {
+    matches!(
+        source,
+        AttributionSource::HarnessHook | AttributionSource::HarnessPlugin
+    )
+}
+
+/// Tailed sources read a Harness's own records after the fact (transcripts
+/// and rollouts, the OpenCode DB poller) and are deduplicated against live
+/// coverage.
+fn is_tailed_source(source: AttributionSource) -> bool {
+    matches!(
+        source,
+        AttributionSource::HarnessLog | AttributionSource::HarnessDbPoll
+    )
 }
 
 /// One thing the transcript tailer read.
@@ -894,8 +942,16 @@ enum RouterMessage {
         items: Vec<TailedItem>,
         offset: TranscriptOffset,
     },
-    /// The transcript tailer's first-ever start.
+    /// What the OpenCode DB poller read from one table set, with the set's
+    /// new cursor.
+    Polled {
+        items: Vec<TailedItem>,
+        cursor: PollCursor,
+    },
+    /// A tailer's first-ever start.
     TailerStart(TailerStartRow),
+    /// A tailed log disappeared: drop its offset row.
+    ForgetOffset(OffsetKey),
 }
 
 /// The bus side of the Router's queue. Cheap to clone; never blocks.
@@ -948,10 +1004,30 @@ impl RouterSender {
             .map_err(|_| RouterBusy)
     }
 
+    /// Queues events polled from OpenCode's database with their table
+    /// set's new cursor, waiting while the queue is full (only the poller
+    /// thread calls it).
+    pub fn send_polled(
+        &self,
+        items: Vec<TailedItem>,
+        cursor: PollCursor,
+    ) -> Result<(), RouterBusy> {
+        self.0
+            .send(RouterMessage::Polled { items, cursor })
+            .map_err(|_| RouterBusy)
+    }
+
     /// Queues the tailer's first-ever start record (waits while full).
     pub fn send_tailer_start(&self, start: TailerStartRow) -> Result<(), RouterBusy> {
         self.0
             .send(RouterMessage::TailerStart(start))
+            .map_err(|_| RouterBusy)
+    }
+
+    /// Queues dropping a vanished log's offset row (waits while full).
+    pub fn send_forget_offset(&self, key: OffsetKey) -> Result<(), RouterBusy> {
+        self.0
+            .send(RouterMessage::ForgetOffset(key))
             .map_err(|_| RouterBusy)
     }
 
@@ -992,7 +1068,9 @@ fn run(mut router: Router, receiver: &Receiver<RouterMessage>) {
                 let _ = reply.send(router.register_path(&path));
             }
             RouterMessage::Tailed { items, offset } => router.handle_tailed(items, offset),
+            RouterMessage::Polled { items, cursor } => router.handle_polled(items, cursor),
             RouterMessage::TailerStart(start) => router.write(WriteOp::TailerStart(start)),
+            RouterMessage::ForgetOffset(key) => router.write(WriteOp::ForgetOffset(key)),
         }
     }
 }
