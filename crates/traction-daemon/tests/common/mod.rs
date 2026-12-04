@@ -21,6 +21,7 @@ pub mod frames;
 pub mod harness_data;
 pub mod http_server;
 pub mod opencode;
+pub mod opencode_loop;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
