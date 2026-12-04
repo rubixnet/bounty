@@ -697,6 +697,52 @@ async fn delete_me_also_deletes_the_users_blobs() {
     }
 }
 
+#[tokio::test]
+async fn the_verdict_log_refuses_truncate_but_account_deletion_still_cascades_into_it() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 2, honest_buckets);
+    rig.anchor(&token, &chain, 0..2, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
+    let owner: String = sqlx::query_scalar("SELECT user_id FROM bundles WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO verdicts (bundle_id, reviewer_user_id, kind, reasons, created_at_ms)
+         VALUES ($1, $2, 'approve', ARRAY['verified_clean'], 1)",
+    )
+    .bind(&id)
+    .bind(&owner)
+    .execute(&rig.server.pool)
+    .await
+    .unwrap();
+    let truncate = sqlx::query("TRUNCATE verdicts")
+        .execute(&rig.server.pool)
+        .await;
+    assert!(truncate.is_err(), "the Verdict log refuses TRUNCATE");
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM verdicts")
+            .fetch_one(&rig.server.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, 1);
+    // Account deletion cascades into the log; that stays allowed.
+    let gone = http(
+        "DELETE",
+        format!("{}/v1/me", rig.server.base),
+        Some(token),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, 204);
+    assert_eq!(rows().await, 0);
+}
+
 /// MinIO (S3-compatible, standing in for R2). Linux CI starts MinIO and sets
 /// `TRACTION_TEST_MINIO_ENDPOINT` (and `_BUCKET`, `_ACCESS_KEY`,
 /// `_SECRET_KEY`); elsewhere the test is skipped unless
