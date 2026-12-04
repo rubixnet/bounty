@@ -222,6 +222,7 @@
    - Fix any gaps until all 4 attacks trigger clear anomaly pins or chain/visual audit failures in the Fraud Squad view.
 
 ### Exit Gate (Must Pass Before Step 6)
+> Evidence summary (attack table, gaps fixed, limitations, walkthrough slot): `docs/redteam-step-5.md`. Boxes are ticked only after CI on all 3 OSes and human sign-off.
 - [ ] All 4 red-team attack tests are automatically detected and surfaced prominently in the Fraud Squad view.
 - [ ] End-to-end timed walkthrough confirms an unfamiliar reviewer can audit a multi-hour test project and distinguish real struggle from a scripted LLM loop in under 2 minutes.
 
