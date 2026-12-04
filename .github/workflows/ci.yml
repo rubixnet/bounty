@@ -192,6 +192,53 @@ jobs:
       - name: Test traction-server (Postgres + S3)
         run: cargo test -p traction-server --no-fail-fast -- --nocapture
 
+  # Step 1e Exit Gate 6 ("spike first"): the Idle Budget. A release-built
+  # headless daemon, sampled from outside for 60 s after a 30 s warm-up, must
+  # stay under 15 MiB of resident memory and 1% CPU on every OS. Independent
+  # of the `rust` job: own runner, no shared cache, release binaries only.
+  budget:
+    name: Idle Budget (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: Install Xvfb
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Build release binaries
+        run: cargo build --release -p traction-daemon --bins
+      # Linux runs under Xvfb so the Presence Sensor is real, not degraded.
+      - name: Measure the Idle Budget
+        shell: bash
+        run: |
+          mkdir -p budget-report
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a target/release/traction-budget --report budget-report/budget-report.json
+          else
+            target/release/traction-budget --report budget-report/budget-report.json
+          fi
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f budget-report/budget-report.json ]; then
+            { echo '### Idle Budget (${{ matrix.os }})'; echo '```json'; head -c 4000 budget-report/budget-report.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: budget-report-${{ matrix.os }}
+          path: budget-report/budget-report.json
+          if-no-files-found: warn
+
   # Step 4 Gate 1, reduced scale: the same `load` binary against the real
   # server and Postgres 17, at 1/15 of the enrolled devices and ~1/33 of the
   # seeded month. The full-scale run is the nightly/workflow_dispatch job in
