@@ -1,6 +1,6 @@
 # Step 1d-ii: OpenCode Adapter (V1/V2 plugin + read-only DB poller + unified live coverage)
 
-Status: ready-for-human
+Status: done (Step 1d Exit Gate signed off; evidence: CI run 47261221880, 8/8 jobs green on Windows, macOS and Linux)
 
 Source: `.scratch/step-1d/notes.md` (facts "1d-ii grill", decisions D7, D8, D9, D10, D17, D20–D30; D18 and D19 are
 superseded by D20 and D25), `docs/roadmap.md` (Step 1d), `docs/steps.md` (Step 1, Build item 4 "OpenCode" and the
@@ -10,12 +10,12 @@ Persistence", "Zero LLM Trust Boundary", "`FILE_MUTATION` Attribution" and "Loca
 
 Gate items this sub-step owns (from the Step 1 Exit Gate):
 
-- [ ] Integration tests verify normalized event ingestion across realistic Claude Code, OpenCode and Codex fixtures
+- [x] Integration tests verify normalized event ingestion across realistic Claude Code, OpenCode and Codex fixtures
   (real Harness runs, synthetic prompts, throwaway repo) with zero duplicate events and zero raw prompt text in
   SQLite. This closes the cross-Harness "all 3 fixture sets" check left open by 1d-i.
-- [ ] Stopping the daemon does not block or error out OpenCode (15 ms plugin timeout).
-- [ ] `/stop-track` halts recording for OpenCode sessions (V1 and V2).
-- [ ] (OpenCode half) Restarting the daemon resumes the DB poller from its saved cursor with zero lost and zero
+- [x] Stopping the daemon does not block or error out OpenCode (15 ms plugin timeout).
+- [x] `/stop-track` halts recording for OpenCode sessions (V1 and V2).
+- [x] (OpenCode half) Restarting the daemon resumes the DB poller from its saved cursor with zero lost and zero
   duplicate events.
 
 Gate evidence plan:
