@@ -6,7 +6,7 @@
 
 **Blocked by:** 10, step-1d
 
-**Status:** needs-info
+**Status:** ready-for-agent
 
 **Spec:** `.scratch/step-5/spec.md`, 5c table row 1, 5c intro, 5b-5 (live variant Project B').
 
