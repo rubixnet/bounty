@@ -38,6 +38,7 @@ objc2-core-graphics.workspace = true
 objc2-screen-capture-kit.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 x11rb.workspace = true
 
 [target.'cfg(windows)'.dependencies]
