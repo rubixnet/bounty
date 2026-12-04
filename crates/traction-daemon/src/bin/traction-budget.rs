@@ -312,12 +312,20 @@ impl Drop for Guard {
     }
 }
 
-fn spawn_daemon(daemon: &Path, data_dir: &Path) -> Result<(Guard, SocketAddr), String> {
+fn spawn_daemon(
+    daemon: &Path,
+    data_dir: &Path,
+    home: &Path,
+) -> Result<(Guard, SocketAddr), String> {
     let mut command = Command::new(daemon);
     command
         .arg("--data-dir")
         .arg(data_dir)
         .args(["--port", "0"])
+        // A scratch home: the temp folder itself may never be a Project Root,
+        // but a folder below `$HOME` may, and no real Harness data is read.
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -400,8 +408,9 @@ fn scratch_dir() -> Result<PathBuf, String> {
         .map_or(0, |d| d.subsec_nanos());
     let dir = std::env::temp_dir().join(format!("tb-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(dir.join("data")).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir.join("project")).map_err(|e| e.to_string())?;
-    Ok(dir)
+    std::fs::create_dir_all(dir.join("home/project")).map_err(|e| e.to_string())?;
+    // Canonical, so the daemon's `$HOME` and the Project path agree.
+    dir.canonicalize().map_err(|e| e.to_string())
 }
 
 fn sample_json(t_ms: u128, r: &Reading) -> Value {
@@ -422,8 +431,9 @@ fn run(o: &Options) -> Result<(Value, bool), String> {
 
 fn measure(o: &Options, scratch: &Path) -> Result<(Value, bool), String> {
     let data_dir = scratch.join("data");
-    let project = scratch.join("project");
-    let (mut daemon, addr) = spawn_daemon(&o.daemon, &data_dir)?;
+    let home = scratch.join("home");
+    let project = home.join("project");
+    let (mut daemon, addr) = spawn_daemon(&o.daemon, &data_dir, &home)?;
     let pid = daemon.0.id();
     let token = read_token(&data_dir)?;
     register_project(addr, &token, &project)?;
