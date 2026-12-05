@@ -102,7 +102,9 @@ impl Setup {
     }
 
     fn uninstall(&self) -> Output {
-        self.cmd("uninstall", BIN).output().expect("run uninstaller")
+        self.cmd("uninstall", BIN)
+            .output()
+            .expect("run uninstaller")
     }
 }
 
@@ -125,12 +127,16 @@ fn stdout(output: &Output) -> String {
 
 /// The daemon path the installer records: the running binary, canonical.
 fn daemon_path() -> String {
-    let path = fs::canonicalize(BIN).unwrap();
-    path.to_str().unwrap().to_owned()
+    canonical(Path::new(BIN))
 }
 
+/// The OS-canonical path; on Windows without the `\\?\` verbatim prefix,
+/// as the installer writes it.
 fn canonical(path: &Path) -> String {
-    fs::canonicalize(path).unwrap().to_str().unwrap().to_owned()
+    let text = fs::canonicalize(path).unwrap().to_str().unwrap().to_owned();
+    text.strip_prefix("\\\\?\\")
+        .map(str::to_owned)
+        .unwrap_or(text)
 }
 
 // ---- no Screen Recording path (every OS) ----
@@ -168,7 +174,11 @@ fn install_leaves_visual_proof_off_and_adds_no_capture_arguments() {
         .arg(&data_dir)
         .output()
         .unwrap();
-    assert!(stdout(&status).contains("visual proof: off"), "{}", stdout(&status));
+    assert!(
+        stdout(&status).contains("visual proof: off"),
+        "{}",
+        stdout(&status)
+    );
     assert!(!data_dir.join("visual_proof.json").exists());
     for text in installed_texts(&setup) {
         for forbidden in ["visual-proof", "capture", "--data-dir"] {
@@ -386,7 +396,11 @@ fn generated_plists_pass_plutil_lint() {
     let tray = setup.tray();
     ok(&setup.install(&[&tray]));
     for path in entry_paths(&setup) {
-        let output = Command::new("plutil").arg("-lint").arg(&path).output().unwrap();
+        let output = Command::new("plutil")
+            .arg("-lint")
+            .arg(&path)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{}", stdout(&output));
     }
 }

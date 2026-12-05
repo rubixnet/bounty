@@ -22,3 +22,13 @@ Acceptance criteria:
 **Verification:** every cargo call with `CARGO_TARGET_DIR=~/.cache/traction-cargo-target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`. TDD, red first. No mocks of core mechanics. No raw content in any table or payload. Commit on `step-1e-controls`; never stage `.env`; never `git push`. Tray crate too: `cargo fmt --manifest-path crates/traction-tray/Cargo.toml -- --check && cargo clippy --manifest-path crates/traction-tray/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path crates/traction-tray/Cargo.toml` (same env vars).
 
 ## Comments
+
+### Implementation notes (ticket 05)
+
+- New `crates/traction-daemon/src/install/autostart.rs` plus `autostart/{macos,linux,windows}.rs`; CLI in `main.rs` (`install autostart [--tray-program <p>] [--no-load]`, `uninstall autostart [--no-load]`). Format builders compile and have unit tests on every OS; only the matching OS calls them. The module never names the capture code (source-scan test).
+- Test-only root overrides (left out of the usage text): `--launch-agents-dir`, `--config-home`, `--windows-run-key`. Defaults come from `std::env::home_dir()` / `$XDG_CONFIG_HOME`.
+- Windows marker: the value's shape (exactly one quoted absolute path ending in `traction-daemon.exe` / `traction-tray.exe`), not a separate marker value. No extra registry state to drift; a user-edited value (extra args, other program) fails the check and is left alone. macOS marker: key `dev.traction.managed` = true. Linux: first-line comment in the unit, `X-Traction-Managed=true` in the `.desktop`.
+- Foreign same-named entry: install refuses, writes nothing, exits non-zero (mirrors `install opencode`); uninstall leaves it, prints a warning naming it and exits 0.
+- macOS reload: only a new or changed plist is `bootout` + `bootstrap`ped, so a rerun does not restart a running daemon. Linux always runs `enable --now` (idempotent). Load failures are warnings.
+- Quoting: Run value always quoted; systemd `ExecStart` doubles `%`/`$` and quotes on whitespace/quote/backslash/semicolon; `.desktop` `Exec` follows the Desktop Entry reserved-character rule then doubles backslashes; plist text is XML-escaped.
+- Not verified locally: Windows tests and registry code (no Windows host or mingw; the registry module alone was type-checked against `x86_64-pc-windows-gnu`) and Linux tests (`systemd-analyze` skip path is reason-coded). Both wait for the 3-OS CI run.

@@ -8,9 +8,11 @@
 //! - `token`: the `TRACTION_TOKEN` step both installers share.
 //! - `profile`: the `TRACTION_TOKEN` block in shell profiles.
 //! - `user_env` (Windows): `TRACTION_TOKEN` under `HKCU\Environment`.
+//! - [`autostart`]: user-space login items for the daemon and tray helper.
 //! - `version`: the `claude --version` check.
 //! - `ordered_json`: a JSON value that keeps the user's key order.
 
+pub mod autostart;
 pub mod claude_code;
 mod commands;
 pub mod opencode;

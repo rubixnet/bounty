@@ -58,12 +58,21 @@
 //!   `~/.config/opencode`, on every OS), never touching `opencode.json(c)`,
 //!   and sets `TRACTION_TOKEN` like the Claude Code installer. A non-default
 //!   `--port` only produces a warning: export `TRACTION_PORT` for OpenCode.
+//! - `install autostart [--tray-program <path>] [--no-load]` registers the
+//!   daemon (and the `traction-tray` helper next to it, or at
+//!   `--tray-program`) as per-user login items: HKCU `Run` values on
+//!   Windows, LaunchAgents on macOS, a `systemd --user` unit plus an XDG
+//!   autostart entry on Linux. `uninstall autostart [--no-load]` removes
+//!   only the entries Traction wrote. Never needs admin rights; `--no-load`
+//!   skips `launchctl` / `systemctl`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use traction_daemon::{ClaudeCodeInstall, DaemonConfig, OpenCodeInstall, PauseCliCommand};
+use traction_daemon::{
+    AutostartInstall, ClaudeCodeInstall, DaemonConfig, OpenCodeInstall, PauseCliCommand,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -87,6 +96,13 @@ fn run() -> Result<(), String> {
         Some("install") => {
             args.next();
             return install(args);
+        }
+        Some("uninstall") => {
+            args.next();
+            if args.next().as_ref().and_then(|arg| arg.to_str()) != Some("autostart") {
+                return Err(INSTALL_USAGE.to_owned());
+            }
+            return autostart(false, args);
         }
         Some("login") => {
             args.next();
@@ -201,6 +217,7 @@ fn finish(outcome: traction_daemon::Outcome) -> Result<(), String> {
 /// `install <harness> [options]`.
 fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let harness = match args.next().as_ref().and_then(|arg| arg.to_str()) {
+        Some("autostart") => return autostart(true, args),
         Some("claude-code") => Harness::ClaudeCode,
         Some("opencode") => Harness::OpenCode,
         _ => return Err(INSTALL_USAGE.to_owned()),
@@ -315,6 +332,49 @@ fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     Ok(())
 }
 
+/// `install autostart` / `uninstall autostart`.
+fn autostart(install: bool, mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    let mut config = AutostartInstall::for_user().map_err(|e| e.to_string())?;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--tray-program") if install => {
+                config.tray_program =
+                    PathBuf::from(args.next().ok_or("--tray-program needs a path")?);
+            }
+            Some("--no-load") => config.load = false,
+            // Test-only root overrides, left out of the usage text.
+            Some("--launch-agents-dir") => {
+                config.launch_agents_dir =
+                    PathBuf::from(args.next().ok_or("--launch-agents-dir needs a path")?);
+            }
+            Some("--config-home") => {
+                config.config_home =
+                    PathBuf::from(args.next().ok_or("--config-home needs a path")?);
+            }
+            #[cfg(windows)]
+            Some("--windows-run-key") => {
+                config.windows_run_key = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--windows-run-key needs an HKCU subkey")?;
+            }
+            _ => return Err(INSTALL_USAGE.to_owned()),
+        }
+    }
+    let report = if install {
+        config.install()
+    } else {
+        config.uninstall()
+    }
+    .map_err(|e| e.to_string())?;
+    for warning in &report.warnings {
+        eprintln!("traction-daemon: warning: {warning}");
+    }
+    print!("{report}");
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Harness {
     ClaudeCode,
@@ -324,7 +384,9 @@ enum Harness {
 const INSTALL_USAGE: &str = "usage: traction-daemon install claude-code \
     [--settings <path>] [--claude-program <path>] [--port <n>] [--profile <path>]...\n       \
     traction-daemon install opencode \
-    [--config-dir <dir>] [--opencode-program <path>] [--port <n>] [--profile <path>]...";
+    [--config-dir <dir>] [--opencode-program <path>] [--port <n>] [--profile <path>]...\n       \
+    traction-daemon install autostart [--tray-program <path>] [--no-load]\n       \
+    traction-daemon uninstall autostart [--no-load]";
 
 #[cfg(unix)]
 const USAGE: &str = "unknown argument (use --data-dir <path>, --port <n>, --socket-path <path>)";
