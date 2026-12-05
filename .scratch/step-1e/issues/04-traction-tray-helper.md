@@ -4,19 +4,19 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Spec:** `.scratch/step-1e/spec.md`, "Tray Helper" and "Budget measurement"; notes decisions 4, 5, 9, 13, 15, 17, 18.
 
 Acceptance criteria:
-- [ ] `crates/traction-tray` (AGPLv3) listed in root `[workspace] exclude`; own `Cargo.toml`/`Cargo.lock` with explicit versions; no dependency on `traction-daemon`; `cargo … --workspace` still needs no GTK headers (verify locally that `cargo metadata` at the root does not include it).
-- [ ] Pure menu model with unit tests for Tracking, Paused(until), Paused(until Resume) and Offline: labels, enabled flags (Resume only while paused; every Pause/Resume item disabled while Offline), icon state. Quit Tray exits the helper only.
-- [ ] Bus client: reads `<data dir>/daemon.token`; refresh on startup, on menu open, every 30 s, and immediately from each Pause/Resume reply; unreachable → Offline, retried only at the next tick or menu open, logged once per transition, never panics. Tests against a real daemon from `TRACTION_DAEMON_BIN` (required in the `budget` job via an env flag; elsewhere an explicit reason-coded skip), including a stopped-daemon test.
-- [ ] Hotkey via `global-hotkey`: default `Ctrl+Alt+Shift+P` / macOS `Cmd+Opt+Shift+P`, overridable via `[tray] hotkey`; toggle Tracking→Pause 30m, Paused→Resume, Offline→no-op; any registration error logs `hotkey_unavailable` once and continues (tested by forcing a registration failure).
-- [ ] OS-level lock on `<data dir>/tray.lock` (crash-safe, like `src/lock.rs`); second instance exits 0 with one line; tested.
-- [ ] Linux: build without `libxdo` if `tray-icon`/`muda` allow; document the exact apt packages.
-- [ ] `budget` job extended: Linux apt packages, tray fmt/clippy/test (with `TRACTION_DAEMON_BIN` pointing at the release daemon), release build, `traction-budget --tray <path>` so the helper's RSS/CPU appear in the report (reported, not gated). `rust` job unchanged.
-- [ ] Local macOS run: helper numbers pasted into Comments.
+- [x] `crates/traction-tray` (AGPLv3) listed in root `[workspace] exclude`; own `Cargo.toml`/`Cargo.lock` with explicit versions; no dependency on `traction-daemon`; `cargo … --workspace` still needs no GTK headers (verify locally that `cargo metadata` at the root does not include it).
+- [x] Pure menu model with unit tests for Tracking, Paused(until), Paused(until Resume) and Offline: labels, enabled flags (Resume only while paused; every Pause/Resume item disabled while Offline), icon state. Quit Tray exits the helper only.
+- [x] Bus client: reads `<data dir>/daemon.token`; refresh on startup, on menu open, every 30 s, and immediately from each Pause/Resume reply; unreachable → Offline, retried only at the next tick or menu open, logged once per transition, never panics. Tests against a real daemon from `TRACTION_DAEMON_BIN` (required in the `budget` job via an env flag; elsewhere an explicit reason-coded skip), including a stopped-daemon test.
+- [x] Hotkey via `global-hotkey`: default `Ctrl+Alt+Shift+P` / macOS `Cmd+Opt+Shift+P`, overridable via `[tray] hotkey`; toggle Tracking→Pause 30m, Paused→Resume, Offline→no-op; any registration error logs `hotkey_unavailable` once and continues (tested by forcing a registration failure).
+- [x] OS-level lock on `<data dir>/tray.lock` (crash-safe, like `src/lock.rs`); second instance exits 0 with one line; tested.
+- [x] Linux: build without `libxdo` if `tray-icon`/`muda` allow; document the exact apt packages.
+- [x] `budget` job extended: Linux apt packages, tray fmt/clippy/test (with `TRACTION_DAEMON_BIN` pointing at the release daemon), release build, `traction-budget --tray <path>` so the helper's RSS/CPU appear in the report (reported, not gated). `rust` job unchanged.
+- [x] Local macOS run: helper numbers pasted into Comments.
 
 **Files likely touched:** root `Cargo.toml` (`exclude`), `crates/traction-tray/**`, `crates/traction-daemon/src/bin/traction-budget.rs` (wire `--tray` if stubbed), `.github/workflows/ci.yml`.
 
@@ -44,3 +44,5 @@ Acceptance criteria:
 8. The Windows build is a GUI-subsystem program (no console window at login), so its one-line second-instance message is not asserted there; exit 0 is.
 9. Tray release profile: `opt-level = "s"`, LTO, `panic = "abort"`, strip.
 10. Not run here, so first seen in CI: the Linux/Windows builds of the tray (apt package list, `windows-sys` time call) and the `budget` job edits.
+
+Resolved 2026-12-05: review PASS ([spec] Linux menu-open refresh recorded as a deviation; [standards] `command_for` moved into the library with tests, worker spawn failure degrades to Offline) fixed in 6400ced/079865f/f96bbf1; orchestrator re-review of the fixup diff. Open for CI: Linux/Windows tray builds and the extended `budget` job run first after the human's push; macOS permission-prompt absence was inferred from the APIs used, not watched on screen.
