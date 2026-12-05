@@ -1,0 +1,50 @@
+[package]
+name = "traction-tray"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.100.0"
+publish = false
+description = "Traction Tray Helper: menu bar / tray icon and global hotkey for Device Pause. A bus client; never records anything."
+
+# Excluded from the root workspace (root Cargo.toml `[workspace] exclude`) so
+# `cargo ... --workspace` never needs GTK, appindicator headers or a display.
+# The workspace values are therefore written literally here. Own Cargo.lock.
+[workspace]
+
+[lib]
+name = "traction_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "traction-tray"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+# Tray icon + menu. Default feature = libappindicator (Linux GTK3 backend);
+# the other OSes ignore it. No libxdo on 0.22 (muda has no xdo feature).
+tray-icon = "0.28.0"
+# Carbon RegisterEventHotKey on macOS (no Accessibility/Input Monitoring
+# prompt), RegisterHotKey on Windows, X11 grab on Linux (fails cleanly on Wayland).
+global-hotkey = { version = "0.11.0", default-features = false }
+# The per-OS native event loop (AppKit / Win32 message loop / GTK) the tray
+# and hotkey need. No raw-window-handle, X11 or D-Bus features.
+tao = { version = "0.38.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# `localtime_r` for the local UTC offset of "Paused until HH:MM".
+libc = { version = "0.2.191", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[dev-dependencies]
+tempfile = { version = "3.27.0", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

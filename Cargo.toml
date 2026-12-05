@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/traction-core", "crates/traction-daemon", "crates/traction-server"]
+# The Tray Helper needs GTK/appindicator on Linux, so the workspace (and the
+# `rust` CI job) must never see it; the `budget` job builds and tests it.
+exclude = ["crates/traction-tray"]
 
 [workspace.package]
 version = "0.1.0"
