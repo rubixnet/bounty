@@ -148,19 +148,21 @@ impl DevicePause {
         }
     }
 
-    /// Pauses from `from_ms` (now), until `until_ms` (`None` = until
-    /// Resume). Repeating it while paused replaces the planned end and
-    /// keeps the span's start. A planned end that is not after `from_ms`
-    /// changes nothing.
-    pub fn pause(&mut self, from_ms: i64, until_ms: Option<i64>) -> Applied {
-        if until_ms.is_some_and(|until| until <= from_ms) {
-            return self.nothing(from_ms);
+    /// Pauses at `now_ms` for `length_ms` (`None` = until Resume). The end
+    /// is the committed start plus the length, so a start bumped off the
+    /// previous span's key still gets the whole length. Repeating it while
+    /// paused replaces the planned end (`now_ms + length_ms`) and keeps the
+    /// span's start. A length that is not positive changes nothing.
+    pub fn pause(&mut self, now_ms: i64, length_ms: Option<i64>) -> Applied {
+        if length_ms.is_some_and(|length| length <= 0) {
+            return self.nothing(now_ms);
         }
         let mut writes = Vec::new();
         let mut entered = false;
-        if let Some(row) = self.rows.last_mut().filter(|row| row.active_at(from_ms)) {
+        if let Some(row) = self.rows.last_mut().filter(|row| row.active_at(now_ms)) {
             // A clock that stepped back never ends the span before it began.
-            row.until_ms = until_ms.map(|until| until.max(row.from_ms + 1));
+            row.until_ms =
+                length_ms.map(|length| now_ms.saturating_add(length).max(row.from_ms + 1));
             writes.push(*row);
         } else {
             writes.extend(self.close_expired());
@@ -169,10 +171,10 @@ impl DevicePause {
             let from_ms = self
                 .rows
                 .last()
-                .map_or(from_ms, |r| from_ms.max(r.from_ms + 1));
+                .map_or(now_ms, |r| now_ms.max(r.from_ms + 1));
             let row = DevicePauseRow {
                 from_ms,
-                until_ms: until_ms.map(|until| until.max(from_ms + 1)),
+                until_ms: length_ms.map(|length| from_ms.saturating_add(length)),
                 resumed_ms: None,
             };
             self.rows.push(row);
@@ -181,7 +183,7 @@ impl DevicePause {
         }
         self.handle.publish(&self.rows);
         Applied {
-            status: self.status(from_ms),
+            status: self.status(now_ms),
             writes,
             entered,
         }
@@ -247,7 +249,7 @@ mod tests {
     #[test]
     fn a_planned_end_closes_the_span_with_no_timer_and_an_early_resume_wins() {
         let mut pause = DevicePause::new(Vec::new());
-        pause.pause(100, Some(500));
+        pause.pause(100, Some(400));
         assert!(pause.status(499).paused && !pause.status(500).paused);
         assert!(paused(&pause, 499) && !paused(&pause, 500));
         pause.resume(300);
@@ -258,8 +260,8 @@ mod tests {
     #[test]
     fn repeating_pause_replaces_the_planned_end_and_keeps_the_start() {
         let mut pause = DevicePause::new(Vec::new());
-        pause.pause(100, Some(500));
-        let applied = pause.pause(200, Some(900));
+        pause.pause(100, Some(400));
+        let applied = pause.pause(200, Some(700));
         assert!(!applied.entered);
         assert_eq!(applied.status.from_ms, Some(100));
         assert_eq!(applied.status.until_ms, Some(900));
@@ -280,6 +282,20 @@ mod tests {
         assert_eq!(applied.writes[0].from_ms, 101);
     }
 
+    #[test]
+    fn a_same_millisecond_re_pause_keeps_the_whole_length_after_the_bumped_start() {
+        const LENGTH: i64 = 1_800_000;
+        let mut pause = DevicePause::new(Vec::new());
+        pause.pause(100, None);
+        pause.resume(100);
+        let applied = pause.pause(100, Some(LENGTH));
+        assert!(applied.entered);
+        let row = applied.writes[0];
+        assert_eq!(row.from_ms, 101);
+        assert_eq!(row.until_ms, Some(row.from_ms + LENGTH));
+        assert_eq!(applied.status.until_ms, Some(101 + LENGTH));
+    }
+
     fn assert_rows_valid(pause: &DevicePause, applied: &Applied) {
         for row in applied.writes.iter().chain(&pause.rows) {
             assert!(row.until_ms.is_none_or(|u| u >= row.from_ms), "{row:?}");
@@ -292,7 +308,7 @@ mod tests {
         // Replacing the planned end of an active span.
         let mut pause = DevicePause::new(Vec::new());
         pause.pause(1_000, None);
-        let applied = pause.pause(500, Some(600));
+        let applied = pause.pause(500, Some(100));
         assert!(!applied.entered);
         assert_rows_valid(&pause, &applied);
         assert_eq!(applied.writes[0].from_ms, 1_000);
@@ -303,7 +319,7 @@ mod tests {
         let mut pause = DevicePause::new(Vec::new());
         pause.pause(1_000, None);
         pause.resume(1_500);
-        let applied = pause.pause(900, Some(1_200));
+        let applied = pause.pause(900, Some(300));
         assert!(applied.entered);
         assert_rows_valid(&pause, &applied);
     }
@@ -322,7 +338,7 @@ mod tests {
     #[test]
     fn a_planned_end_not_after_now_changes_nothing() {
         let mut pause = DevicePause::new(Vec::new());
-        let applied = pause.pause(100, Some(100));
+        let applied = pause.pause(100, Some(0));
         assert!(!applied.status.paused && applied.writes.is_empty() && !applied.entered);
         assert!(!paused(&pause, 100));
     }
@@ -350,7 +366,7 @@ mod tests {
     #[test]
     fn a_straddling_minute_is_dropped_and_touching_ones_are_kept() {
         let mut pause = DevicePause::new(Vec::new());
-        pause.pause(1_000, Some(2_000));
+        pause.pause(1_000, Some(1_000));
         let handle = pause.handle();
         assert!(!handle.overlaps(640, 1_000));
         assert!(handle.overlaps(640, 1_001));

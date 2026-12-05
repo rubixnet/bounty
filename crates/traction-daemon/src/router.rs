@@ -896,8 +896,8 @@ impl Router {
     /// is committed before the answer, so a pause survives a crash.
     fn handle_device_pause(&mut self, command: DevicePauseCommand) -> DevicePauseStatus {
         let applied = match command {
-            DevicePauseCommand::Pause { from_ms, until_ms } => {
-                self.device_pause.pause(from_ms, until_ms)
+            DevicePauseCommand::Pause { from_ms, length_ms } => {
+                self.device_pause.pause(from_ms, length_ms)
             }
             DevicePauseCommand::Resume { at_ms } => self.device_pause.resume(at_ms),
             DevicePauseCommand::Status { now_ms } => {
@@ -1064,8 +1064,12 @@ enum RouterMessage {
 /// What the Router is asked to do about the Device Pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevicePauseCommand {
-    /// Pause from `from_ms`, until `until_ms` (`None` = until Resume).
-    Pause { from_ms: i64, until_ms: Option<i64> },
+    /// Pause from `from_ms` (the request time) for `length_ms` (`None` =
+    /// until Resume); the end is computed from the committed start.
+    Pause {
+        from_ms: i64,
+        length_ms: Option<i64>,
+    },
     /// Resume at `at_ms`; a no-op when not paused.
     Resume { at_ms: i64 },
     /// Report the state at `now_ms`.

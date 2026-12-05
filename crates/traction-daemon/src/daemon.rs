@@ -475,7 +475,7 @@ impl DaemonHandle {
             .map_or(0, CommitObserver::baselined_worktrees)
     }
 
-    /// Starts a Device Pause at `from_ms` (now), ending at `until_ms`
+    /// Starts a Device Pause at `from_ms` (now), lasting `length_ms`
     /// (`None` = until Resume). Repeating it while paused replaces the
     /// planned end. Blocks until the Router has applied and committed it;
     /// `None` when the Router is busy or gone. The bus routes (ticket 03)
@@ -484,8 +484,8 @@ impl DaemonHandle {
     /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
     /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
     /// asynchronously instead.
-    pub fn device_pause(&self, from_ms: i64, until_ms: Option<i64>) -> Option<DevicePauseStatus> {
-        self.device_pause_command(DevicePauseCommand::Pause { from_ms, until_ms })
+    pub fn device_pause(&self, from_ms: i64, length_ms: Option<i64>) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Pause { from_ms, length_ms })
     }
 
     /// Ends the Device Pause at `at_ms` (now); a no-op when not paused.

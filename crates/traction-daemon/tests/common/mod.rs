@@ -168,13 +168,13 @@ impl TestDaemon {
         });
     }
 
-    /// Starts a Device Pause now, until `until_ms` (`None` = until Resume),
+    /// Starts a Device Pause now, for `length_ms` (`None` = until Resume),
     /// through the Router's queue. Returns once it is committed.
-    pub fn pause_device(&self, until_ms: Option<i64>) -> traction_daemon::DevicePauseStatus {
+    pub fn pause_device(&self, length_ms: Option<i64>) -> traction_daemon::DevicePauseStatus {
         self.handle
             .as_ref()
             .expect("daemon is running")
-            .device_pause(wall_ms(), until_ms)
+            .device_pause(wall_ms(), length_ms)
             .expect("the Router answers")
     }
 

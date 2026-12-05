@@ -342,8 +342,8 @@ fn no_presence_minute_overlaps_a_device_pause_and_minutes_resume_after_it() {
 fn a_two_hour_pause_survives_a_daemon_restart_and_resume_closes_it() {
     let daemon = TestDaemon::start();
     let repo = fixtures::repo(&daemon.home().join("repo"), None);
-    let until = wall_ms() + TWO_HOURS_MS;
-    let paused = daemon.pause_device(Some(until));
+    let paused = daemon.pause_device(Some(TWO_HOURS_MS));
+    let until = paused.from_ms.unwrap() + TWO_HOURS_MS;
     assert_eq!((paused.paused, paused.until_ms), (true, Some(until)));
     let mut daemon = daemon.restart();
     let status = daemon.device_status();
@@ -371,9 +371,10 @@ fn a_two_hour_pause_survives_a_daemon_restart_and_resume_closes_it() {
 fn a_pause_whose_planned_end_passed_while_the_daemon_was_down_is_closed_on_restart() {
     let mut daemon = TestDaemon::start();
     let repo = fixtures::repo(&daemon.home().join("repo"), None);
-    let from = wall_ms();
-    let until = from + 700;
-    daemon.pause_device(Some(until));
+    let until = daemon
+        .pause_device(Some(700))
+        .until_ms
+        .expect("a planned end");
     daemon.shutdown();
     sleep(Duration::from_millis(900));
     let mut daemon = daemon.restart();
@@ -405,12 +406,13 @@ fn repeating_pause_replaces_the_end_and_resume_when_not_paused_changes_nothing()
     let mut daemon = TestDaemon::start();
     let none = daemon.resume_device();
     assert!(!none.paused);
-    let first = wall_ms() + 60_000;
-    let again = wall_ms() + 120_000;
-    let one = daemon.pause_device(Some(first));
-    let two = daemon.pause_device(Some(again));
+    let one = daemon.pause_device(Some(60_000));
+    let before = wall_ms();
+    let two = daemon.pause_device(Some(120_000));
     assert_eq!(one.from_ms, two.from_ms, "one span, not two");
-    assert_eq!(two.until_ms, Some(again));
+    // A repeat ends `length` after the repeat, not after the span began.
+    assert!(two.until_ms >= Some(before + 120_000), "{two:?}");
+    assert!(two.until_ms <= Some(wall_ms() + 120_000), "{two:?}");
     assert_eq!(daemon.device_status(), two);
     let open = daemon.pause_device(None);
     assert_eq!((open.from_ms, open.until_ms), (one.from_ms, None));
@@ -543,7 +545,7 @@ fn a_tailer_line_read_after_a_restart_inside_the_pause_is_never_stored() {
     let repo = fixtures::repo(&home.join("code/app"), None);
     let session = "2f1c8a54-0000-4000-8000-0000000000bb";
     let path = transcript_path(&home, session);
-    daemon.pause_device(Some(wall_ms() + TWO_HOURS_MS));
+    daemon.pause_device(Some(TWO_HOURS_MS));
     // Written while the daemon is down, stamped inside the pause.
     let mut daemon = daemon;
     daemon.shutdown();

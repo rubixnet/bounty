@@ -411,8 +411,7 @@ fn device_pause_rows_carry_integers_only() {
     let dir = parent.path().join(FILE_STEM);
     std::fs::create_dir_all(&dir).unwrap();
     let mut daemon = TestDaemon::start_with(|c| c.data_dir = dir.clone());
-    let now = common::wall_ms();
-    daemon.pause_device(Some(now + 3_600_000));
+    daemon.pause_device(Some(3_600_000));
     daemon.resume_device();
     daemon.pause_device(None);
     daemon.shutdown();
