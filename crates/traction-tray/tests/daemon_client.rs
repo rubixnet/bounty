@@ -179,7 +179,8 @@ fn pause_and_resume_replies_update_the_state_without_a_poll() {
     let (tx, rx) = mpsc::channel();
     let commands = worker::spawn(Arc::clone(&client), move |status| {
         let _ = tx.send(status);
-    });
+    })
+    .expect("start the worker");
     let next = || rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
 
     commands.send(Cmd::Refresh).unwrap();
@@ -202,7 +203,8 @@ fn a_stopped_daemon_is_offline_quickly_and_is_not_retried() {
     let (tx, rx) = mpsc::channel();
     let commands = worker::spawn(Arc::clone(&client), move |status| {
         let _ = tx.send(status);
-    });
+    })
+    .expect("start the worker");
     commands.send(Cmd::Refresh).unwrap();
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(10)).unwrap(),

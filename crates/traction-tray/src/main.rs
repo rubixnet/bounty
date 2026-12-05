@@ -14,14 +14,14 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use traction_tray::client::{Client, Offline, PauseFor};
+use traction_tray::client::{Client, Offline};
 use traction_tray::hotkey;
 use traction_tray::icon;
 use traction_tray::lock::{LockError, TrayLock};
 use traction_tray::menu::{self, Action, IconState, MenuModel, Status};
 use traction_tray::settings::{self, CONFIG_FILE};
 use traction_tray::time;
-use traction_tray::worker::{self, Command, POLL_INTERVAL};
+use traction_tray::worker::{self, Command, POLL_INTERVAL, command_for};
 
 /// Opening the menu refreshes, but never more often than this.
 const MIN_REFRESH_GAP: Duration = Duration::from_secs(1);
@@ -81,6 +81,7 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
         // A menu bar app: no Dock icon, no app menu.
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
+    // Silences `unused_mut` on non-macOS, where nothing mutates the loop.
     let _ = &mut event_loop;
     let proxy = event_loop.create_proxy();
 
@@ -91,7 +92,23 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
             let _ = proxy.send_event(UserEvent::Status(answer));
         })
     };
-    worker::spawn_ticker(commands.clone(), POLL_INTERVAL);
+    let commands = match commands {
+        Ok(commands) => {
+            worker::spawn_ticker(commands.clone(), POLL_INTERVAL);
+            Some(commands)
+        }
+        Err(error) => {
+            // No worker: stay Offline with every Pause/Resume item disabled;
+            // Quit still works.
+            eprintln!("{}", worker::unavailable_line(&error));
+            None
+        }
+    };
+    let send = move |command: Command| {
+        if let Some(commands) = &commands {
+            let _ = commands.send(command);
+        }
+    };
 
     {
         let menu_proxy = proxy.clone();
@@ -129,7 +146,7 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
                 if let Some(shell) = &shell {
                     shell.apply(&menu::model(status, local_offset(status)));
                 }
-                let _ = commands.send(Command::Refresh);
+                send(Command::Refresh);
             }
             Event::UserEvent(UserEvent::Status(answer)) => {
                 let (new_status, reason) = match answer {
@@ -152,7 +169,7 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
                         shell = None;
                         *control_flow = ControlFlow::Exit;
                     } else if let Some(command) = command_for(action, status) {
-                        let _ = commands.send(command);
+                        send(command);
                     }
                 }
             }
@@ -161,7 +178,7 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
                 // menu is opening": refresh, rate-limited.
                 if last_refresh.elapsed() >= MIN_REFRESH_GAP {
                     last_refresh = Instant::now();
-                    let _ = commands.send(Command::Refresh);
+                    send(Command::Refresh);
                 }
             }
             Event::UserEvent(UserEvent::Hotkey(event)) => {
@@ -170,7 +187,7 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
                     && let Some(action) = menu::hotkey_action(status)
                     && let Some(command) = command_for(action, status)
                 {
-                    let _ = commands.send(command);
+                    send(command);
                 }
             }
             Event::LoopDestroyed => {
@@ -180,21 +197,6 @@ fn run(settings: settings::Settings, hotkey_spec: Option<String>) -> ! {
             _ => {}
         }
     })
-}
-
-/// The bus command for a chosen action, or `None` when it must do nothing
-/// (a Pause or Resume while the daemon is offline; Quit is handled apart).
-fn command_for(action: Action, status: Status) -> Option<Command> {
-    if status == Status::Offline {
-        return None;
-    }
-    match action {
-        Action::Pause30m => Some(Command::Pause(PauseFor::Minutes30)),
-        Action::Pause2h => Some(Command::Pause(PauseFor::Hours2)),
-        Action::PauseUntilResume => Some(Command::Pause(PauseFor::UntilResume)),
-        Action::Resume => Some(Command::Resume),
-        Action::Quit => None,
-    }
 }
 
 /// The OS local offset for the shown end time (`None`: UTC is labelled).
