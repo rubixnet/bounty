@@ -10,7 +10,6 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{TestDaemon, fast_watcher, fixtures, path_str};
-use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_traction-daemon");
 
@@ -150,7 +149,6 @@ fn a_cli_pause_makes_a_hand_edit_go_unrecorded_and_resume_records_it() {
         1,
         "the paused edit turned up late"
     );
-    let _ = path_str(&root);
 }
 
 #[test]
@@ -223,5 +221,4 @@ fn a_missing_or_wrong_token_is_a_clear_exit_1_not_an_unreachable_exit() {
         .unwrap();
     assert_eq!(wrong.status.code(), Some(1), "{}", stderr(&wrong));
     assert!(stderr(&wrong).contains("token"), "{}", stderr(&wrong));
-    let _: Option<Value> = None;
 }

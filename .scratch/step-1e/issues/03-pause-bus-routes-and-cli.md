@@ -20,3 +20,10 @@ Acceptance criteria:
 **Verification:** every cargo call with `CARGO_TARGET_DIR=~/.cache/traction-cargo-target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`. TDD, red first. No mocks of core mechanics. No raw content in any table or payload. Commit on `step-1e-controls`; never stage `.env`; never `git push`.
 
 ## Comments
+
+### Implementation summary (ticket 03)
+
+- Bus: `PAUSE_PATH`/`RESUME_PATH` in `bus.rs`; `POST /v1/pause` (`{"for":"30m"|"2h"|null}`), `POST /v1/resume`, `GET /v1/pause`. Same pipeline as every route (Host on HTTP only, Origin, token, body cap, method). Awaits `RouterSender::try_device_pause` asynchronously (30 s bound); Router full/gone/slow is `503 busy`. Timestamps are the daemon's wall clock. Replies: `{"paused":true,"from_ms":..,"until_ms":..|null}` or `{"paused":false}` (same shape for POST pause and GET).
+- CLI: new `src/pause_client.rs`; `pause [30m|2h]`, `resume`, `pause-status` with `--data-dir/--port/--socket-path`. Unix socket first, loopback HTTP fallback, minimal HTTP/1.1 with 5 s connect/read/write bounds and a 64 KiB response cap (no ureq: avoids proxy env on loopback). One stdout line (`Tracking`, `Paused until YYYY-MM-DD HH:MM UTC`, `Paused until Resume`). Exit 0 ok, 1 refusal/bad usage/token problem, 3 daemon unreachable.
+- Choices (fail-closed): a missing `for` means `null` (pause until Resume, the safe direction); unknown body fields are `400 malformed_pause`, any other duration `400 invalid_duration`; a `405` on `/v1/pause` advertises `Allow: GET, POST`. Times in the CLI line are UTC (no time-zone data source in the daemon).
+- Tests: `tests/pause_routes.rs` (8, both transports), `tests/pause_cli.rs` (5, real binary vs real daemon incl. hand edit unrecorded while paused, unreachable exit 3), 2 unit tests in `pause_client.rs`.

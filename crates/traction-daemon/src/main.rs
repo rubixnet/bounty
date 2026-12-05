@@ -12,6 +12,12 @@
 //! (default `$XDG_RUNTIME_DIR/traction.sock`, else `<data dir>/daemon.sock`).
 //!
 //! Subcommands:
+//! - `pause [30m|2h]`, `resume` and `pause-status` (each with the usual
+//!   `--data-dir`, `--port` and, on macOS/Linux, `--socket-path`) drive the
+//!   running daemon's Device Pause over its bus (Unix socket first, else
+//!   loopback HTTP) and print one line. A pause with no duration lasts until
+//!   `resume`. Exit 0 = done, 1 = refused or bad usage, 3 = no daemon
+//!   answering.
 //! - `export-bundle --project <project_id> --out <file> [--data-dir <path>]`
 //!   writes that Project's frame-less Audit Bundle (read-only; safe while the
 //!   daemon runs).
@@ -57,7 +63,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use traction_daemon::{ClaudeCodeInstall, DaemonConfig, OpenCodeInstall};
+use traction_daemon::{ClaudeCodeInstall, DaemonConfig, OpenCodeInstall, PauseCliCommand};
 
 fn main() -> ExitCode {
     match run() {
@@ -85,6 +91,15 @@ fn run() -> Result<(), String> {
         Some("login") => {
             args.next();
             return traction_daemon::run_login(args);
+        }
+        Some(name @ ("pause" | "resume" | "pause-status")) => {
+            let command = match name {
+                "pause" => PauseCliCommand::Pause,
+                "resume" => PauseCliCommand::Resume,
+                _ => PauseCliCommand::Status,
+            };
+            args.next();
+            return traction_daemon::run_pause(command, args);
         }
         Some("export-bundle") => {
             args.next();

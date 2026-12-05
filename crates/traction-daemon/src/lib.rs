@@ -32,6 +32,7 @@ mod opencode;
 mod owner_only;
 mod paths;
 mod pause;
+mod pause_client;
 mod presence;
 mod provenance;
 mod review;
@@ -129,9 +130,10 @@ pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
 pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};
 pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
 pub use lock::LOCK_FILE;
-#[doc(hidden)]
 pub use login::{LoginOptions, login, run_login};
 pub use opencode::plugin::{MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH as OPENCODE_PLUGIN_PATH};
+#[doc(hidden)]
+pub use pause_client::{PauseCommand as PauseCliCommand, UNREACHABLE_EXIT, run_pause};
 pub use presence::{DEFAULT_SUBSLOT, PresenceSettings};
 pub use review::{
     COOKIE_NAME as REVIEW_COOKIE_NAME, REVIEW_CODE_PATH, REVIEW_CODE_TTL, REVIEW_SESSION_TTL,
