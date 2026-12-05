@@ -18,7 +18,8 @@ Traction is an AGPLv3, AI-native passive time tracking platform built to measure
 ├── crates/
 │   ├── traction-core/            # Shared schemas, canonical JSON, salted hash-chain, struggle math
 │   ├── traction-daemon/          # Native daemon, tray, OS HID/window, 3 harness adapters, SQLite WAL, localhost review UI
-│   └── traction-server/          # Axum API, Postgres SQLx, R2 presigned URLs, DecisionEngine (Heuristic + Jev)
+│   ├── traction-server/          # Axum API, Postgres SQLx, R2 presigned URLs, DecisionEngine (Heuristic + Jev)
+│   └── traction-tray/            # Tray Helper process (tray-icon, hotkey); in `[workspace] exclude`, so `--workspace` never builds it
 ├── packages/
 │   ├── opencode-plugin/          # Zero-dep TS plugin (@traction/opencode-plugin)
 │   └── ui/src/design-seam/       # ONLY folder allowed to import @hackclub/* packages (Step 6)
@@ -59,4 +60,5 @@ Traction is an AGPLv3, AI-native passive time tracking platform built to measure
 Run before finishing any task or Exit Gate:
 - Rust format & lint: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
 - Rust tests: `cargo test --workspace`
+- Tray Helper (`crates/traction-tray`, outside the workspace; needs `libgtk-3-dev libayatana-appindicator3-dev` on Linux): `cargo fmt --manifest-path crates/traction-tray/Cargo.toml -- --check && cargo clippy --manifest-path crates/traction-tray/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path crates/traction-tray/Cargo.toml` (its tests need `TRACTION_DAEMON_BIN` set to a built `traction-daemon`, or skip with a reason)
 - OpenCode plugin (`packages/opencode-plugin`): `pnpm test && pnpm typecheck` (once initialized in Step 1)
