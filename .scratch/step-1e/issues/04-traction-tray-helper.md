@@ -23,3 +23,24 @@ Acceptance criteria:
 **Verification:** every cargo call with `CARGO_TARGET_DIR=~/.cache/traction-cargo-target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`. TDD, red first. No mocks of core mechanics. No raw content in any table or payload. Commit on `step-1e-controls`; never stage `.env`; never `git push`. Tray crate too: `cargo fmt --manifest-path crates/traction-tray/Cargo.toml -- --check && cargo clippy --manifest-path crates/traction-tray/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path crates/traction-tray/Cargo.toml` (same env vars).
 
 ## Comments
+
+### Ticket 04 implementation notes (2026-12-05, local macOS aarch64, release, `CARGO_PROFILE_RELEASE_DEBUG=0`)
+
+**Crate:** `crates/traction-tray` (lib `traction_tray` + bin `traction-tray`), excluded from the workspace; `cargo metadata --no-deps` at the root lists only core/daemon/server. Deps: `tray-icon 0.28.0` (default feature `libappindicator` on Linux), `global-hotkey 0.11.0` (no default features), `tao 0.38.0` (no default features: no X11/D-Bus/raw-window-handle; the per-OS event loop), `serde_json 1.0.154`, `libc 0.2.191` (unix, `localtime_r`), `windows-sys 0.61.2` (windows, `Win32_System_Time`), dev `tempfile 3.27.0`. No `libxdo`: muda 0.22 has no xdo feature. Linux apt packages: `libgtk-3-dev libayatana-appindicator3-dev` (plus `xvfb` for tests; `pkg-config` is on the runner image).
+
+**Idle numbers** (`traction-budget --tray`, 30 s warm-up, 60 s window, defaults, helper pointed at the measured daemon so it does its real poll):
+- Daemon (gated `phys_footprint`): peak 5.85 MB (5,849,640 B), mean 5.81 MB; recorded `resident_size` peak 19.42 MB; CPU 39.8 ms / 60 s = 0.066%; pass.
+- Tray Helper (reported, not gated): `phys_footprint` peak 10.50 MB (10,502,888 B), mean 10.40 MB; `resident_size` peak 47.46 MB (shared AppKit/GTK-free framework pages, as for the daemon); CPU 78.3 ms / 60 s = 0.13%.
+- Permission prompts: launching the tray used `NSStatusItem` (tray-icon) and Carbon `RegisterEventHotKey` (global-hotkey) only, neither of which is TCC-gated; no Screen Recording, Accessibility or Input Monitoring API is touched. Run from a non-interactive shell, so not visually confirmed on screen; nothing in the code path can raise one.
+
+**Choices not settled by the spec (conservative):**
+1. `[tray] hotkey` lives in `<data dir>/config.toml` (no daemon config file existed); parsed by a tiny hand parser (no toml dep), string value in `global-hotkey` syntax, e.g. `ctrl+alt+shift+KeyP`. macOS default uses the `META` modifier (Cmd). An unparsable value is `hotkey_unavailable`.
+2. Helper flags `--data-dir`, `--port`, `--socket-path` (same defaults as the daemon); `traction-budget --tray` now passes them so the helper is measured against the measured daemon, not offline.
+3. Menu-open refresh: tray-icon has no portable "menu opening" event, so a hover/click on the icon refreshes (rate-limited to 1 s); Linux appindicator emits none, so there it is the 30 s poll plus every Pause/Resume reply.
+4. Client timeout is 3 s (connect/read/write) rather than the CLI's 5 s, so Offline shows quickly; any failure (no token, 401, refusal, bad reply) is "Daemon offline" with a reason code in the one transition log line.
+5. Bus calls run on one worker thread (never the UI thread); consecutive Refresh commands coalesce; the 30 s ticker only enqueues a Refresh, so a down daemon is tried once per tick or menu open.
+6. If the tray icon itself cannot be created (e.g. no appindicator host), the helper logs `tray_unavailable` and keeps running with the hotkey. Linux with neither `DISPLAY` nor `WAYLAND_DISPLAY` exits 1 with a message instead of panicking in GTK init.
+7. `tray.lock` uses std `File::try_lock` on every OS (flock / LockFileEx), not a named mutex; the data folder is created `0700` if the daemon has not. Lock tests run serially in-process because a fork can leak a held flock fd into a child for the instant before exec.
+8. The Windows build is a GUI-subsystem program (no console window at login), so its one-line second-instance message is not asserted there; exit 0 is.
+9. Tray release profile: `opt-level = "s"`, LTO, `panic = "abort"`, strip.
+10. Not run here, so first seen in CI: the Linux/Windows builds of the tray (apt package list, `windows-sys` time call) and the `budget` job edits.
