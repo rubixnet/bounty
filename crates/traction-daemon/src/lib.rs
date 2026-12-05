@@ -54,7 +54,7 @@ pub use audit::{
     Container, ExportError, ExportSummary, Outcome, export_bundle, export_bundle_bytes,
     queue_redaction, redact_frames, run_export, run_verify,
 };
-pub use bus::{EVENT_PATH, MAX_BODY_BYTES, PROJECT_PATH};
+pub use bus::{EVENT_PATH, MAX_BODY_BYTES, PAUSE_PATH, PROJECT_PATH, RESUME_PATH};
 #[doc(hidden)]
 pub use capture::child::{
     ChildArgs, ChildReport, dhash_hex, run as run_capture_frame, store as store_frame,

@@ -60,6 +60,19 @@
 //! of the bearer token, stricter `Origin` rules. Over the Unix socket they
 //! are `404`: the page is for a browser on loopback HTTP only.
 //!
+//! And for the Device Pause routes (`POST /v1/pause`, `POST /v1/resume`,
+//! `GET /v1/pause`; same checks, same body cap):
+//!
+//! 6. `POST /v1/pause` body `{"for": "30m" | "2h" | null}`, unknown fields
+//!    refused (`400 malformed_pause`); any other duration is `400
+//!    invalid_duration`. A missing `for` means `null` (until Resume), the
+//!    safe direction. The times are the daemon's own wall clock.
+//! 7. the Router applies it and the answer waits for the commit: `200
+//!    {"paused":true,"from_ms":<i64>,"until_ms":<i64|null>}` (`POST
+//!    /v1/resume` answers `200 {"paused":false}`, and is idempotent;
+//!    `GET /v1/pause` answers either shape and changes nothing), or `503
+//!    busy` when the Router is full, gone or slow
+//!
 //! Responses never echo the request: every body is a fixed reason code.
 //!
 //! A request refused before its body is fully read has the rest of the body
@@ -85,10 +98,11 @@ use traction_core::{AttributionSource, EventType, HarnessId, MAX_CWD_LEN, Tracti
 use crate::claude_code::hook::{self, HOOK_PATH, HookAction, MAX_HOOK_BODY_BYTES};
 use crate::claude_code::pause::{BUSY_REASON, PauseAction};
 use crate::claude_code::tailer::TranscriptHints;
+use crate::device_pause::DevicePauseStatus;
 use crate::log;
 use crate::opencode::plugin::{self as opencode, MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH, PluginAction};
 use crate::review::{REVIEW_CODE_PATH, Review, SUBMIT_PATH};
-use crate::router::{Pause, RouterSender};
+use crate::router::{DevicePauseCommand, Pause, RouterSender};
 use crate::storage::EventRow;
 use crate::symbol_index::SymbolIndexes;
 use crate::token::BusToken;
@@ -96,6 +110,15 @@ use crate::token::BusToken;
 pub const EVENT_PATH: &str = "/v1/event";
 /// Registers a Project path (`docs/protocol.md` section 2a).
 pub const PROJECT_PATH: &str = "/v1/project";
+/// Starts or replaces the Device Pause, or (`GET`) reads it.
+pub const PAUSE_PATH: &str = "/v1/pause";
+/// Ends the Device Pause (idempotent).
+pub const RESUME_PATH: &str = "/v1/resume";
+/// A Device Pause command still unanswered after this long gets `503 busy`.
+const DEVICE_PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// What `{"for":"30m"}` and `{"for":"2h"}` mean.
+const PAUSE_30M_MS: i64 = 30 * 60 * 1000;
+const PAUSE_2H_MS: i64 = 2 * 60 * 60 * 1000;
 /// A registration still unanswered after this long gets `503 busy`.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request bodies above this many bytes are refused with `413`.
@@ -143,6 +166,8 @@ pub enum Transport {
 pub(crate) struct Rejection {
     pub(crate) status: StatusCode,
     pub(crate) code: &'static str,
+    /// The `Allow` header of a `405`.
+    allow: &'static str,
 }
 
 impl Rejection {
@@ -152,14 +177,24 @@ impl Rejection {
     const NOT_FOUND: Self = Self::new(StatusCode::NOT_FOUND, "not_found");
     const METHOD_NOT_ALLOWED: Self =
         Self::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    const METHOD_NOT_ALLOWED_GET_POST: Self = Self {
+        allow: "GET, POST",
+        ..Self::METHOD_NOT_ALLOWED
+    };
     const BODY_TOO_LARGE: Self = Self::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     const UNREADABLE_BODY: Self = Self::new(StatusCode::BAD_REQUEST, "unreadable_body");
     const BUSY: Self = Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy");
     const MALFORMED_REGISTRATION: Self = Self::bad_request("malformed_registration");
     const INVALID_PATH: Self = Self::bad_request("invalid_path");
+    const MALFORMED_PAUSE: Self = Self::bad_request("malformed_pause");
+    const INVALID_DURATION: Self = Self::bad_request("invalid_duration");
 
     const fn new(status: StatusCode, code: &'static str) -> Self {
-        Self { status, code }
+        Self {
+            status,
+            code,
+            allow: "POST",
+        }
     }
 
     const fn bad_request(code: &'static str) -> Self {
@@ -183,6 +218,8 @@ enum Reply {
     /// `200` with a fixed body: an OpenCode plugin post (`{}`, or the
     /// answer to a pause or resume).
     Plugin(&'static str),
+    /// `200` with a Device Pause status body.
+    DevicePause(DevicePauseStatus),
 }
 
 /// The `/v1/project` body.
@@ -190,6 +227,14 @@ enum Reply {
 #[serde(deny_unknown_fields)]
 struct Registration {
     path: String,
+}
+
+/// The `POST /v1/pause` body. A missing `for` is `None`: until Resume.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseRequest {
+    #[serde(rename = "for")]
+    duration: Option<String>,
 }
 
 impl Bus {
@@ -242,12 +287,13 @@ impl Bus {
             ),
             Ok(Reply::Raw(response)) => response,
             Ok(Reply::Plugin(body)) => respond_json(StatusCode::OK, body.to_owned()),
+            Ok(Reply::DevicePause(status)) => respond_json(StatusCode::OK, pause_body(status)),
             Err(rejection) => {
                 let mut response = respond(rejection.status, "error", rejection.code);
-                if rejection == Rejection::METHOD_NOT_ALLOWED {
+                if rejection.status == StatusCode::METHOD_NOT_ALLOWED {
                     response
                         .headers_mut()
-                        .insert(ALLOW, HeaderValue::from_static("POST"));
+                        .insert(ALLOW, HeaderValue::from_static(rejection.allow));
                 }
                 response
             }
@@ -301,14 +347,26 @@ impl Bus {
             .flatten();
         if path != EVENT_PATH
             && path != PROJECT_PATH
+            && path != PAUSE_PATH
+            && path != RESUME_PATH
             && path != HOOK_PATH
             && path != PLUGIN_PATH
             && review.is_none()
         {
             return Err(Rejection::NOT_FOUND);
         }
+        if path == PAUSE_PATH && parts.method == Method::GET {
+            read_capped_body(body, read, MAX_BODY_BYTES).await?;
+            return self
+                .device_pause(DevicePauseCommand::Status { now_ms: wall_ms() })
+                .await;
+        }
         if parts.method != Method::POST {
-            return Err(Rejection::METHOD_NOT_ALLOWED);
+            return Err(if path == PAUSE_PATH {
+                Rejection::METHOD_NOT_ALLOWED_GET_POST
+            } else {
+                Rejection::METHOD_NOT_ALLOWED
+            });
         }
         if let Some(review) = review {
             let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
@@ -330,6 +388,15 @@ impl Bus {
             return self.queue_plugin(action);
         }
         let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
+        if path == PAUSE_PATH {
+            return self.pause(&body).await;
+        }
+        if path == RESUME_PATH {
+            let at_ms = wall_ms();
+            return self
+                .device_pause(DevicePauseCommand::Resume { at_ms })
+                .await;
+        }
         if path == PROJECT_PATH {
             return self.register(&body).await;
         }
@@ -423,6 +490,36 @@ impl Bus {
             );
         }
         Ok(Reply::Plugin("{}"))
+    }
+
+    /// `POST /v1/pause`: the body's closed duration set, then the Router.
+    async fn pause(&self, body: &[u8]) -> Result<Reply, Rejection> {
+        let request: PauseRequest =
+            serde_json::from_slice(body).map_err(|_| Rejection::MALFORMED_PAUSE)?;
+        let length = match request.duration.as_deref() {
+            None => None,
+            Some("30m") => Some(PAUSE_30M_MS),
+            Some("2h") => Some(PAUSE_2H_MS),
+            Some(_) => return Err(Rejection::INVALID_DURATION),
+        };
+        let from_ms = wall_ms();
+        let until_ms = length.map(|length| from_ms.saturating_add(length));
+        self.device_pause(DevicePauseCommand::Pause { from_ms, until_ms })
+            .await
+    }
+
+    /// Sends a Device Pause command to the Router and waits (bounded) for
+    /// the status it commits. Never blocks the runtime: the oneshot is
+    /// awaited. A full, gone or slow Router is `503 busy`.
+    async fn device_pause(&self, command: DevicePauseCommand) -> Result<Reply, Rejection> {
+        let answer = self
+            .router
+            .try_device_pause(command)
+            .map_err(|_| Rejection::BUSY)?;
+        match tokio::time::timeout(DEVICE_PAUSE_TIMEOUT, answer).await {
+            Ok(Ok(status)) => Ok(Reply::DevicePause(status)),
+            Ok(Err(_)) | Err(_) => Err(Rejection::BUSY),
+        }
     }
 
     /// `/v1/project`: asks the Router to register the body's path.
@@ -605,6 +702,25 @@ fn registration_path(path: impl AsRef<Path>) -> Option<PathBuf> {
     let text = path.to_str()?;
     (path.is_absolute() && text.len() <= MAX_CWD_LEN && !text.chars().any(char::is_control))
         .then(|| path.to_path_buf())
+}
+
+/// The daemon's wall clock as the signed milliseconds a Device Pause keeps.
+fn wall_ms() -> i64 {
+    crate::clock::now_ms_i64()
+}
+
+/// `{"paused":false}`, or `{"paused":true,"from_ms":..,"until_ms":..|null}`.
+/// Numbers only: nothing here comes from the request.
+fn pause_body(status: DevicePauseStatus) -> String {
+    match (status.paused, status.from_ms) {
+        (true, Some(from_ms)) => serde_json::json!({
+            "paused": true,
+            "from_ms": from_ms,
+            "until_ms": status.until_ms,
+        })
+        .to_string(),
+        _ => r#"{"paused":false}"#.to_owned(),
+    }
 }
 
 /// `200 {"project_id":"<id>"}`. The ID is daemon-derived (`git:`/`dir:`
