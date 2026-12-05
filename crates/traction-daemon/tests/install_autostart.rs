@@ -54,6 +54,7 @@ impl Setup {
         self.dir.path().join("home")
     }
 
+    #[cfg(target_os = "macos")]
     fn agents_dir(&self) -> PathBuf {
         self.dir.path().join("LaunchAgents")
     }
@@ -428,6 +429,14 @@ fn generated_unit_passes_systemd_analyze_verify() {
 }
 
 // ---- Windows ----
+
+#[cfg(windows)]
+fn installed_texts(setup: &Setup) -> Vec<String> {
+    ["Traction Daemon", "Traction Tray"]
+        .iter()
+        .filter_map(|name| reg_query(&setup.run_key, name))
+        .collect()
+}
 
 #[cfg(windows)]
 fn reg_query(key: &str, name: &str) -> Option<String> {

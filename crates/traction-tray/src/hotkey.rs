@@ -157,7 +157,13 @@ mod tests {
                 return;
             }
         };
-        let hotkey = "ctrl+alt+shift+F19".parse::<HotKey>().unwrap();
+        // X11 (Xvfb in CI) has no keycode for F19; F12 is in every keymap.
+        let key = if cfg!(target_os = "linux") {
+            "ctrl+alt+shift+F12"
+        } else {
+            "ctrl+alt+shift+F19"
+        };
+        let hotkey = key.parse::<HotKey>().unwrap();
         assert_eq!(register(&manager, hotkey), Outcome::Registered);
         let second = register(&manager, hotkey);
         assert!(matches!(second, Outcome::Unavailable(_)), "{second:?}");

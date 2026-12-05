@@ -121,8 +121,14 @@ mod tests {
 
     #[test]
     fn defaults_follow_the_daemon() {
-        let s = parse_args(args(&[]), Some(Path::new("/home/u")), None).unwrap();
-        assert_eq!(s.data_dir, Path::new("/home/u/.traction"));
+        // An absolute home on this OS (`/home/u` is relative on Windows).
+        let home = if cfg!(windows) {
+            Path::new(r"C:\Users\u")
+        } else {
+            Path::new("/home/u")
+        };
+        let s = parse_args(args(&[]), Some(home), None).unwrap();
+        assert_eq!(s.data_dir, home.join(".traction"));
         assert_eq!(s.port, DEFAULT_PORT);
         #[cfg(unix)]
         assert_eq!(s.socket_path, Path::new("/home/u/.traction/daemon.sock"));
