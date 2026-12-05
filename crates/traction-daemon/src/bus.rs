@@ -229,12 +229,20 @@ struct Registration {
     path: String,
 }
 
-/// The `POST /v1/pause` body. A missing `for` is `None`: until Resume.
+/// The `POST /v1/pause` body. `for` is required: `null` is until Resume,
+/// a missing field is malformed (the closed set has no default).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PauseRequest {
-    #[serde(rename = "for")]
+    #[serde(rename = "for", deserialize_with = "present")]
     duration: Option<String>,
+}
+
+/// Deserializes a field that must be present, `null` included (serde
+/// treats a missing `Option` as `None` unless the field has a custom
+/// deserializer, which makes it required).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
 }
 
 impl Bus {
@@ -503,9 +511,11 @@ impl Bus {
             Some(_) => return Err(Rejection::INVALID_DURATION),
         };
         let from_ms = wall_ms();
-        let until_ms = length.map(|length| from_ms.saturating_add(length));
-        self.device_pause(DevicePauseCommand::Pause { from_ms, until_ms })
-            .await
+        self.device_pause(DevicePauseCommand::Pause {
+            from_ms,
+            length_ms: length,
+        })
+        .await
     }
 
     /// Sends a Device Pause command to the Router and waits (bounded) for

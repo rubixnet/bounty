@@ -85,10 +85,6 @@ fn pause_2h_and_pause_until_resume() {
         assert!(open["from_ms"].as_i64().is_some(), "{name}");
         assert_eq!(json_of(&status(&caller)), open, "{name}");
 
-        // An absent `for` is the same as null: the safe direction.
-        resume(&caller);
-        let bare = json_of(&pause(&caller, "{}"));
-        assert_eq!(bare["until_ms"], Value::Null, "{name}");
         resume(&caller);
     }
 }
@@ -122,6 +118,8 @@ fn an_unknown_duration_or_malformed_body_is_400_and_pauses_nothing() {
             r#"{"for":["30m"]}"#,
             r#"{"for":"30m","extra":1}"#,
             r#"{"until_ms":5}"#,
+            // An absent `for` is not `null`: only `null` means until Resume.
+            "{}",
         ] {
             let response = pause(&caller, body);
             assert_rejected(
