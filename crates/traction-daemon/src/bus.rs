@@ -65,8 +65,9 @@
 //!
 //! 6. `POST /v1/pause` body `{"for": "30m" | "2h" | null}`, unknown fields
 //!    refused (`400 malformed_pause`); any other duration is `400
-//!    invalid_duration`. A missing `for` means `null` (until Resume), the
-//!    safe direction. The times are the daemon's own wall clock.
+//!    invalid_duration`. A missing `for` is `400 malformed_pause`; only an
+//!    explicit `null` means until Resume. The times are the daemon's own
+//!    wall clock.
 //! 7. the Router applies it and the answer waits for the commit: `200
 //!    {"paused":true,"from_ms":<i64>,"until_ms":<i64|null>}` (`POST
 //!    /v1/resume` answers `200 {"paused":false}`, and is idempotent;
