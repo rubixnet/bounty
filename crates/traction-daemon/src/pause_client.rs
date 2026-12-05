@@ -133,6 +133,12 @@ pub fn run_pause(
             );
             return Err(format!("exit:{UNREACHABLE_EXIT}"));
         }
+        Err(Failure::NotAnswering) => {
+            eprintln!(
+                "traction-daemon: the daemon is not answering; the request may have been applied, so check with `traction-daemon pause-status`"
+            );
+            return Err(format!("exit:{UNREACHABLE_EXIT}"));
+        }
     };
     match reply.status {
         200 => {}
@@ -200,6 +206,9 @@ fn utc_minute(ms: i64) -> String {
 /// No daemon could be reached or it did not answer in time.
 enum Failure {
     Unreachable,
+    /// The request was sent but no answer came in time: it may have been
+    /// applied.
+    NotAnswering,
 }
 
 struct Reply {
@@ -247,7 +256,15 @@ fn exchange(
     let mut raw = Vec::new();
     // A reset after the reply started is the daemon closing early; what was
     // read is judged below.
-    let _ = stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw);
+    if let Err(error) = stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw)
+        && matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+        && raw.is_empty()
+    {
+        return Err(Failure::NotAnswering);
+    }
     parse_reply(&raw).ok_or(Failure::Unreachable)
 }
 

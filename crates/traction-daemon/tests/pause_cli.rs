@@ -201,24 +201,31 @@ fn a_missing_or_wrong_token_is_a_clear_exit_1_not_an_unreachable_exit() {
     let daemon = TestDaemon::start();
     let other = tempfile::tempdir().unwrap();
     // No token file at all.
-    let missing = Command::new(BIN)
+    let mut missing = Command::new(BIN);
+    missing
         .args(["pause-status", "--data-dir"])
         .arg(other.path())
         .arg("--port")
-        .arg(daemon.addr().port().to_string())
-        .output()
-        .unwrap();
+        .arg(daemon.addr().port().to_string());
+    // Never a real user daemon's socket.
+    #[cfg(unix)]
+    missing
+        .arg("--socket-path")
+        .arg(other.path().join("no.sock"));
+    let missing = missing.output().unwrap();
     assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
     assert!(stderr(&missing).contains("token"), "{}", stderr(&missing));
     // A token the daemon does not know.
     fs::write(other.path().join("daemon.token"), "b".repeat(64)).unwrap();
-    let wrong = Command::new(BIN)
+    let mut wrong = Command::new(BIN);
+    wrong
         .args(["pause-status", "--data-dir"])
         .arg(other.path())
         .arg("--port")
-        .arg(daemon.addr().port().to_string())
-        .output()
-        .unwrap();
+        .arg(daemon.addr().port().to_string());
+    #[cfg(unix)]
+    wrong.arg("--socket-path").arg(other.path().join("no.sock"));
+    let wrong = wrong.output().unwrap();
     assert_eq!(wrong.status.code(), Some(1), "{}", stderr(&wrong));
     assert!(stderr(&wrong).contains("token"), "{}", stderr(&wrong));
 }
