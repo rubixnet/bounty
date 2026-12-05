@@ -207,24 +207,50 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v6
       - name: Install pinned toolchain
         run: rustup toolchain install
-      - name: Install Xvfb
+      # Xvfb for a real Presence Sensor and the tray tests; GTK 3 and the
+      # appindicator library for `traction-tray` (tao, tray-icon). No libxdo.
+      - name: Install Xvfb and the tray packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb libgtk-3-dev libayatana-appindicator3-dev
       - name: Build release binaries
         run: cargo build --release -p traction-daemon --bins
+      # `traction-tray` is excluded from the workspace (the `rust` job never
+      # needs GTK), so its checks run here, against the release daemon.
+      - name: Tray format and lint
+        run: |
+          cargo fmt --manifest-path crates/traction-tray/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/traction-tray/Cargo.toml --all-targets -- -D warnings
+      - name: Tray tests (real daemon)
+        shell: bash
+        env:
+          TRACTION_REQUIRE_DAEMON_BIN: "1"
+        run: |
+          EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
+          export TRACTION_DAEMON_BIN="$PWD/target/release/traction-daemon$EXE"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a cargo test --manifest-path crates/traction-tray/Cargo.toml
+          else
+            cargo test --manifest-path crates/traction-tray/Cargo.toml
+          fi
+      - name: Build the tray release binary
+        run: cargo build --release --manifest-path crates/traction-tray/Cargo.toml
       # Linux runs under Xvfb so the Presence Sensor is real, not degraded.
+      # The tray helper's RSS and CPU are reported under `extra`, never gated.
       - name: Measure the Idle Budget
         shell: bash
         run: |
           mkdir -p budget-report
+          EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
+          TRAY="crates/traction-tray/target/release/traction-tray$EXE"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a target/release/traction-budget --report budget-report/budget-report.json
+            xvfb-run -a target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
           else
-            target/release/traction-budget --report budget-report/budget-report.json
+            target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
           fi
       - name: Job summary
         if: always()
