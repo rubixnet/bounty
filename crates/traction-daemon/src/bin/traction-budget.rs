@@ -439,15 +439,25 @@ fn measure(o: &Options, scratch: &Path) -> Result<(Value, bool), String> {
     let token = read_token(&data_dir)?;
     register_project(addr, &token, &project)?;
 
+    // The helper is pointed at the measured daemon (its scratch data folder,
+    // port and socket), so it is measured doing its real idle work: one
+    // status poll, not "offline".
     let mut tray = match &o.tray {
-        Some(path) => Some(Guard(
-            Command::new(path)
+        Some(path) => {
+            let mut command = Command::new(path);
+            command
+                .arg("--data-dir")
+                .arg(&data_dir)
+                .args(["--port", &addr.port().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("cannot spawn tray {}: {e}", path.display()))?,
-        )),
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            command.arg("--socket-path").arg(data_dir.join("d.sock"));
+            Some(Guard(command.spawn().map_err(|e| {
+                format!("cannot spawn tray {}: {e}", path.display())
+            })?))
+        }
         None => None,
     };
     let extra_pid = tray.as_mut().map(|t| t.0.id()).or(o.extra_pid);
