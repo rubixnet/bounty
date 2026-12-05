@@ -24,3 +24,14 @@ Acceptance criteria:
 **Verification:** every cargo call with `CARGO_TARGET_DIR=~/.cache/traction-cargo-target CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0`: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`. TDD, red first. No mocks of core mechanics. No raw content in any table or payload. Commit on `step-1e-controls`; never stage `.env`; never `git push`. Tray crate too: `cargo fmt --manifest-path crates/traction-tray/Cargo.toml -- --check && cargo clippy --manifest-path crates/traction-tray/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path crates/traction-tray/Cargo.toml` (same env vars).
 
 ## Comments
+
+### Implementation summary (ticket 06, branch `1e-06-docs`)
+
+- `GLOSSARY.md`: Device Pause, Tray Helper, Idle Budget added; Session Pause's Avoid line points at Device Pause.
+- `docs/protocol.md`: section 1 "Device Pause routes" (routes, bodies, replies, refusals, what is dropped, `device_pause` table, CLI and exit codes); the capture rule in section 4 gains "no Device Pause is running"; new section 2c subsection "Device Pause and open turns" (synthetic `STOP_FAILURE`, restart caveat).
+- `docs/steps.md` Step 1: six 1e scope deviations (helper crate outside the workspace, helper RSS reported, CLI name, macOS `phys_footprint`, synthetic `STOP_FAILURE`, Linux menu-open refresh), Tray Helper operational notes (Windows GUI-subsystem logs, XWayland hotkey, `[tray] hotkey` syntax), a Build 5 "built in 1e" note (autostart files, values, markers, tray menu) and evidence lines under Exit Gate 5 and 6. No box ticked. Link to the ledger.
+- `docs/gate-ledger.md`: every unticked Step 1, 2 and 4 box with test names (each checked with `grep`) and CI evidence from `docs/` and read-only `gh run view`; anything not yet run says "awaiting CI run after push".
+- `docs/roadmap.md` 1e row and `AGENTS.md` layout and commands updated.
+- Doc/code mismatch found, not fixed (docs only): the module comment of `crates/traction-daemon/src/bus.rs` (route list item 6) still says "A missing `for` means `null` (until Resume), the safe direction"; the code (`PauseRequest`, `present`) and the docs now say a missing `for` is `400 malformed_pause`. Stale comment from before the ticket 03 review fix.
+- CI facts worth the human's attention (in the ledger): `Rust (ubuntu-latest)` failed on the latest Step 5 branch run `47296479952`; `Load smoke` failed on `47296468334`; `Load (Gate 1, full scale)` failed on all three runs on `main` (`46746050928`, `47019451868`, `47266048377`). Causes not examined.
+- Verified: `cargo fmt --all -- --check`, tray `cargo fmt --check`, workspace clippy `-D warnings`, `derived_tables_no_raw_text` (4) and `pause_routes` (8) green. The full `cargo test --workspace` and the tray clippy/tests were not run (docs-only ticket, scoped smoke check as instructed).
