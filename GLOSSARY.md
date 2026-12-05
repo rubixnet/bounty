@@ -80,7 +80,19 @@ _Avoid_: Unattributed edit, human edit, hand-written code
 
 **Session Pause**:
 A span during which one Harness session is not tracked, opened by the user typing exactly `/stop-track` in that session and closed by `/resume-track`. Its events are not stored but still feed the Attribution Windows, so a `FILE_MUTATION` it claims is dropped instead of counted as Manual Work. Per session, kept across daemon restarts.
-_Avoid_: Stop tracking (ambiguous with stopping the daemon), mute, tray Pause (that one is device-wide, Step 1e)
+_Avoid_: Stop tracking (ambiguous with stopping the daemon), mute, tray Pause, global pause (use **Device Pause**)
+
+**Device Pause**:
+A device-wide span during which nothing is recorded: no Harness event, no `FILE_MUTATION`, no Presence Minute, no Frame. Set from the tray, the hotkey or the command line, for 30 minutes, 2 hours or until Resume, and kept across daemon restarts. Paused minutes hold no time: neither Credited Time nor Unverified Autonomous Time. Local only: the server never learns of it. Distinct from **Session Pause**, which covers one Harness session.
+_Avoid_: Tray pause, global pause, pause everything
+
+**Tray Helper**:
+The separate `traction-tray` process that shows the menu, the icon and the hotkey. It is only a client of the Local Ingestion Bus: it records nothing and never starts or stops the daemon.
+_Avoid_: Tray app, menu bar app, GUI
+
+**Idle Budget**:
+The ceiling the headless daemon must stay under while idle (a watched Project, presence on, visual proof off, no Harness traffic): under 15 MiB of its gated memory figure and under 1% CPU time over a 60 second window, after a 30 second warm-up. Measured on every OS in CI; the Tray Helper's own figures are reported beside it, not gated.
+_Avoid_: Performance budget, RAM limit
 
 **Live coverage**:
 The rule that gives a session exactly one set of events when a live source (Claude Code hooks, the OpenCode plugin) and a tailed source (the Claude transcript, the OpenCode DB poller) both report it: a tailed record inside a span the live source delivered is dropped, and one outside it (a daemon-down gap, a session whose live source never authenticated) fills the gap. Replaces "Hook coverage".
