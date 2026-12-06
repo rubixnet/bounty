@@ -1,0 +1,16 @@
+{
+  "name": "@traction/opencode-plugin",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Zero-dependency OpenCode plugin (1.x and 2.x) that forwards allowlisted hook signals to the Traction daemon.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --experimental-strip-types test/traction.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  }
+}

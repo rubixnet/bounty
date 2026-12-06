@@ -1,0 +1,29 @@
+{
+  "scenario": "apply-patch",
+  "codex_version": "0.169.0",
+  "captured_at": "2026-12-02",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "",
+  "model": "gpt-5.6-luna",
+  "prompts": [
+    "Use the apply_patch tool to create a file named notes.txt containing exactly the line 'TRACTION-CANARY-apply-patch'. Do nothing else and reply with one short sentence."
+  ],
+  "thread_ids": [
+    "01a232f7-0ba1-7863-b105-9fce34846931"
+  ],
+  "originators": [
+    "codex_exec"
+  ],
+  "rollouts": [
+    "rollout-2026-12-02T00-26-21-01a232f7-0ba1-7863-b105-9fce34846931.jsonl"
+  ],
+  "runs": [
+    {
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false
+    }
+  ]
+}

@@ -45,6 +45,7 @@ fn ok(request: &HeartbeatRequest) -> Response {
             server_received_at_ms: 1,
             accepted: accepted_items(request),
             rejected: vec![],
+            capture_nonce: None,
         },
     )
 }
@@ -63,6 +64,7 @@ fn reject_all(request: &HeartbeatRequest, code: &str) -> Response {
                     code: code.into(),
                 })
                 .collect(),
+            capture_nonce: None,
         },
     )
 }
@@ -347,4 +349,68 @@ fn without_a_token_or_server_nothing_is_sent() {
     std::thread::sleep(Duration::from_millis(500));
     device.stop_daemon();
     assert_eq!(server.count(), 0);
+}
+
+/// Step 3b S2: the heartbeat reply's Capture Nonce is received, persisted in
+/// an owner-only data file and kept out of every bundle.
+#[test]
+fn a_heartbeat_reply_nonce_is_persisted_owner_only_and_never_in_a_bundle() {
+    let nonce = traction_core::CaptureNonce {
+        id: "cn-test-1".into(),
+        nonce: "5a".repeat(32),
+        issued_at_ms: 1_800_000_000_000,
+    };
+    let reply = nonce.clone();
+    let server = HttpServer::start(move |req, _| {
+        let request: HeartbeatRequest = req.json();
+        Response::json(
+            200,
+            &HeartbeatResponse {
+                anchor: AnchorStatus::Stored,
+                server_received_at_ms: 1,
+                accepted: accepted_items(&request),
+                rejected: vec![],
+                capture_nonce: Some(reply.clone()),
+            },
+        )
+    });
+    let mut device = Device::sealed(3);
+    let scratch = tempfile::tempdir().unwrap();
+    device.start_daemon(syncing(&server, scratch.path()));
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let file = device.dir().join(traction_daemon::CAPTURE_NONCE_FILE);
+    wait("the nonce file", || file.exists());
+    device.stop_daemon();
+
+    let stored = traction_daemon::StoredNonce::load(device.dir()).expect("a readable nonce file");
+    assert_eq!(stored.nonce, nonce);
+    assert!(
+        stored.received_at_ms >= before,
+        "stamped when the reply arrived"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "owner-only, got {mode:o}");
+    }
+    // It is in memory and one data file only: not in SQLite, and not in an
+    // exported bundle.
+    let db = std::fs::read(device.dir().join(traction_daemon::DB_FILE)).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&db).contains(&nonce.nonce),
+        "the database"
+    );
+    let out = scratch.path().join("bundle.json");
+    traction_daemon::export_bundle(device.dir(), common::chain::ALPHA, &out, T0 + 100 * WINDOW)
+        .expect("export");
+    let bundle = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        !bundle.contains(&nonce.nonce) && !bundle.contains("cn-test-1"),
+        "the bundle"
+    );
 }

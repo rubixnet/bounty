@@ -1,0 +1,29 @@
+{
+  "scenario": "tool-failure",
+  "codex_version": "0.169.0",
+  "captured_at": "2026-12-02",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "Code mode (the default): the command runs inside the `exec` script tool.",
+  "model": "gpt-5.6-luna",
+  "prompts": [
+    "Run exactly this shell command once: `ls missing-TRACTION-CANARY-tool-failure.txt` (it fails). Do not retry. Show me the whole command result, including its exit code, then report the failure in one sentence and do nothing else."
+  ],
+  "thread_ids": [
+    "01a232f8-a6fa-74c2-97a8-c92176b808eb"
+  ],
+  "originators": [
+    "codex_exec"
+  ],
+  "rollouts": [
+    "rollout-2026-12-02T00-28-06-01a232f8-a6fa-74c2-97a8-c92176b808eb.jsonl"
+  ],
+  "runs": [
+    {
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false
+    }
+  ]
+}

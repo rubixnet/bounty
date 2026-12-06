@@ -20,10 +20,11 @@ Acceptance:
 - [x] A test fails if any workspace source file mentions `.wakatime`.
 - [x] The 1a "no raw text" gate test covers `presence_minute`, `commit_observation`, `work_bucket`, `activity_rollup` and the baseline table.
 - [x] Docs: `docs/steps.md` Step 2 uses the closed App Category list (`ide`, `terminal`, `browser`, `ai_desktop`, `other`) and notes the deferred shell hook and the 1d/1e deferral. `GLOSSARY.md` adds Presence Minute, Activity Rollup, Telemetry Tier, Ruleset, Outcome Anchor and Credited Time. The spec's three Step 2 gate items plus the two added ones are ticked with the test names that prove them.
-- [ ] Full verification on 3-OS CI: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`. The CI link and the macOS injection skip line are added here, then `Status: ready-for-human` for Step 2 sign-off. Stop.
+- [x] Full verification on 3-OS CI: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`. The CI link and the macOS injection skip line are added here, then `Status: ready-for-human` for Step 2 sign-off. Stop.
   - Local macOS: fmt, clippy `-D warnings` and `cargo test --workspace` green, run three times.
-  - TODO (human): 3-OS CI run link: <pending>
-  - TODO (human): macOS injection skip line (`SKIPPED (macOS injection): <reason>`) as printed by CI: <pending>
+  - 3-OS CI run link: https://github.com/rubixnet/bounty/actions/runs/47615860046 (`step-1e-controls` @ `7195279`, 11/11 jobs green; `Rust` green on ubuntu, macOS and Windows).
+  - macOS injection skip line as printed by the macOS `Rust` job of that run: `SKIPPED (macOS injection): no prompt-free signal separates synthetic from hardware input (CGEventPost from an untrusted process is dropped by the OS; spike in ticket 01), so the backend is `reduced`. Counter-delta logic is unit-tested instead.`
+  - Step 2 signed off by the human on 2026-12-06; `docs/steps.md` Step 2 box 6 ticked.
 
 ## Comments
 

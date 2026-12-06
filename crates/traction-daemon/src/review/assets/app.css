@@ -1,0 +1,84 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbfa;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --line: #d0d7de;
+  --accent: #ec3750;
+  --warn: #b35900;
+  --card: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17171d;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --line: #3d444d;
+    --card: #212129;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 1200px;
+  padding: 16px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+h1 { font-size: 1.5rem; margin: 0 0 4px; }
+.muted, .label { color: var(--muted); }
+code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; }
+pre { padding: 12px; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 16px 0; font-variant-numeric: tabular-nums; }
+.stats span:not(.label) { font-weight: 600; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+button {
+  font: inherit;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--fg);
+  cursor: pointer;
+}
+button:disabled { opacity: .5; cursor: default; }
+#apply:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.status { min-height: 1.5em; overflow-wrap: anywhere; }
+.status.error { color: var(--accent); }
+.filmstrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+.frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  text-align: left;
+  border-radius: 8px;
+}
+.frame img, .frame .blank {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  border-radius: 4px;
+  background: var(--line);
+}
+.frame.marked { outline: 3px solid var(--accent); }
+.frame.marked img { filter: grayscale(1) blur(2px); }
+.badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: .75rem;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent);
+}
+.badge.expired { background: var(--warn); }
+.time { font-size: .85rem; color: var(--muted); font-variant-numeric: tabular-nums; }

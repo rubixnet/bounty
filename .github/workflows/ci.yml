@@ -18,7 +18,20 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # No incremental cache and no debug info: the workspace debug build plus
+    # tests otherwise fills the Ubuntu runner's disk.
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
+      # The Ubuntu image ships ~25 GB of SDKs this job never uses; removing
+      # them first avoids `No space left on device` during the test build.
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/.ghcup /opt/ghc
+          df -h /
       - uses: actions/checkout@v6
       # rustup is preinstalled on GitHub runners. It reads rust-toolchain.toml
       # and installs the pinned toolchain with rustfmt and clippy.
@@ -28,24 +41,96 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The fixture scripts' own tests, and `--check` over the committed
+      # fixtures (no Harness is called; nothing private may land in the repo).
+      - name: Fixture scripts
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" -m unittest discover -s scripts -p 'test_*.py'
+          "$PY" scripts/claude_fixtures.py --check
+          "$PY" scripts/codex_fixtures.py --check
+          "$PY" scripts/opencode_fixtures.py --check
       # The Presence Sensor's Linux integration tests need an X server and
       # xdotool (real XTEST input).
       - name: Install Xvfb and xdotool
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y xvfb xdotool
+      # Red-team attack 1 drives the real `opencode` (the version Step 1d
+      # pins) against a local test LLM; no key, no network beyond npm.
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
+      - name: Install OpenCode (pinned)
+        if: runner.os == 'Linux'
+        run: npm install -g opencode-ai@1.19.6
       - name: Test
         if: runner.os != 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
+      # TRACTION_REQUIRE_X11=1: the attack 2 jiggler test (real xdotool under
+      # the real Presence Sensor) fails here instead of skipping if the X
+      # server or xdotool is missing, so it can never be skipped silently.
+      # TRACTION_REQUIRE_OPENCODE=1: likewise for the attack 1 real-OpenCode
+      # loop.
       - name: Test (under Xvfb)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test --workspace
+        env:
+          TRACTION_REQUIRE_X11: "1"
+          TRACTION_REQUIRE_OPENCODE: "1"
+        run: xvfb-run -a cargo test --workspace --no-fail-fast
       # macOS has no prompt-free injection signal: the injection test skips
       # loudly. Surface that in the job summary so it is never silent.
       - name: Report skipped macOS injection test
         if: runner.os == 'macOS'
         run: |
-          cargo test -p traction-daemon --test presence -- --nocapture macos_injection | tee presence-skip.log
+          cargo test -p traction-daemon --test presence --no-fail-fast -- --nocapture macos_injection | tee presence-skip.log
           grep 'SKIPPED (macOS injection)' presence-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
+      # Red-team attack 2: no real jiggler can be driven on macOS or Windows
+      # without a permission prompt, so that part reports a reason-coded skip.
+      # Surface it in the job summary; the reduced-tier signals are asserted
+      # by the other attack 2 test in the same file.
+      - name: Report skipped attack 2 real jiggler (macOS, Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p traction-daemon --test redteam_attack2 --no-fail-fast -- --nocapture | tee attack2-skip.log
+          grep 'SKIPPED (attack 2 real jiggler' attack2-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
+      # Red-team attack 1 needs the real `opencode`, installed on Linux only:
+      # elsewhere it reports a reason-coded skip, surfaced here.
+      - name: Report skipped attack 1 real OpenCode loop (macOS, Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test -p traction-daemon --test redteam_attack1 --no-fail-fast -- --nocapture | tee attack1-skip.log
+          grep 'SKIPPED (attack 1 scripted opencode loop' attack1-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Step 1d-ii: the zero-dependency OpenCode plugin (V1 + V2 in one file),
+  # tested with Node's built-in runner against a real loopback HTTP server.
+  opencode-plugin:
+    name: OpenCode plugin (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: packages/opencode-plugin
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Test
+        run: pnpm test
+      - name: Typecheck
+        run: pnpm typecheck
 
   # Step 4 deviation 1 (docs/adr/0006): the Postgres-backed `traction-server`
   # tests run on Linux only, against a real Postgres 17 service container.
@@ -70,6 +155,9 @@ jobs:
     env:
       TRACTION_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       TRACTION_REQUIRE_DB: "1"
+      # Red-team attack 1 runs the real OpenCode (installed below); a missing
+      # binary fails instead of skipping.
+      TRACTION_REQUIRE_OPENCODE: "1"
       # S3a: the R2BlobStore round trip runs against a real S3-compatible
       # store, started below. TRACTION_REQUIRE_MINIO=1 forbids a silent skip.
       # (The MINIO names predate the switch to versitygw and are kept so the
@@ -83,6 +171,11 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install pinned toolchain
         run: rustup toolchain install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install OpenCode (pinned)
+        run: npm install -g opencode-ai@1.19.6
       # A service container cannot take a command, so the S3 store is started
       # in a step. MinIO no longer publishes images (minio/minio is gone from
       # Docker Hub and quay.io answers 401), so this is versitygw with its
@@ -110,7 +203,81 @@ jobs:
             && curl -sf "${sig[@]}" -X DELETE "$probe" \
             || { docker logs s3; exit 1; }
       - name: Test traction-server (Postgres + S3)
-        run: cargo test -p traction-server -- --nocapture
+        run: cargo test -p traction-server --no-fail-fast -- --nocapture
+
+  # Step 1e Exit Gate 6 ("spike first"): the Idle Budget. A release-built
+  # headless daemon, sampled from outside for 60 s after a 30 s warm-up, must
+  # stay under 15 MiB of resident memory and 1% CPU on every OS. Independent
+  # of the `rust` job: own runner, no shared cache, release binaries only.
+  budget:
+    name: Idle Budget (${{ matrix.os }})
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      # Xvfb for a real Presence Sensor and the tray tests; GTK 3 and the
+      # appindicator library for `traction-tray` (tao, tray-icon). No libxdo.
+      - name: Install Xvfb and the tray packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb libgtk-3-dev libayatana-appindicator3-dev
+      - name: Build release binaries
+        run: cargo build --release -p traction-daemon --bins
+      # `traction-tray` is excluded from the workspace (the `rust` job never
+      # needs GTK), so its checks run here, against the release daemon.
+      - name: Tray format and lint
+        run: |
+          cargo fmt --manifest-path crates/traction-tray/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/traction-tray/Cargo.toml --all-targets -- -D warnings
+      - name: Tray tests (real daemon)
+        shell: bash
+        env:
+          TRACTION_REQUIRE_DAEMON_BIN: "1"
+        run: |
+          EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
+          export TRACTION_DAEMON_BIN="$PWD/target/release/traction-daemon$EXE"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a cargo test --manifest-path crates/traction-tray/Cargo.toml --no-fail-fast
+          else
+            cargo test --manifest-path crates/traction-tray/Cargo.toml --no-fail-fast
+          fi
+      - name: Build the tray release binary
+        run: cargo build --release --manifest-path crates/traction-tray/Cargo.toml
+      # Linux runs under Xvfb so the Presence Sensor is real, not degraded.
+      # The tray helper's RSS and CPU are reported under `extra`, never gated.
+      - name: Measure the Idle Budget
+        shell: bash
+        run: |
+          mkdir -p budget-report
+          EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
+          TRAY="crates/traction-tray/target/release/traction-tray$EXE"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
+          else
+            target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
+          fi
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f budget-report/budget-report.json ]; then
+            { echo '### Idle Budget (${{ matrix.os }})'; echo '```json'; head -c 4000 budget-report/budget-report.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: budget-report-${{ matrix.os }}
+          path: budget-report/budget-report.json
+          if-no-files-found: warn
 
   # Step 4 Gate 1, reduced scale: the same `load` binary against the real
   # server and Postgres 17, at 1/15 of the enrolled devices and ~1/33 of the

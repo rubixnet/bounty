@@ -33,17 +33,44 @@ use crate::storage::{self, Sealer, WriteOp};
 
 /// The producer side of the channel (the Project Router). Cheap to clone.
 #[derive(Clone)]
-pub struct WriterSender(SyncSender<WriteOp>);
+pub struct WriterSender(SyncSender<Message>);
+
+/// What travels on the writer channel.
+enum Message {
+    /// Joins the batch; committed on the usual schedule.
+    Op(WriteOp),
+    /// Joins the batch, which is committed at once; the sender is told
+    /// whether that commit succeeded.
+    Committed(WriteOp, SyncSender<bool>),
+}
+
+/// How long [`WriterSender::send_committed`] waits for the commit.
+const COMMITTED_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The writer has stopped (shutdown); the write was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriterGone;
 
 impl WriterSender {
-    /// Queues `op`, waiting while the queue is full. Only the Router's own
-    /// thread calls this, so waiting never blocks a bus response.
+    /// Queues `op`, waiting while the queue is full. Called from producer
+    /// threads (the Router, the sensors, the finalizer, the bus's blocking
+    /// pool), never from the bus runtime itself, so waiting never blocks a
+    /// bus response.
     pub fn send(&self, op: WriteOp) -> Result<(), WriterGone> {
-        self.0.send(op).map_err(|_| WriterGone)
+        self.0.send(Message::Op(op)).map_err(|_| WriterGone)
+    }
+
+    /// Queues `op` and commits its batch at once, then waits (bounded) for
+    /// that commit. `Ok(true)` once it is committed (and any file deletes
+    /// it carries are done); `Ok(false)` when the commit failed or took too
+    /// long (the batch is kept and retried later). Blocks: call it from a
+    /// blocking thread, never from the bus runtime itself.
+    pub fn send_committed(&self, op: WriteOp) -> Result<bool, WriterGone> {
+        let (done, wait) = mpsc::sync_channel(1);
+        self.0
+            .send(Message::Committed(op, done))
+            .map_err(|_| WriterGone)?;
+        Ok(wait.recv_timeout(COMMITTED_TIMEOUT).unwrap_or(false))
     }
 }
 
@@ -96,7 +123,7 @@ struct Writer {
     conn: Connection,
     /// The only holder of the Device Signing Key.
     sealer: Sealer,
-    receiver: Receiver<WriteOp>,
+    receiver: Receiver<Message>,
     commit_interval: Duration,
     max_batch: usize,
     stopping: Arc<AtomicBool>,
@@ -134,20 +161,29 @@ impl Writer {
                     .recv_timeout(at.saturating_duration_since(Instant::now())),
             };
             match received {
-                Ok(op) => {
-                    if self.batch.is_empty() {
-                        self.deadline = Some(Instant::now() + self.commit_interval);
-                    }
-                    self.batch_events += op.event_count();
-                    self.batch.push(op);
+                Ok(Message::Op(op)) => {
+                    self.push(op);
                     if self.batch_events >= self.max_batch {
                         self.commit();
                     }
+                }
+                Ok(Message::Committed(op, done)) => {
+                    self.push(op);
+                    self.commit();
+                    let _ = done.try_send(self.batch.is_empty());
                 }
                 Err(RecvTimeoutError::Timeout) => self.commit(),
                 Err(RecvTimeoutError::Disconnected) => return self.finish(),
             }
         }
+    }
+
+    fn push(&mut self, op: WriteOp) {
+        if self.batch.is_empty() {
+            self.deadline = Some(Instant::now() + self.commit_interval);
+        }
+        self.batch_events += op.event_count();
+        self.batch.push(op);
     }
 
     /// Commits the batch. On failure keeps it and schedules a retry.
@@ -172,15 +208,138 @@ impl Writer {
     /// Shutdown: every sender is gone. Takes what is left in the channel and
     /// makes one last commit attempt.
     fn finish(mut self) {
-        self.batch.extend(self.receiver.try_iter());
-        if !self.batch.is_empty()
-            && let Err(error) =
-                storage::apply_batch_with(&mut self.conn, &self.batch, &mut self.sealer)
-        {
-            log::error(
-                "failed to commit writes at shutdown, they were dropped",
-                &error,
-            );
+        let mut waiting = Vec::new();
+        for message in self.receiver.try_iter() {
+            match message {
+                Message::Op(op) => self.batch.push(op),
+                Message::Committed(op, done) => {
+                    self.batch.push(op);
+                    waiting.push(done);
+                }
+            }
         }
+        let committed = self.batch.is_empty()
+            || match storage::apply_batch_with(&mut self.conn, &self.batch, &mut self.sealer) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error(
+                        "failed to commit writes at shutdown, they were dropped",
+                        &error,
+                    );
+                    false
+                }
+            };
+        for done in waiting {
+            let _ = done.try_send(committed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::vault::frame_path;
+    use crate::storage::FrameRecordWrite;
+    use traction_core::{FrameRecord, FrameTrigger, frame_id};
+
+    /// One recorded Frame with a Vault file on disk; returns its id.
+    fn recorded_frame(dir: &std::path::Path, captured_at_ms: u64) -> String {
+        let id = frame_id(captured_at_ms, 0).unwrap();
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        std::fs::write(frame_path(dir, &id), b"sealed pixels").unwrap();
+        let record = FrameRecord {
+            frame_id: id.clone(),
+            frame_hash: "ab".repeat(32),
+            captured_at_ms,
+            trigger: FrameTrigger::ToolFail,
+            scheduled_at_ms: None,
+            nonce_id: None,
+        };
+        assert!(
+            storage::record_frame(
+                dir,
+                FrameRecordWrite {
+                    record,
+                    width: 1280,
+                    height: 720,
+                    vault_file: frame_path(dir, &id),
+                },
+            )
+            .unwrap()
+        );
+        id
+    }
+
+    fn pixels_state(conn: &Connection, id: &str) -> String {
+        conn.query_row(
+            "SELECT pixels_state FROM frame WHERE frame_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_running_daemons_redaction_goes_through_the_single_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let conn = storage::open(dir).unwrap();
+        let redacted = recorded_frame(dir, 1_800_000_010_000);
+        let kept = recorded_frame(dir, 1_800_000_030_000);
+        let key =
+            traction_core::DeviceSigningKey::from_seed(zeroize::Zeroizing::new([5u8; 32])).unwrap();
+        let sealer = Sealer::open(&conn, key).unwrap();
+        let (sender, thread) = spawn(conn, WriterSettings::default(), sealer).unwrap();
+        crate::audit::queue_redaction(&sender, dir, std::slice::from_ref(&redacted), 7).unwrap();
+        drop(sender);
+        thread.join().unwrap();
+
+        let conn = storage::open(dir).unwrap();
+        assert!(!frame_path(dir, &redacted).exists(), "deleted for good");
+        assert_eq!(pixels_state(&conn, &redacted), "redacted");
+        let at: i64 = conn
+            .query_row(
+                "SELECT redacted_at_ms FROM frame_redaction WHERE frame_id = ?1",
+                [&redacted],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, 7);
+        assert!(frame_path(dir, &kept).exists(), "only the named Frame");
+        assert_eq!(pixels_state(&conn, &kept), "present");
+
+        // A file whose delete failed after its state committed is removed by
+        // the startup sweep; a present Frame's file is kept.
+        std::fs::write(frame_path(dir, &redacted), b"left behind").unwrap();
+        assert_eq!(storage::remove_vault_orphans(&conn, dir).unwrap(), 1);
+        assert!(!frame_path(dir, &redacted).exists());
+        assert!(frame_path(dir, &kept).exists());
+    }
+
+    #[test]
+    fn a_committed_send_is_applied_before_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let conn = storage::open(dir).unwrap();
+        let redacted = recorded_frame(dir, 1_800_000_010_000);
+        let key =
+            traction_core::DeviceSigningKey::from_seed(zeroize::Zeroizing::new([5u8; 32])).unwrap();
+        let sealer = Sealer::open(&conn, key).unwrap();
+        let settings = WriterSettings {
+            commit_interval: Duration::from_secs(3600),
+            ..WriterSettings::default()
+        };
+        let (sender, thread) = spawn(conn, settings, sealer).unwrap();
+        let op = storage::WriteOp::RedactFrames(storage::RedactFrames {
+            files: vec![(redacted.clone(), frame_path(dir, &redacted))],
+            redacted_at_ms: 9,
+        });
+        assert_eq!(sender.send_committed(op), Ok(true));
+        // Committed and deleted while the writer still runs.
+        assert!(!frame_path(dir, &redacted).exists());
+        let conn = storage::open(dir).unwrap();
+        assert_eq!(pixels_state(&conn, &redacted), "redacted");
+        drop(sender);
+        thread.join().unwrap();
     }
 }

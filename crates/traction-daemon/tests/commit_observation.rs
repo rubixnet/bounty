@@ -173,12 +173,7 @@ fn slow_git(dir: &Path) -> PathBuf {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     // Another test thread's fork can briefly hold the script open for
     // writing (ETXTBSY); once it has run, that can no longer happen.
-    poll_until(Duration::from_secs(10), "the slow git script", || {
-        std::process::Command::new(&path)
-            .arg("--version")
-            .output()
-            .ok()
-    });
+    common::exec::settle(&path, &["--version"]);
     path
 }
 

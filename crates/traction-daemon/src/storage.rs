@@ -18,6 +18,7 @@ pub use chain_store::{
     user_error, verify_database, verify_database_with,
 };
 
+use crate::device_pause::DevicePauseRow;
 use rusqlite::{Connection, params};
 use traction_core::sync::TimelineMark;
 use traction_core::{
@@ -61,6 +62,12 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_10,
     MIGRATION_11,
     MIGRATION_12,
+    MIGRATION_13,
+    MIGRATION_14,
+    MIGRATION_15,
+    MIGRATION_16,
+    MIGRATION_17,
+    MIGRATION_18,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -462,6 +469,132 @@ const MIGRATION_12: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+/// Step 5a: signed change evidence (`traction-rules/2`). Counts only, no
+/// text. NULL on a `traction-rules/1` row means "no evidence", never zero.
+/// `work_bucket` keeps its append-only triggers; the columns are written
+/// with the rest of the row.
+const MIGRATION_15: &str = "
+    ALTER TABLE work_bucket ADD COLUMN file_mutations INTEGER
+        CHECK (file_mutations IS NULL OR file_mutations >= 0);
+    ALTER TABLE work_bucket ADD COLUMN agent_cloud_sec INTEGER
+        CHECK (agent_cloud_sec IS NULL OR agent_cloud_sec BETWEEN 0 AND 60);
+";
+
+/// Step 3c (S3): user Redactions (spec choice A). One row per Frame the user
+/// redacted, kept forever; the Frame's Vault file is deleted for good once
+/// the row (and `pixels_state = redacted`) commits. Ids and times only.
+const MIGRATION_14: &str = "
+    CREATE TABLE frame_redaction (
+        frame_id        TEXT PRIMARY KEY NOT NULL REFERENCES frame (frame_id),
+        redacted_at_ms  INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TRIGGER frame_redaction_no_delete BEFORE DELETE ON frame_redaction
+    BEGIN SELECT RAISE(ABORT, 'frame_redaction is append-only'); END;
+    CREATE TRIGGER frame_redaction_no_update BEFORE UPDATE ON frame_redaction
+    BEGIN SELECT RAISE(ABORT, 'frame_redaction is append-only'); END;
+";
+
+/// Step 3b (S1): Frame Records (spec Q8). One row per Frame the
+/// `capture-frame` child wrote to the Vault, inserted by the single writer.
+/// The signed part (`FrameRecord`: id, hash, capture time, trigger, schedule
+/// slot, nonce id) is sealed into its window's `frame_digest`; `width`,
+/// `height` and `window_start_ms` are local context. Append-only except
+/// `pixels_state` (`present` → `redacted`/`expired`), which Redaction and
+/// retention change after sealing and which no digest covers. No text: ids,
+/// hashes, numbers and closed enums only.
+const MIGRATION_13: &str = "
+    CREATE TABLE frame (
+        frame_id        TEXT PRIMARY KEY NOT NULL,
+        window_start_ms INTEGER NOT NULL,
+        captured_at_ms  INTEGER NOT NULL,
+        frame_hash      TEXT NOT NULL,
+        trigger         TEXT NOT NULL
+            CHECK (trigger IN ('scheduled', 'turn_start', 'tool_fail', 'focus_shift')),
+        scheduled_at_ms INTEGER,
+        nonce_id        TEXT,
+        width           INTEGER NOT NULL,
+        height          INTEGER NOT NULL,
+        pixels_state    TEXT NOT NULL CHECK (pixels_state IN ('present', 'redacted', 'expired'))
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX frame_by_capture ON frame (captured_at_ms);
+
+    CREATE TRIGGER frame_no_delete BEFORE DELETE ON frame
+    BEGIN SELECT RAISE(ABORT, 'frame is append-only'); END;
+    CREATE TRIGGER frame_pixels_state_only BEFORE UPDATE ON frame
+    WHEN NEW.frame_id IS NOT OLD.frame_id OR NEW.window_start_ms IS NOT OLD.window_start_ms
+      OR NEW.captured_at_ms IS NOT OLD.captured_at_ms OR NEW.frame_hash IS NOT OLD.frame_hash
+      OR NEW.trigger IS NOT OLD.trigger OR NEW.scheduled_at_ms IS NOT OLD.scheduled_at_ms
+      OR NEW.nonce_id IS NOT OLD.nonce_id OR NEW.width IS NOT OLD.width
+      OR NEW.height IS NOT OLD.height OR OLD.pixels_state != 'present'
+    BEGIN SELECT RAISE(ABORT, 'frame records are append-only'); END;
+";
+
+/// Step 1d-i: one tail engine per Harness (Claude transcripts, Codex
+/// rollouts), so the tailer's resume state is keyed by Harness.
+///
+/// - `transcript_offset`: keyed by `(harness_id, path)`; existing rows are
+///   Claude Code's.
+/// - `transcript_tailer_start`: one row per Harness, its tailer's first-ever
+///   start; the existing row is Claude Code's. A Harness with no row starts
+///   every existing log at its end, even on a daemon whose other tailers
+///   started long ago.
+const MIGRATION_16: &str = "
+    CREATE TABLE transcript_offset_v16 (
+        harness_id    TEXT NOT NULL,
+        path          TEXT NOT NULL,
+        file_identity TEXT NOT NULL,
+        \"offset\"      INTEGER NOT NULL CHECK (\"offset\" >= 0),
+        updated_ms    INTEGER NOT NULL,
+        PRIMARY KEY (harness_id, path)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO transcript_offset_v16 (harness_id, path, file_identity, \"offset\", updated_ms)
+        SELECT 'claude-code', path, file_identity, \"offset\", updated_ms FROM transcript_offset;
+    DROP TABLE transcript_offset;
+    ALTER TABLE transcript_offset_v16 RENAME TO transcript_offset;
+
+    CREATE TABLE transcript_tailer_start_v16 (
+        harness_id TEXT PRIMARY KEY NOT NULL,
+        started_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO transcript_tailer_start_v16 (harness_id, started_ms)
+        SELECT 'claude-code', started_ms FROM transcript_tailer_start;
+    DROP TABLE transcript_tailer_start;
+    ALTER TABLE transcript_tailer_start_v16 RENAME TO transcript_tailer_start;
+";
+
+/// Step 1d-ii: the OpenCode DB poller's resume state.
+///
+/// - `opencode_poll_cursor`: one row per OpenCode table set (`v1`:
+///   `session`/`message`/`part`, `v2`: `session_v2`/`session_message`/
+///   `session_part`), the largest `time_updated` already read from it. It is
+///   written in the same transaction as the events read up to it.
+const MIGRATION_17: &str = "
+    CREATE TABLE opencode_poll_cursor (
+        table_set  TEXT PRIMARY KEY NOT NULL,
+        cursor_ms  INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+";
+
+/// Step 1e: Device Pause spans (tray, hotkey or CLI).
+///
+/// One row per span, keyed by its start. `until_ms` is the planned end
+/// (`NULL` = until Resume) and `resumed_ms` an early Resume; the effective
+/// end is the earlier of the two. At most one row is open (no `resumed_ms`).
+/// Integers only, so no text can enter it. Only the daemon's single writer
+/// changes it; the Router loads it at startup.
+const MIGRATION_18: &str = "
+    CREATE TABLE device_pause (
+        from_ms    INTEGER PRIMARY KEY NOT NULL,
+        until_ms   INTEGER,
+        resumed_ms INTEGER,
+        CHECK (until_ms IS NULL OR until_ms >= from_ms),
+        CHECK (resumed_ms IS NULL OR resumed_ms >= from_ms)
+    ) STRICT;
+    CREATE UNIQUE INDEX device_pause_open ON device_pause ((1)) WHERE resumed_ms IS NULL;
+";
+
 /// The alias-aware events view (see [`MIGRATION_3`]).
 pub const PROJECT_EVENT_VIEW: &str = "project_event";
 
@@ -648,12 +781,20 @@ pub enum WriteOp {
     PauseStart(PauseSpanRow),
     /// Closes the session's open span starting at `from_ms` at `to_ms`.
     PauseEnd(PauseSpanRow),
+    /// Inserts or updates a Device Pause span by its start (a planned-end
+    /// change, an early Resume, or the close of an expired span).
+    DevicePause(DevicePauseRow),
     /// Events read from one transcript and the offset just past them,
     /// stored together in one transaction.
     Tailed(TailedBatch),
-    /// The tailer's first-ever start and the offsets (each file's end) of
-    /// the transcripts that existed before it. A replay keeps the first.
+    /// Events polled from OpenCode's database and the table set's new
+    /// cursor, stored together in one transaction.
+    Polled(PolledBatch),
+    /// A tailer's first-ever start and the offsets (each file's end) of
+    /// the logs that existed before it. A replay keeps the first.
     TailerStart(TailerStartRow),
+    /// Drops the offset row of a log that disappeared.
+    ForgetOffset(OffsetKey),
     /// Starts a daemon run (`last_alive_ms` starts at `started_ms`).
     RunStart(RunRow),
     /// A session's first accepted hook event in a run. A repeat is ignored.
@@ -668,6 +809,49 @@ pub enum WriteOp {
     Rollup(Box<RollupBatch>),
     /// Moves the server sync cursor (`sync_cursor`).
     SyncCursor(SyncCursorRow),
+    /// Records one Frame the `capture-frame` child wrote. A Frame whose
+    /// window was already sealed is discarded: its Vault file is deleted and
+    /// no record is written (it is never re-sealed).
+    Frame(Box<FrameRecordWrite>),
+    /// Vault retention: sets `pixels_state = expired` on each listed Frame
+    /// that still has its pixels and, once that is committed, deletes its
+    /// Vault file. Frame Records are never deleted.
+    ExpireFrames(ExpireFrames),
+    /// User Redaction in a running daemon (S3, choice A; the S4 `/submit`
+    /// page): see [`RedactFrames`]. A Vault file whose delete fails here is
+    /// removed by the startup sweep ([`remove_vault_orphans`]); export never
+    /// ships pixels of a Frame that is not `present`.
+    RedactFrames(RedactFrames),
+}
+
+/// Frames the user redacts (S3, choice A): each is recorded in
+/// `frame_redaction`, gets `pixels_state = redacted` if it still had its
+/// pixels and, once that commits, its Vault file is **permanently
+/// deleted**. The Frame Record stays. A running daemon applies it on its
+/// single writer ([`WriteOp::RedactFrames`]); a stopped one through
+/// [`redact_frames_stopped`]. Both share one transaction body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactFrames {
+    /// `(frame_id, Vault file)`.
+    pub files: Vec<(String, std::path::PathBuf)>,
+    pub redacted_at_ms: u64,
+}
+
+/// One Frame Record plus its local context (see [`MIGRATION_13`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameRecordWrite {
+    pub record: traction_core::FrameRecord,
+    pub width: u32,
+    pub height: u32,
+    /// The Frame's Vault file, deleted when the Frame is discarded.
+    pub vault_file: std::path::PathBuf,
+}
+
+/// Frames whose pixels retention expires (see [`WriteOp::ExpireFrames`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpireFrames {
+    /// `(frame_id, Vault file)`.
+    pub files: Vec<(String, std::path::PathBuf)>,
 }
 
 /// The `sync_cursor` row. `terminal_rejections` is the running total.
@@ -707,18 +891,24 @@ impl WriteOp {
         match self {
             Self::Event(_) => 1,
             Self::Tailed(batch) => batch.events.len(),
+            Self::Polled(batch) => batch.events.len(),
             Self::Project(_)
             | Self::Session(_)
             | Self::Migration(_)
             | Self::PauseStart(_)
             | Self::PauseEnd(_)
+            | Self::DevicePause(_)
             | Self::TailerStart(_)
+            | Self::ForgetOffset(_)
             | Self::RunStart(_)
             | Self::HookRun(_)
             | Self::Presence(_)
             | Self::Commit(_)
             | Self::Rollup(_)
-            | Self::SyncCursor(_) => 0,
+            | Self::SyncCursor(_)
+            | Self::Frame(_)
+            | Self::ExpireFrames(_)
+            | Self::RedactFrames(_) => 0,
         }
     }
 }
@@ -749,6 +939,8 @@ pub struct HookRunRow {
 /// One `transcript_offset` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptOffset {
+    /// The Harness whose tailer owns the row.
+    pub harness_id: HarnessId,
     pub path: String,
     pub file_identity: String,
     pub offset: i64,
@@ -762,14 +954,49 @@ pub struct TailedBatch {
     pub offset: TranscriptOffset,
 }
 
+/// One `opencode_poll_cursor` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollCursor {
+    /// `v1` or `v2`.
+    pub table_set: String,
+    pub cursor_ms: i64,
+}
+
+/// See [`WriteOp::Polled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolledBatch {
+    pub events: Vec<EventRow>,
+    pub cursor: PollCursor,
+}
+
+/// Loads every stored OpenCode poller cursor.
+pub fn load_poll_cursors(conn: &Connection) -> rusqlite::Result<Vec<PollCursor>> {
+    let mut stmt = conn.prepare("SELECT table_set, cursor_ms FROM opencode_poll_cursor")?;
+    stmt.query_map([], |row| {
+        Ok(PollCursor {
+            table_set: row.get(0)?,
+            cursor_ms: row.get(1)?,
+        })
+    })?
+    .collect()
+}
+
+/// See [`WriteOp::ForgetOffset`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffsetKey {
+    pub harness_id: HarnessId,
+    pub path: String,
+}
+
 /// See [`WriteOp::TailerStart`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailerStartRow {
+    pub harness_id: HarnessId,
     pub started_ms: i64,
     pub offsets: Vec<TranscriptOffset>,
 }
 
-/// The tailer's stored resume state.
+/// One tailer's stored resume state.
 #[derive(Debug, Default)]
 pub struct TailerState {
     /// `None` until the tailer's first-ever start is committed.
@@ -777,22 +1004,25 @@ pub struct TailerState {
     pub offsets: Vec<TranscriptOffset>,
 }
 
-/// Loads the [`TailerState`].
-pub fn load_tailer_state(conn: &Connection) -> rusqlite::Result<TailerState> {
+/// Loads the [`TailerState`] of `harness`'s tailer.
+pub fn load_tailer_state(conn: &Connection, harness: HarnessId) -> rusqlite::Result<TailerState> {
     let started_ms = match conn.query_row(
-        "SELECT started_ms FROM transcript_tailer_start WHERE id = 1",
-        [],
+        "SELECT started_ms FROM transcript_tailer_start WHERE harness_id = ?1",
+        [harness.as_str()],
         |row| row.get(0),
     ) {
         Ok(ms) => Some(ms),
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(error) => return Err(error),
     };
-    let mut stmt =
-        conn.prepare("SELECT path, file_identity, \"offset\", updated_ms FROM transcript_offset")?;
+    let mut stmt = conn.prepare(
+        "SELECT path, file_identity, \"offset\", updated_ms FROM transcript_offset
+         WHERE harness_id = ?1",
+    )?;
     let offsets = stmt
-        .query_map([], |row| {
+        .query_map([harness.as_str()], |row| {
             Ok(TranscriptOffset {
+                harness_id: harness,
                 path: row.get(0)?,
                 file_identity: row.get(1)?,
                 offset: row.get(2)?,
@@ -841,6 +1071,8 @@ pub struct StoredRegistry {
     pub sessions: Vec<SessionRow>,
     /// Every Session Pause span, open and closed.
     pub pauses: Vec<PauseSpanRow>,
+    /// Every Device Pause span, open and closed.
+    pub device_pauses: Vec<DevicePauseRow>,
     /// Sessions with a stored `SESSION_START`.
     pub started_sessions: Vec<(HarnessId, String)>,
     /// Every earlier daemon run.
@@ -856,6 +1088,7 @@ pub fn load_registry(conn: &Connection) -> rusqlite::Result<StoredRegistry> {
         aliases: load_aliases(conn)?,
         sessions: load_sessions(conn)?,
         pauses: load_pauses(conn)?,
+        device_pauses: load_device_pauses(conn)?,
         started_sessions: load_started_sessions(conn)?,
         runs: load_runs(conn)?,
         hook_runs: load_hook_runs(conn)?,
@@ -1014,6 +1247,20 @@ pub fn load_pauses(conn: &Connection) -> rusqlite::Result<Vec<PauseSpanRow>> {
     Ok(pauses)
 }
 
+/// Every stored Device Pause span, oldest first.
+pub fn load_device_pauses(conn: &Connection) -> rusqlite::Result<Vec<DevicePauseRow>> {
+    let mut stmt =
+        conn.prepare("SELECT from_ms, until_ms, resumed_ms FROM device_pause ORDER BY from_ms")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(DevicePauseRow {
+            from_ms: row.get(0)?,
+            until_ms: row.get(1)?,
+            resumed_ms: row.get(2)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// The Harness stored as `name` (only daemon-written spellings exist).
 fn harness_by_name(name: &str) -> Option<HarnessId> {
     HarnessId::ALL.into_iter().find(|h| h.as_str() == name)
@@ -1037,6 +1284,8 @@ pub fn apply_batch_with(
     sealer: &mut Sealer,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    // Vault files to delete once their `expired`/`redacted` state commits.
+    let mut expired_files: Vec<std::path::PathBuf> = Vec::new();
     for op in ops {
         match op {
             WriteOp::Event(row) => insert_event(&tx, row)?,
@@ -1045,19 +1294,37 @@ pub fn apply_batch_with(
             WriteOp::Migration(migration) => migrate_project(&tx, migration)?,
             WriteOp::PauseStart(span) => start_pause(&tx, span)?,
             WriteOp::PauseEnd(span) => end_pause(&tx, span)?,
+            WriteOp::DevicePause(row) => upsert_device_pause(&tx, row)?,
             WriteOp::Tailed(batch) => {
                 for row in &batch.events {
                     insert_event(&tx, row)?;
                 }
                 upsert_offset(&tx, &batch.offset)?;
             }
+            WriteOp::Polled(batch) => {
+                for row in &batch.events {
+                    insert_event(&tx, row)?;
+                }
+                tx.prepare_cached(
+                    "INSERT INTO opencode_poll_cursor (table_set, cursor_ms, updated_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT (table_set) DO UPDATE SET
+                        cursor_ms = excluded.cursor_ms,
+                        updated_ms = excluded.updated_ms",
+                )?
+                .execute(params![
+                    batch.cursor.table_set,
+                    batch.cursor.cursor_ms,
+                    crate::clock::now_ms_i64()
+                ])?;
+            }
             WriteOp::TailerStart(start) => {
                 let inserted = tx
                     .prepare_cached(
-                        "INSERT OR IGNORE INTO transcript_tailer_start (id, started_ms)
-                         VALUES (1, ?1)",
+                        "INSERT OR IGNORE INTO transcript_tailer_start (harness_id, started_ms)
+                         VALUES (?1, ?2)",
                     )?
-                    .execute([start.started_ms])?;
+                    .execute(params![start.harness_id.as_str(), start.started_ms])?;
                 // A replay (the first start already stored) keeps the
                 // offsets stored since.
                 if inserted == 1 {
@@ -1065,6 +1332,12 @@ pub fn apply_batch_with(
                         upsert_offset(&tx, offset)?;
                     }
                 }
+            }
+            WriteOp::ForgetOffset(key) => {
+                tx.prepare_cached(
+                    "DELETE FROM transcript_offset WHERE harness_id = ?1 AND path = ?2",
+                )?
+                .execute(params![key.harness_id.as_str(), key.path])?;
             }
             WriteOp::RunStart(run) => {
                 tx.prepare_cached(
@@ -1094,6 +1367,25 @@ pub fn apply_batch_with(
                     to_i64(cursor.updated_at_ms),
                 ])?;
             }
+            WriteOp::Frame(frame) => {
+                insert_frame(&tx, frame)?;
+            }
+            WriteOp::ExpireFrames(expire) => {
+                for (frame_id, file) in &expire.files {
+                    let changed = tx
+                        .prepare_cached(
+                            "UPDATE frame SET pixels_state = 'expired'
+                             WHERE frame_id = ?1 AND pixels_state = 'present'",
+                        )?
+                        .execute([frame_id])?;
+                    if changed == 1 {
+                        expired_files.push(file.clone());
+                    }
+                }
+            }
+            WriteOp::RedactFrames(redact) => {
+                expired_files.extend(redact_in(&tx, redact)?);
+            }
             WriteOp::HookRun(hook) => {
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO session_hook_run
@@ -1115,7 +1407,126 @@ pub fn apply_batch_with(
          WHERE run_id = (SELECT max(run_id) FROM daemon_run)",
     )?
     .execute([now_ms()])?;
-    tx.commit()
+    tx.commit()?;
+    for file in expired_files {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(())
+}
+
+/// Records one `written` capture report for a stopped daemon, through the
+/// writer's own insert (tests drive the post-grab path with it).
+#[doc(hidden)]
+pub fn record_frame(data_dir: &Path, frame: FrameRecordWrite) -> rusqlite::Result<bool> {
+    let mut conn = open(data_dir)?;
+    let tx = conn.transaction()?;
+    let inserted = insert_frame(&tx, &frame)?;
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// Records the Redactions and returns the Vault files to delete once the
+/// transaction commits. An unknown `frame_id` is skipped.
+fn redact_in(
+    conn: &Connection,
+    redact: &RedactFrames,
+) -> rusqlite::Result<Vec<std::path::PathBuf>> {
+    let mut doomed = Vec::new();
+    for (frame_id, file) in &redact.files {
+        let known = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO frame_redaction (frame_id, redacted_at_ms)
+                 SELECT frame_id, ?2 FROM frame WHERE frame_id = ?1",
+            )?
+            .execute(params![frame_id, to_i64(redact.redacted_at_ms)])?
+            == 1
+            || conn
+                .prepare_cached("SELECT 1 FROM frame_redaction WHERE frame_id = ?1")?
+                .exists([frame_id])?;
+        if known {
+            conn.prepare_cached(
+                "UPDATE frame SET pixels_state = 'redacted'
+                 WHERE frame_id = ?1 AND pixels_state = 'present'",
+            )?
+            .execute([frame_id])?;
+            doomed.push(file.clone());
+        }
+    }
+    Ok(doomed)
+}
+
+/// Applies one [`RedactFrames`] for a **stopped** daemon: the
+/// caller must hold the [`crate::lock::InstanceLock`], which makes it the
+/// only writer. Deletes the Vault files after the commit; a file that cannot
+/// be deleted is an error (the Redaction is recorded, so a retry deletes it,
+/// and export already treats the Frame as redacted).
+pub fn redact_frames_stopped(data_dir: &Path, redact: &RedactFrames) -> std::io::Result<()> {
+    let mut conn = open(data_dir).map_err(std::io::Error::other)?;
+    let tx = conn.transaction().map_err(std::io::Error::other)?;
+    let doomed = redact_in(&tx, redact).map_err(std::io::Error::other)?;
+    tx.commit().map_err(std::io::Error::other)?;
+    for file in doomed {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Removes Vault files that no Frame Record with its pixels `present` names
+/// (see [`crate::capture::vault::remove_orphans`]): a killed child's file,
+/// and the file of a redacted or expired Frame whose delete failed.
+pub fn remove_vault_orphans(conn: &Connection, data_dir: &Path) -> std::io::Result<usize> {
+    let mut stmt = conn
+        .prepare("SELECT 1 FROM frame WHERE frame_id = ?1 AND pixels_state = 'present'")
+        .map_err(std::io::Error::other)?;
+    crate::capture::vault::remove_orphans(data_dir, |id| stmt.exists([id]).unwrap_or(true))
+}
+
+/// Inserts a Frame Record unless its window is already finalized (then the
+/// Frame is discarded and its Vault file deleted). Returns whether it was
+/// recorded.
+fn insert_frame(conn: &Connection, frame: &FrameRecordWrite) -> rusqlite::Result<bool> {
+    let record = &frame.record;
+    let width = traction_core::TRACTION_RULES_1.activity_rollup_ms;
+    let window = record.captured_at_ms / width * width;
+    let finalized: Option<i64> = conn.query_row(
+        "SELECT max(finalized_through_ms) FROM rollup_cursor",
+        [],
+        |row| row.get(0),
+    )?;
+    let sealed = finalized.is_some_and(|through| to_i64(window) < through);
+    if sealed || record.validate().is_err() {
+        let _ = std::fs::remove_file(&frame.vault_file);
+        crate::log::warn("discarded a Frame that reported after its window was sealed");
+        return Ok(false);
+    }
+    let inserted =
+        conn.prepare_cached(
+            "INSERT OR IGNORE INTO frame
+                     (frame_id, window_start_ms, captured_at_ms, frame_hash, trigger,
+                      scheduled_at_ms, nonce_id, width, height, pixels_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'present')",
+        )?
+        .execute(params![
+            record.frame_id,
+            to_i64(window),
+            to_i64(record.captured_at_ms),
+            record.frame_hash,
+            record.trigger.as_str(),
+            record.scheduled_at_ms.map(to_i64),
+            record.nonce_id,
+            frame.width,
+            frame.height,
+        ])? == 1;
+    if !inserted {
+        // An id that is already recorded: its file belongs to that record,
+        // so it is kept.
+        crate::log::warn("a Frame reused a recorded frame_id; not recorded");
+    }
+    Ok(inserted)
 }
 
 fn insert_presence(conn: &Connection, minute: &PresenceMinute) -> rusqlite::Result<()> {
@@ -1208,9 +1619,9 @@ fn insert_rollup_rows(conn: &Connection, batch: &RollupBatch) -> rusqlite::Resul
                   commits_human, commits_agent, injected_hid_detected,
                   auto_approver_suspected, telemetry_tier, tier_limited,
                   axis_steering, axis_specificity, axis_friction, axis_comfort_delta,
-                  verified_struggle, struggle_credit_sec)
+                  verified_struggle, struggle_credit_sec, file_mutations, agent_cloud_sec)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19)",
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         )?
         .execute(params![
             b.project_id,
@@ -1232,6 +1643,8 @@ fn insert_rollup_rows(conn: &Connection, batch: &RollupBatch) -> rusqlite::Resul
             b.struggle_axes.comfort_delta,
             b.verified_struggle,
             b.struggle_credit_sec,
+            b.file_mutations,
+            b.agent_cloud_sec,
         ])?;
     }
     replace_baseline(conn, &batch.baseline)?;
@@ -1369,14 +1782,15 @@ pub fn load_baseline(conn: &Connection) -> rusqlite::Result<Vec<BaselineDay>> {
 
 fn upsert_offset(conn: &Connection, row: &TranscriptOffset) -> rusqlite::Result<()> {
     conn.prepare_cached(
-        "INSERT INTO transcript_offset (path, file_identity, \"offset\", updated_ms)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (path) DO UPDATE SET
+        "INSERT INTO transcript_offset (harness_id, path, file_identity, \"offset\", updated_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (harness_id, path) DO UPDATE SET
             file_identity = excluded.file_identity,
             \"offset\" = excluded.\"offset\",
             updated_ms = excluded.updated_ms",
     )?
     .execute(params![
+        row.harness_id.as_str(),
         row.path,
         row.file_identity,
         row.offset,
@@ -1468,6 +1882,16 @@ fn end_pause(conn: &Connection, row: &PauseSpanRow) -> rusqlite::Result<()> {
         row.from_ms,
         row.to_ms,
     ])?;
+    Ok(())
+}
+
+fn upsert_device_pause(conn: &Connection, row: &DevicePauseRow) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO device_pause (from_ms, until_ms, resumed_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT (from_ms) DO UPDATE SET
+             until_ms = excluded.until_ms, resumed_ms = excluded.resumed_ms",
+    )?
+    .execute(params![row.from_ms, row.until_ms, row.resumed_ms])?;
     Ok(())
 }
 
@@ -1702,5 +2126,95 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         assert_eq!(final_alias(|id| looped.get(id).cloned(), "a"), None);
+    }
+
+    /// A Step 1c-era tailer state (one Claude transcript offset and the
+    /// tailer's start) survives the per-Harness migration as Claude Code's,
+    /// and a Codex tailer on the same database has no first start yet.
+    #[test]
+    fn claude_tailer_rows_survive_the_per_harness_migration() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut conn = Connection::open(dir.path().join(DB_FILE)).expect("db");
+        // Everything before MIGRATION_16 (the per-Harness rebuild).
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| *sql == MIGRATION_16)
+            .expect("MIGRATION_16 is listed");
+        for (version, sql) in (1i64..).zip(&MIGRATIONS[..before]) {
+            conn.execute_batch(sql).expect("old migration");
+            conn.pragma_update(None, "user_version", version)
+                .expect("user_version");
+        }
+        conn.execute_batch(
+            "INSERT INTO transcript_offset (path, file_identity, \"offset\", updated_ms)
+                 VALUES ('/home/u/.claude/projects/-code/s.jsonl', '1:2', 42, 5);
+             INSERT INTO transcript_tailer_start (id, started_ms) VALUES (1, 1000);",
+        )
+        .expect("1c-era rows");
+
+        migrate(&mut conn).expect("migrate");
+
+        let claude = load_tailer_state(&conn, HarnessId::ClaudeCode).expect("claude state");
+        assert_eq!(claude.started_ms, Some(1000));
+        assert_eq!(
+            claude.offsets,
+            vec![TranscriptOffset {
+                harness_id: HarnessId::ClaudeCode,
+                path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
+                file_identity: "1:2".to_owned(),
+                offset: 42,
+                updated_ms: 5,
+            }]
+        );
+        let codex = load_tailer_state(&conn, HarnessId::CodexCli).expect("codex state");
+        assert_eq!(codex.started_ms, None);
+        assert!(codex.offsets.is_empty());
+
+        // The same path under another Harness is a separate row, and each
+        // Harness's first start is its own.
+        let start = |harness_id| {
+            WriteOp::TailerStart(TailerStartRow {
+                harness_id,
+                started_ms: 2000,
+                offsets: vec![TranscriptOffset {
+                    harness_id,
+                    path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
+                    file_identity: "9:9".to_owned(),
+                    offset: 7,
+                    updated_ms: 6,
+                }],
+            })
+        };
+        apply_batch(
+            &mut conn,
+            &[start(HarnessId::ClaudeCode), start(HarnessId::CodexCli)],
+        )
+        .expect("starts");
+        let claude = load_tailer_state(&conn, HarnessId::ClaudeCode).expect("claude state");
+        assert_eq!(
+            (claude.started_ms, claude.offsets[0].offset),
+            (Some(1000), 42)
+        );
+        let codex = load_tailer_state(&conn, HarnessId::CodexCli).expect("codex state");
+        assert_eq!((codex.started_ms, codex.offsets[0].offset), (Some(2000), 7));
+
+        let forget = WriteOp::ForgetOffset(OffsetKey {
+            harness_id: HarnessId::CodexCli,
+            path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
+        });
+        apply_batch(&mut conn, &[forget]).expect("forget");
+        assert!(
+            load_tailer_state(&conn, HarnessId::CodexCli)
+                .expect("codex")
+                .offsets
+                .is_empty()
+        );
+        assert_eq!(
+            load_tailer_state(&conn, HarnessId::ClaudeCode)
+                .expect("claude")
+                .offsets
+                .len(),
+            1
+        );
     }
 }

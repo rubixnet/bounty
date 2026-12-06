@@ -116,6 +116,14 @@ pub struct Ruleset {
     /// Credit kept (per mille) on a `reduced`, `idle_only` or `none` minute:
     /// it weighs less as evidence for the user, never against.
     pub degraded_tier_credit_milli: u32,
+    // Signed change evidence (`traction-rules/2`).
+    /// Whether this Ruleset's Work Buckets carry `file_mutations` and
+    /// `agent_cloud_sec`. Under `traction-rules/1` they are absent (no
+    /// evidence) and must stay absent so every sealed row digest holds.
+    pub carries_change_evidence: bool,
+    /// Most `FILE_MUTATION`s one Work Bucket may count in its minute; the
+    /// finalizer saturates at it. Zero where no evidence is carried.
+    pub file_mutations_per_minute_max: u32,
 }
 
 impl Ruleset {
@@ -193,7 +201,29 @@ pub const TRACTION_RULES_1: Ruleset = Ruleset {
     index_seed_visit_factor: 8,
     degraded_idle_max_sec: 10,
     degraded_tier_credit_milli: 600,
+    carries_change_evidence: false,
+    file_mutations_per_minute_max: 0,
 };
+
+/// The second Ruleset: every `traction-rules/1` constant unchanged, plus
+/// the signed `file_mutations` and `agent_cloud_sec` on each Work Bucket.
+/// Sealed `traction-rules/1` rows keep verifying under their own ID.
+pub const TRACTION_RULES_2: Ruleset = Ruleset {
+    ruleset_id: "traction-rules/2",
+    carries_change_evidence: true,
+    file_mutations_per_minute_max: 10_000,
+    ..TRACTION_RULES_1
+};
+
+/// Every Ruleset a verifier or server accepts, oldest first.
+pub const KNOWN_RULESETS: [&Ruleset; 2] = [&TRACTION_RULES_1, &TRACTION_RULES_2];
+
+/// The Ruleset with this ID, if known.
+pub fn ruleset_by_id(ruleset_id: &str) -> Option<&'static Ruleset> {
+    KNOWN_RULESETS
+        .into_iter()
+        .find(|r| r.ruleset_id == ruleset_id)
+}
 
 /// Persona red-team pass marks (Step 2 Slice 4), kept beside the Ruleset they
 /// tune. Each is `struggle_credit_sec` per mille of a 60-minute wall clock:

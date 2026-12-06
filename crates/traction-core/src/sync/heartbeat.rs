@@ -97,6 +97,10 @@ pub struct HeartbeatResponse {
     pub server_received_at_ms: u64,
     pub accepted: Vec<ItemRef>,
     pub rejected: Vec<RejectedItem>,
+    /// The device's current Capture Nonce (Step 3b S2, `docs/protocol.md`
+    /// section 4). Absent from servers that predate Visual Proof Mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_nonce: Option<crate::CaptureNonce>,
 }
 
 /// Every non-2xx answer: `{"error": "<code>"}`.

@@ -6,12 +6,21 @@
 //!    `PUT /v1/blobs/{key}` on this server).
 //! 3. `POST /v1/bundles/{id}/complete` verifies the bundle **deterministically
 //!    first**, then asks the `DecisionEngine`:
-//!    - `verify_bundle` runs unchanged with the device's pinned keys
-//!      (historical ones included), original `project_id`s kept;
+//!    - only the `.traction-bundle` archive is accepted (Step 3c, choice D):
+//!      it is unpacked in memory under `ArchiveLimits::for_blob_max([blob]
+//!      max_bytes)` and the core verifier runs unchanged with the device's
+//!      pinned keys (historical ones included), original `project_id`s kept,
+//!      including every Frame check; its Frame figures (`frame_count`,
+//!      `redacted_user_pct`, `expired_pct`) are stored with the summary;
 //!    - every stored Anchor of the device must appear among the bundle's
 //!      links with the same `entry_hash` (a cut tail or a rewrite is Red);
 //!    - the bundle's rows must equal, as structs, the buckets synced live;
-//!    - windows first anchored late carry `late_anchor` into the input.
+//!    - windows first anchored late carry `late_anchor` into the input;
+//!    - scheduled Frames are rechecked against the Capture Nonces issued to
+//!      the device ([`crate::frame_schedule`], `frame_timing_mismatch`);
+//!    - the verified, unredacted WebP Frames of the Project's windows are
+//!      sampled evenly up to `[jev] max_frames` into `TriageInput.frames`
+//!      (never for a failed bundle; Jev never runs on Red).
 //!
 //!    Any deterministic failure is stored as **Red** before any engine runs
 //!    and no engine can upgrade it. The submitter is told only `submitted`;
@@ -36,14 +45,15 @@ use traction_core::sync::{
     BundleCompleteResponse, BundleStartRequest, BundleStartResponse, validate_project_id,
 };
 use traction_core::{
-    ActivityRollup, AuditBundle, BundlePolicy, TRACTION_RULES_1, VerifyingKeyHex, WorkBucket,
-    verify_bundle,
+    ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameEntry, FrameRecord,
+    RedactionReason, TRACTION_RULES_1, VerifyingKeyHex, WorkBucket, open_bundle, verify_opened,
 };
 
 use crate::app::{AppState, Device, authenticate};
 use crate::blob::BlobError;
 use crate::decision::{
-    AnchorFlags, ReviewContext, SLOT_MS, Slot, TriageInput, VerificationSummary, decide,
+    AnchorFlags, FrameTiming, MinuteEvidence, ReviewContext, SLOT_MS, Slot, TriageInput,
+    VerificationSummary, decide,
 };
 use crate::error::ApiError;
 use crate::merge::{ShareRow, merge_rows};
@@ -54,7 +64,7 @@ use crate::token::random_hex;
 pub const MAX_PENDING_BUNDLES: i64 = 10;
 
 fn blob_key(bundle_id: &str) -> String {
-    format!("bundles/{bundle_id}.json")
+    format!("bundles/{bundle_id}.traction-bundle")
 }
 
 /// `POST /v1/bundles`.
@@ -66,6 +76,8 @@ pub async fn start(
     let device = authenticate(&state, &headers).await?;
     validate_project_id(&request.project_id)
         .map_err(|_| ApiError::unprocessable("invalid_project_id"))?;
+    // Submission Eligibility (ADR 0002): refused before anything is presigned.
+    crate::github_api::ensure_submittable(&state, &device.user_id, &request.project_id).await?;
     let now_ms = state.now_ms();
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM bundles
@@ -175,6 +187,9 @@ pub async fn complete(
     if status == "submitted" {
         return Ok(done());
     }
+    // Submission Eligibility (ADR 0002): the repo may have gone private since
+    // upload start. Always asked live; a refusal leaves the bundle `pending`.
+    crate::github_api::ensure_submittable_live(&state, &device.user_id, &project_id).await?;
     let bytes = state
         .blobs
         .get(&key)
@@ -185,8 +200,12 @@ pub async fn complete(
         return Err(ApiError::new(StatusCode::CONFLICT, "size_mismatch"));
     }
 
-    let input = evaluate(&state, &device, &project_id, &bytes).await?;
+    let mut frame_index = Vec::new();
+    let input = evaluate(&state, &device, &project_id, &bytes, &mut frame_index).await?;
     let triage = decide(state.engine.as_ref(), &input).await;
+    let pins = crate::audit::build_pins(&input, &triage, &state.config.heuristic);
+    let pins_json = serde_json::to_value(&pins)
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
     let input_json = serde_json::to_value(&input)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
     let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
@@ -202,12 +221,12 @@ pub async fn complete(
     .await?;
     if moved.rows_affected() == 1 {
         sqlx::query(
-            "INSERT INTO triage_decisions (bundle_id, verdict, reasons, engine_id,
+            "INSERT INTO triage_decisions (bundle_id, colour, reasons, engine_id,
                 rubric_version, failure, input, decided_at_ms)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
         )
         .bind(&bundle_id)
-        .bind(triage.verdict.as_str())
+        .bind(triage.colour.as_str())
         .bind(&triage.reasons)
         .bind(&triage.engine_id)
         .bind(&triage.rubric_version)
@@ -216,6 +235,37 @@ pub async fn complete(
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO submission_audits (bundle_id, pins, flags, created_at_ms)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&bundle_id)
+        .bind(pins_json)
+        .bind(serde_json::json!({ "repo_visibility_changed": false }))
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        // The Frame index of a verified bundle (a failed one lists none).
+        for entry in &frame_index {
+            let state = match entry.reason {
+                Some(RedactionReason::User) => "redacted",
+                Some(RedactionReason::Expired) => "expired",
+                None => "available",
+            };
+            sqlx::query(
+                "INSERT INTO submission_frames
+                    (bundle_id, frame_id, frame_hash, captured_at_ms, trigger, state)
+                 VALUES ($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(&bundle_id)
+            .bind(&entry.record.frame_id)
+            .bind(&entry.record.frame_hash)
+            .bind(to_i64(entry.record.captured_at_ms))
+            .bind(entry.record.trigger.as_str())
+            .bind(state)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     tx.commit().await?;
     Ok(done())
@@ -231,8 +281,26 @@ fn failed(code: &str, submission_ref: String) -> TriageInput {
         flags: AnchorFlags::default(),
         slots: Vec::new(),
         review: ReviewContext::Submitted,
+        frame_timing: FrameTiming::default(),
+        frame_static: Default::default(),
+        // A failed bundle never sends a Frame anywhere.
         frames: Vec::new(),
     }
+}
+
+/// `take` items spread evenly over `items` (all of them when fewer).
+pub fn sample_evenly<T>(items: Vec<T>, take: usize) -> Vec<T> {
+    let len = items.len();
+    if len <= take {
+        return items;
+    }
+    let picks: std::collections::BTreeSet<usize> = (0..take).map(|i| i * len / take).collect();
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| picks.contains(i))
+        .map(|(_, item)| item)
+        .collect()
 }
 
 fn to_i64(v: u64) -> i64 {
@@ -251,6 +319,7 @@ pub async fn evaluate(
     device: &Device,
     project_id: &str,
     bytes: &[u8],
+    frame_index: &mut Vec<FrameEntry>,
 ) -> Result<TriageInput, ApiError> {
     let submission_ref = random_hex(8);
     let width = TRACTION_RULES_1.activity_rollup_ms;
@@ -270,14 +339,23 @@ pub async fn evaluate(
     let policy = BundlePolicy {
         trusted_keys: Some(keys),
         expected_tip: None,
+        limits: ArchiveLimits::for_blob_max(state.config.blob.max_bytes),
     };
-    let report = match verify_bundle(bytes, &policy) {
+    let opened = match open_bundle(bytes, &policy.limits) {
+        Ok(opened) if opened.container == BundleContainer::Archive => opened,
+        Ok(_) => {
+            return Ok(failed(
+                traction_core::BundleError::Malformed.code(),
+                submission_ref,
+            ));
+        }
+        Err(error) => return Ok(failed(error.code(), submission_ref)),
+    };
+    let report = match verify_opened(&opened, &policy) {
         Ok(report) => report,
         Err(error) => return Ok(failed(error.code(), submission_ref)),
     };
-    let Ok(bundle) = serde_json::from_slice::<AuditBundle>(bytes) else {
-        return Ok(failed("malformed_bundle", submission_ref));
-    };
+    let bundle = &opened.bundle;
     if bundle.manifest.body.project_id != project_id {
         return Ok(failed("project_mismatch", submission_ref));
     }
@@ -429,6 +507,17 @@ pub async fn evaluate(
 
     // 6. 15-minute slots: buckets (merged figures), unsigned marks, commits
     //    and rollups.
+    let offline_minutes: std::collections::HashSet<u64> = sqlx::query_scalar::<_, i64>(
+        "SELECT minute_start_ms FROM work_buckets
+         WHERE device_id = $1 AND project_id = $2 AND offline_buffered",
+    )
+    .bind(&device.id)
+    .bind(project_id)
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .filter_map(|m| u64::try_from(m).ok())
+    .collect();
     let mut slots: BTreeMap<u64, Slot> = BTreeMap::new();
     let slot_of = |ms: u64| ms / SLOT_MS * SLOT_MS;
     for b in &bundle.project_rows.work_buckets {
@@ -453,6 +542,18 @@ pub async fn evaluate(
         }
         slot.commits_human += b.commits_human;
         slot.commits_agent += b.commits_agent;
+        // Signed evidence only: absent (`traction-rules/1`) stays absent.
+        slot.minute_evidence.push(MinuteEvidence {
+            minute_start_ms: b.minute_start_ms,
+            time_sec: b.human_active_sec.saturating_add(b.agent_compute_sec),
+            change_count: b.file_mutations.map(|f| {
+                f.saturating_add(b.commits_human)
+                    .saturating_add(b.commits_agent)
+            }),
+            agent_cloud_sec: b.agent_cloud_sec,
+            offline_buffered: offline_minutes.contains(&b.minute_start_ms),
+            injected_hid: b.injected_hid_detected,
+        });
     }
     let marks: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT minute_start_ms, mutations_manual, mutations_harness, turns_started,
@@ -490,20 +591,125 @@ pub async fn evaluate(
         }
     }
 
+    // 7. Frames: the schedule recheck over every verified record, and the
+    //    verified unredacted pixels of this Project's windows for Jev.
+    let records: Vec<&FrameRecord> = bundle.frames.iter().map(|f| &f.record).collect();
+    let frame_timing = crate::frame_schedule::check_device(
+        &state.pool,
+        &device.id,
+        &records,
+        state.config.anchor_policy.capture_timing_tolerance_ms,
+        state.config.anchor_policy.max_clock_skew_ms,
+    )
+    .await?;
+    let project_windows: std::collections::BTreeSet<u64> = bundle
+        .project_rows
+        .work_buckets
+        .iter()
+        .map(|b| b.minute_start_ms / width * width)
+        .collect();
+    let mut timeline: Vec<(&FrameRecord, &[u8])> = bundle
+        .frames
+        .iter()
+        .filter(|f| !f.redacted)
+        .filter(|f| project_windows.contains(&(f.record.captured_at_ms / width * width)))
+        .filter_map(|f| {
+            opened
+                .frame_files(&f.record.frame_id)
+                .map(|(webp, _)| (&f.record, webp))
+        })
+        .collect();
+    timeline.sort_by_key(|(r, _)| (r.captured_at_ms, r.frame_id.clone()));
+    let frames: Vec<Vec<u8>> = sample_evenly(timeline, state.config.jev.max_frames)
+        .into_iter()
+        .map(|(_, webp)| webp.to_vec())
+        .collect();
+
+    // The static and duplicate Frame check: verified, unredacted Frames in
+    // memory, sampled evenly up to `static_frame_max_checked` and bounded by a
+    // decoded-pixel budget; only the counts survive. Decoding runs off the
+    // async executor.
+    let candidates: Vec<(&str, &[u8])> = bundle
+        .frames
+        .iter()
+        .filter(|f| !f.redacted)
+        .filter_map(|f| {
+            opened
+                .frame_files(&f.record.frame_id)
+                .map(|(webp, _)| (f.record.frame_hash.as_str(), webp))
+        })
+        .collect();
+    let owned: Vec<(String, Vec<u8>)> = sample_evenly(
+        candidates,
+        state.config.heuristic.static_frame_max_checked as usize,
+    )
+    .into_iter()
+    .map(|(hash, webp)| (hash.to_owned(), webp.to_vec()))
+    .collect();
+    let (max_stddev, budget) = (
+        state.config.heuristic.static_frame_max_luma_stddev,
+        state.config.heuristic.static_frame_pixel_budget,
+    );
+    let sampled = owned.len();
+    let frame_static = frame_check_or_unavailable(
+        tokio::task::spawn_blocking(move || {
+            let to_check: Vec<crate::frame_static::VerifiedFrame<'_>> = owned
+                .iter()
+                .map(|(hash, webp)| crate::frame_static::VerifiedFrame {
+                    frame_hash: hash,
+                    webp,
+                })
+                .collect();
+            crate::frame_static::check(&to_check, max_stddev, budget)
+        })
+        .await,
+        sampled,
+    );
+
+    frame_index.extend(bundle.frames.iter().cloned());
+    let chain = &report.chain;
     Ok(TriageInput {
         submission_ref,
         verification: VerificationSummary {
             failure: None,
-            chains: sat32(report.chains.len() as u64),
-            links: sat32(report.chains.iter().map(|c| c.links as u64).sum()),
-            key_pinned: report.key_pinned,
-            key_discontinuities: sat32(report.key_discontinuities.len() as u64),
-            clock_regressions: sat32(report.clock_regressions as u64),
+            chains: sat32(chain.chains.len() as u64),
+            links: sat32(chain.chains.iter().map(|c| c.links as u64).sum()),
+            key_pinned: chain.key_pinned,
+            key_discontinuities: sat32(chain.key_discontinuities.len() as u64),
+            clock_regressions: sat32(chain.clock_regressions as u64),
+            frame_count: sat32(report.frames.frame_count as u64),
+            redacted_user_pct: report.frames.redacted_user_pct(),
+            expired_pct: report.frames.expired_pct(),
+            expired_claims_too_young: sat32(report.frames.expired_claims_too_young as u64),
         },
         flags,
         slots: slots.into_values().collect(),
         review: ReviewContext::Submitted,
-        frames: Vec::new(),
+        frame_timing,
+        frame_static,
+        frames,
+    })
+}
+
+/// The static Frame check is an optional signal: when its blocking task
+/// panics or is cancelled the submission is still decided, without that
+/// signal. The loss is logged with a reason code and shows to the reviewer as
+/// every sampled Frame `skipped` (the same "check was truncated" mark as an
+/// over-budget Frame), never as a clean result.
+fn frame_check_or_unavailable(
+    joined: Result<crate::decision::FrameStatic, tokio::task::JoinError>,
+    sampled_frames: usize,
+) -> crate::decision::FrameStatic {
+    joined.unwrap_or_else(|error| {
+        eprintln!(
+            "traction-server: static frame check unavailable: reason=frame_check_task_failed panic={}",
+            error.is_panic()
+        );
+        crate::decision::FrameStatic {
+            skipped_frames: sat32(sampled_frames as u64),
+            check_failed: true,
+            ..Default::default()
+        }
     })
 }
 
@@ -516,4 +722,38 @@ pub async fn blob_keys_of_user(
         .bind(user_id)
         .fetch_all(pool)
         .await
+}
+
+#[cfg(test)]
+mod frame_check_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_frame_check_degrades_to_unavailable_with_every_frame_skipped() {
+        let joined = tokio::task::spawn_blocking(|| -> crate::decision::FrameStatic {
+            panic!("decoder bug")
+        })
+        .await;
+        assert!(joined.is_err());
+        let out = frame_check_or_unavailable(joined, 7);
+        assert_eq!(out.skipped_frames, 7);
+        assert_eq!(out.checked_frames, 0);
+        assert_eq!(out.static_frames, 0);
+        assert!(out.check_failed, "the failure is explicit, not inferred");
+    }
+
+    #[tokio::test]
+    async fn a_finished_frame_check_passes_through_untouched() {
+        let done = crate::decision::FrameStatic {
+            checked_frames: 4,
+            uniform_frames: 1,
+            duplicate_frames: 0,
+            static_frames: 1,
+            skipped_frames: 2,
+            undecodable_frames: 0,
+            check_failed: false,
+        };
+        let joined = tokio::task::spawn_blocking(move || done).await;
+        assert_eq!(frame_check_or_unavailable(joined, 6), done);
+    }
 }

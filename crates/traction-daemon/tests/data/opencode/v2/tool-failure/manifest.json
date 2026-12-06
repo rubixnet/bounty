@@ -1,0 +1,63 @@
+{
+  "scenario": "tool-failure",
+  "major": "v2",
+  "opencode_version": "2.4.3",
+  "package": "@opencode/cli@2.4.3",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "One shell command that exits non-zero and one read of a missing file.",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Run exactly this shell command once: `ls missing-TRACTION-CANARY-tool-failure.txt` (it fails). Then read the file missing-TRACTION-CANARY-tool-failure.txt with your read tool (it does not exist). Do not retry either. Report both failures in one sentence."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b8be36ffeBNGQH5pQbSk3yW"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "tool_pre",
+    "tool_post",
+    "tool_pre",
+    "tool_fail",
+    "turn_end"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 3
+    }
+  ],
+  "assistant_messages_after_first_turn": 3,
+  "process_names": [
+    "(git)",
+    "opencode",
+    "opencode-pty",
+    "opencode.exe"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": ".txt failed\nError: File not found: missing-TRACTION-CANARY-tool-failure.txt\n> build · hy4-flash-free\nThe shell `ls` command failed with exit code 1 (\"No such file or directory\"), and the read tool failed with \"File not found: missing-TRACTION-CANARY-tool-failure.txt\" because the file does not exist."
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "scenario": "api-error",
+  "major": "v1",
+  "opencode_version": "1.19.6",
+  "package": "opencode-ai@1.19.6",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "Forced with a model id that does not exist.",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Reply with the phrase TRACTION-CANARY-api-error."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b72fb1ffeKppD247XMp8wmz"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "stop_failure",
+    "turn_end"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 0
+    }
+  ],
+  "assistant_messages_after_first_turn": 0,
+  "process_names": [
+    "(git)",
+    "opencode"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts",
+    "stop-track.md",
+    "resume-track.md"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 1,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "Error: {\n  \"name\": \"UnknownError\",\n  \"data\": {\n    \"message\": \"Unexpected server error. Check server logs for details.\",\n    \"ref\": \"err_60d5bf93\"\n  }\n}"
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ],
+  "no_canary": false
+}

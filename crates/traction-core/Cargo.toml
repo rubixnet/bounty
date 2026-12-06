@@ -11,8 +11,10 @@ publish.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 ed25519-dalek.workspace = true
 zeroize.workspace = true
+ruzstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

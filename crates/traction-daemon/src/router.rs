@@ -5,6 +5,10 @@
 //! single writer. The bus only queues ([`RouterSender`]), so Git calls
 //! never delay a bus response.
 //!
+//! A Device Pause (see [`crate::device_pause`]) is checked first, on the
+//! event's timestamp: an event (or watcher mutation) inside a span is
+//! dropped before anything below learns from it.
+//!
 //! For an event the Router:
 //! 1. updates the session's start folder (its first `cwd`) and last `cwd`;
 //! 2. takes the event's `cwd`, else the session's last `cwd`;
@@ -53,6 +57,8 @@ use crate::config::WatcherSettings;
 #[cfg(doc)]
 use crate::config::{LOG_TAIL_HOLD, LOG_TAIL_TRAILING_WINDOW, STALE_TURN_TIMEOUT};
 use crate::coverage::HookCoverage;
+use crate::device_pause::{DevicePause, DevicePauseHandle, DevicePauseStatus};
+use crate::event_id::fresh_event_id;
 use crate::exclusions::{Exclusions, has_project_marker};
 use crate::git::Git;
 use crate::log;
@@ -60,8 +66,9 @@ use crate::paths::{self, is_within, same};
 use crate::pause::Pauses;
 use crate::secret::DeviceSecret;
 use crate::storage::{
-    EventRow, MigrationRow, ProjectKind, ProjectRow, RunRow, SessionRow, StoredRegistry,
-    TailedBatch, TailerStartRow, TranscriptOffset, WriteOp, final_alias,
+    EventRow, MigrationRow, OffsetKey, PollCursor, PolledBatch, ProjectKind, ProjectRow, RunRow,
+    SessionRow, StoredRegistry, TailedBatch, TailerStartRow, TranscriptOffset, WriteOp,
+    final_alias,
 };
 use crate::writer::WriterSender;
 
@@ -171,6 +178,9 @@ pub struct Router {
     started: HashSet<(HarnessId, String)>,
     /// Session Pause spans, loaded at startup.
     pauses: Pauses,
+    /// Device Pause spans (the authoritative copy; the shared handle is its
+    /// read side).
+    device_pause: DevicePause,
     /// Which spans of each session its hooks covered (this run and earlier).
     coverage: HookCoverage,
     hooks: Vec<ProjectHook>,
@@ -197,6 +207,7 @@ impl Router {
             sessions,
             started_sessions,
             pauses,
+            device_pauses,
             runs,
             hook_runs,
         } = stored;
@@ -244,6 +255,7 @@ impl Router {
             sessions,
             started: started_sessions.into_iter().collect(),
             pauses: Pauses::new(pauses),
+            device_pause: DevicePause::new(device_pauses),
             coverage,
             hooks: Vec::new(),
             folder_hook: None,
@@ -264,6 +276,12 @@ impl Router {
     /// [`STALE_TURN_TIMEOUT`]). Call before any event is routed.
     pub fn set_attribution_timing(&mut self, settings: &WatcherSettings) {
         self.windows = Attribution::new(settings);
+    }
+
+    /// The read side of the Device Pause, for the presence loop and the
+    /// capture scheduler.
+    pub fn device_pause_handle(&self) -> DevicePauseHandle {
+        self.device_pause.handle()
     }
 
     /// Adds a hook told about every Project registered from now on.
@@ -698,6 +716,10 @@ impl Router {
     /// and `cwd` (the Project Root) come from the watcher; the bus policy
     /// does not apply to the daemon's own events.
     fn handle_mutation(&mut self, mut mutation: TractionEvent) {
+        // Device Pause: a hand edit, or a Harness edit, is never recorded.
+        if self.device_paused(&mutation) {
+            return;
+        }
         // Held across a migration: store it under the final (`git:`) ID.
         mutation.project_id = mutation.project_id.map(|id| self.final_id(&id));
         if !self.attribute(&mut mutation) {
@@ -717,6 +739,22 @@ impl Router {
 
     /// Routes `event` and queues it for the writer.
     fn handle_event(&mut self, event: TractionEvent) {
+        // Device Pause drops the event before anything learns from it: no
+        // window, session or hook coverage (see `Self::device_paused`).
+        if self.device_paused(&event) {
+            return;
+        }
+        // OpenCode's V2 plugin synthesises a `session_start` on every first
+        // prompt its process sees, so a session can announce itself again:
+        // one SESSION_START per session (also across restarts and after a
+        // tailed or polled one).
+        if event.event_type == EventType::SessionStart
+            && event.attribution_source == AttributionSource::HarnessPlugin
+            && let (Some(harness), Some(session)) = (event.harness_id, &event.session_id)
+            && self.started.contains(&(harness, session.clone()))
+        {
+            return;
+        }
         self.note_hook(&event);
         if let Some(row) = self.routed_row(event) {
             self.write(WriteOp::Event(Box::new(row)));
@@ -752,7 +790,7 @@ impl Router {
     /// `first_hook_ms`), the start of the span the transcript tailer must
     /// not duplicate.
     fn note_hook(&mut self, event: &TractionEvent) {
-        if event.attribution_source != AttributionSource::HarnessHook {
+        if !is_live_source(event.attribution_source) {
             return;
         }
         let (Some(harness), Some(session)) = (event.harness_id, &event.session_id) else {
@@ -773,7 +811,7 @@ impl Router {
     /// [`Self::routed_row`] (pause spans compare the record's own
     /// timestamp).
     fn keeps_tailed(&self, event: &TractionEvent) -> bool {
-        debug_assert_eq!(event.attribution_source, AttributionSource::HarnessLog);
+        debug_assert!(is_tailed_source(event.attribution_source));
         let (Some(harness), Some(session)) = (event.harness_id, &event.session_id) else {
             return true;
         };
@@ -795,11 +833,32 @@ impl Router {
     /// (Claude Code records one only when no hook handled it), and its
     /// write is queued before the offset that passes it.
     fn handle_tailed(&mut self, items: Vec<TailedItem>, offset: TranscriptOffset) {
+        let rows = self.route_tailed(items);
+        self.write(WriteOp::Tailed(TailedBatch {
+            events: rows,
+            offset,
+        }));
+    }
+
+    /// Routes what the OpenCode DB poller read from one table set, like
+    /// [`Self::handle_tailed`], with the set's new cursor in the same write.
+    fn handle_polled(&mut self, items: Vec<TailedItem>, cursor: PollCursor) {
+        let rows = self.route_tailed(items);
+        self.write(WriteOp::Polled(PolledBatch {
+            events: rows,
+            cursor,
+        }));
+    }
+
+    /// The rows a tailed or polled batch keeps, in order. A recorded pause
+    /// command is applied (and its write queued) on the way.
+    fn route_tailed(&mut self, items: Vec<TailedItem>) -> Vec<EventRow> {
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
             match item {
                 TailedItem::Event(event) => {
-                    if self.keeps_tailed(&event)
+                    if !self.device_paused(&event)
+                        && self.keeps_tailed(&event)
                         && let Some(row) = self.routed_row(*event)
                     {
                         rows.push(row);
@@ -818,14 +877,86 @@ impl Router {
                 }
             }
         }
-        self.write(WriteOp::Tailed(TailedBatch {
-            events: rows,
-            offset,
-        }));
+        rows
     }
 }
 
 impl Router {
+    /// Whether the Device Pause covered `event`'s timestamp. Such an event
+    /// is dropped whole: it feeds no Attribution Window, session, hook
+    /// coverage or `SESSION_START` bookkeeping, so after Resume nothing of
+    /// it remains. Tailed lines are read (their offsets advance) and
+    /// dropped here, never replayed.
+    fn device_paused(&self, event: &TractionEvent) -> bool {
+        let ts = i64::try_from(event.timestamp_ms).unwrap_or(i64::MAX);
+        self.device_pause.handle().is_paused_at(ts)
+    }
+
+    /// Applies a Device Pause command and queues its writes; the last one
+    /// is committed before the answer, so a pause survives a crash.
+    fn handle_device_pause(&mut self, command: DevicePauseCommand) -> DevicePauseStatus {
+        let applied = match command {
+            DevicePauseCommand::Pause { from_ms, length_ms } => {
+                self.device_pause.pause(from_ms, length_ms)
+            }
+            DevicePauseCommand::Resume { at_ms } => self.device_pause.resume(at_ms),
+            DevicePauseCommand::Status { now_ms } => {
+                return self.device_pause.status(now_ms);
+            }
+        };
+        if applied.entered
+            && let Some(from_ms) = applied.status.from_ms
+        {
+            self.close_for_device_pause(from_ms);
+        }
+        let last = applied.writes.len().saturating_sub(1);
+        for (n, row) in applied.writes.into_iter().enumerate() {
+            let op = WriteOp::DevicePause(row);
+            if n < last {
+                self.write(op);
+            } else if !matches!(self.writer.send_committed(op), Ok(true)) {
+                log::warn("a Device Pause change could not be committed at once");
+            }
+        }
+        applied.status
+    }
+
+    /// On Device Pause entry, ends every open Attribution Window and Agent
+    /// Compute timer at `from_ms`: the windows through the very close a
+    /// `STOP_FAILURE` runs ([`Attribution::pause_all`]), the timers by
+    /// storing the `STOP_FAILURE` itself, which the rollup already reads as
+    /// the end of a turn. A session under Session Pause stores nothing.
+    fn close_for_device_pause(&mut self, from_ms: i64) {
+        let at = u64::try_from(from_ms).unwrap_or_default();
+        for turn in self.windows.pause_all(at) {
+            let paused = self
+                .pauses
+                .is_paused_at(turn.harness_id, &turn.session_id, from_ms);
+            if paused {
+                continue;
+            }
+            let event = TractionEvent {
+                schema_version: traction_core::SCHEMA_VERSION,
+                event_id: fresh_event_id(at),
+                timestamp_ms: at,
+                harness_id: Some(turn.harness_id),
+                session_id: Some(turn.session_id),
+                parent_orchestrator_id: None,
+                event_type: EventType::StopFailure,
+                end_reason: None,
+                cwd: None,
+                project_id: turn.project_id.map(|id| self.final_id(&id)),
+                model_id: None,
+                network_class: turn.network_class,
+                attribution_source: turn.source,
+                metrics_only: traction_core::MetricsOnly::default(),
+            };
+            if let Ok(row) = EventRow::try_from(event) {
+                self.write(WriteOp::Event(Box::new(row)));
+            }
+        }
+    }
+
     /// Whether `event`'s session was paused at its timestamp.
     fn is_paused(&self, event: &TractionEvent) -> bool {
         let (Some(harness), Some(session_id)) = (event.harness_id, &event.session_id) else {
@@ -847,6 +978,25 @@ impl Router {
             self.write(op);
         }
     }
+}
+
+/// Live sources report a span as it happens (Claude Code hooks, the OpenCode
+/// plugin) and cover what a tailed source later reads.
+fn is_live_source(source: AttributionSource) -> bool {
+    matches!(
+        source,
+        AttributionSource::HarnessHook | AttributionSource::HarnessPlugin
+    )
+}
+
+/// Tailed sources read a Harness's own records after the fact (transcripts
+/// and rollouts, the OpenCode DB poller) and are deduplicated against live
+/// coverage.
+fn is_tailed_source(source: AttributionSource) -> bool {
+    matches!(
+        source,
+        AttributionSource::HarnessLog | AttributionSource::HarnessDbPoll
+    )
 }
 
 /// One thing the transcript tailer read.
@@ -884,6 +1034,11 @@ enum RouterMessage {
     /// A held watcher `FILE_MUTATION` whose hold just ended.
     Mutation(Box<TractionEvent>),
     Pause(Pause),
+    /// A Device Pause command and where to send the resulting status.
+    DevicePause {
+        command: DevicePauseCommand,
+        reply: oneshot::Sender<DevicePauseStatus>,
+    },
     Register {
         path: PathBuf,
         reply: oneshot::Sender<RegisterReply>,
@@ -894,8 +1049,31 @@ enum RouterMessage {
         items: Vec<TailedItem>,
         offset: TranscriptOffset,
     },
-    /// The transcript tailer's first-ever start.
+    /// What the OpenCode DB poller read from one table set, with the set's
+    /// new cursor.
+    Polled {
+        items: Vec<TailedItem>,
+        cursor: PollCursor,
+    },
+    /// A tailer's first-ever start.
     TailerStart(TailerStartRow),
+    /// A tailed log disappeared: drop its offset row.
+    ForgetOffset(OffsetKey),
+}
+
+/// What the Router is asked to do about the Device Pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePauseCommand {
+    /// Pause from `from_ms` (the request time) for `length_ms` (`None` =
+    /// until Resume); the end is computed from the committed start.
+    Pause {
+        from_ms: i64,
+        length_ms: Option<i64>,
+    },
+    /// Resume at `at_ms`; a no-op when not paused.
+    Resume { at_ms: i64 },
+    /// Report the state at `now_ms`.
+    Status { now_ms: i64 },
 }
 
 /// The bus side of the Router's queue. Cheap to clone; never blocks.
@@ -915,6 +1093,17 @@ impl RouterSender {
     /// Queues a Session Pause command, in order with the session's events.
     pub fn try_pause(&self, pause: Pause) -> Result<(), RouterBusy> {
         self.try_send(RouterMessage::Pause(pause))
+    }
+
+    /// Queues a Device Pause command, in order with every event; the
+    /// receiver yields the status once the change is applied and committed.
+    pub fn try_device_pause(
+        &self,
+        command: DevicePauseCommand,
+    ) -> Result<oneshot::Receiver<DevicePauseStatus>, RouterBusy> {
+        let (reply, answer) = oneshot::channel();
+        self.try_send(RouterMessage::DevicePause { command, reply })?;
+        Ok(answer)
     }
 
     /// Queues a registration; the receiver yields the Router's answer.
@@ -948,10 +1137,30 @@ impl RouterSender {
             .map_err(|_| RouterBusy)
     }
 
+    /// Queues events polled from OpenCode's database with their table
+    /// set's new cursor, waiting while the queue is full (only the poller
+    /// thread calls it).
+    pub fn send_polled(
+        &self,
+        items: Vec<TailedItem>,
+        cursor: PollCursor,
+    ) -> Result<(), RouterBusy> {
+        self.0
+            .send(RouterMessage::Polled { items, cursor })
+            .map_err(|_| RouterBusy)
+    }
+
     /// Queues the tailer's first-ever start record (waits while full).
     pub fn send_tailer_start(&self, start: TailerStartRow) -> Result<(), RouterBusy> {
         self.0
             .send(RouterMessage::TailerStart(start))
+            .map_err(|_| RouterBusy)
+    }
+
+    /// Queues dropping a vanished log's offset row (waits while full).
+    pub fn send_forget_offset(&self, key: OffsetKey) -> Result<(), RouterBusy> {
+        self.0
+            .send(RouterMessage::ForgetOffset(key))
             .map_err(|_| RouterBusy)
     }
 
@@ -987,12 +1196,17 @@ fn run(mut router: Router, receiver: &Receiver<RouterMessage>) {
             RouterMessage::Event(event) => router.handle_event(*event),
             RouterMessage::Mutation(mutation) => router.handle_mutation(*mutation),
             RouterMessage::Pause(pause) => router.handle_pause(pause),
+            RouterMessage::DevicePause { command, reply } => {
+                let _ = reply.send(router.handle_device_pause(command));
+            }
             RouterMessage::Register { path, reply } => {
                 // The caller may have given up waiting; nothing to do then.
                 let _ = reply.send(router.register_path(&path));
             }
             RouterMessage::Tailed { items, offset } => router.handle_tailed(items, offset),
+            RouterMessage::Polled { items, cursor } => router.handle_polled(items, cursor),
             RouterMessage::TailerStart(start) => router.write(WriteOp::TailerStart(start)),
+            RouterMessage::ForgetOffset(key) => router.write(WriteOp::ForgetOffset(key)),
         }
     }
 }

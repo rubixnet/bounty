@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{ChoiceRubric, ConfigError, Heuristic, Jev, NoulRubric};
 use crate::decision::{
-    BoxFuture, DecisionEngine, EngineError, Slot, Triage, TriageInput, Verdict, reasons,
+    BoxFuture, DecisionEngine, EngineError, Slot, Triage, TriageColour, TriageInput, reasons,
 };
 use crate::heuristic::HeuristicEngine;
 use crate::transcode::{self, FrameSkip};
@@ -199,15 +199,15 @@ enum Kind {
 /// The colours and reasons read from Jev's answers.
 #[derive(Default)]
 struct Reading {
-    verdict: Option<Verdict>,
+    colour: Option<TriageColour>,
     reasons: Vec<String>,
     models: Vec<String>,
 }
 
 impl Reading {
-    fn colour(&mut self, colour: Verdict, reason: String) {
-        if colour != Verdict::Green {
-            self.verdict = Some(self.verdict.map_or(colour, |v| v.max(colour)));
+    fn colour(&mut self, colour: TriageColour, reason: String) {
+        if colour != TriageColour::Green {
+            self.colour = Some(self.colour.map_or(colour, |v| v.max(colour)));
             push_unique(&mut self.reasons, reason);
         }
     }
@@ -222,7 +222,7 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 impl Inner {
     fn run(&self, input: &TriageInput) -> Triage {
         let heuristic = self.heuristic.evaluate(input);
-        if heuristic.verdict == Verdict::Red {
+        if heuristic.colour == TriageColour::Red {
             return heuristic;
         }
         let frames = self.prepare_frames(input);
@@ -240,7 +240,7 @@ impl Inner {
     /// reason.
     fn fallback_shape(&self, mut triage: Triage, frames: &Frames, why: Option<Fallback>) -> Triage {
         if frames.floor_yellow {
-            triage.verdict = triage.verdict.max(Verdict::Yellow);
+            triage.colour = triage.colour.max(TriageColour::Yellow);
         }
         for r in &frames.reasons {
             push_unique(&mut triage.reasons, r.clone());
@@ -252,19 +252,19 @@ impl Inner {
     }
 
     fn combine(&self, heuristic: Triage, frames: &Frames, reading: Reading) -> Triage {
-        let mut verdict = heuristic.verdict;
-        if let Some(jev) = reading.verdict {
-            verdict = verdict.max(jev);
+        let mut colour = heuristic.colour;
+        if let Some(jev) = reading.colour {
+            colour = colour.max(jev);
         }
         if frames.floor_yellow {
-            verdict = verdict.max(Verdict::Yellow);
+            colour = colour.max(TriageColour::Yellow);
         }
         let mut all = heuristic.reasons;
         for r in frames.reasons.iter().chain(&reading.reasons) {
             push_unique(&mut all, r.clone());
         }
         Triage {
-            verdict,
+            colour,
             reasons: all,
             engine_id: ENGINE_ID.into(),
             rubric_version: format!(
@@ -576,7 +576,7 @@ impl Inner {
         Ok(())
     }
 
-    fn noul_band(&self, rubric: &NoulRubric, p: f64) -> (Verdict, String) {
+    fn noul_band(&self, rubric: &NoulRubric, p: f64) -> (TriageColour, String) {
         if p >= self.config.noul_yes {
             (rubric.colour_yes, format!("jev_{}", rubric.name))
         } else if p <= self.config.noul_no {
@@ -589,7 +589,12 @@ impl Inner {
         }
     }
 
-    fn choice_colour(&self, rubric: &ChoiceRubric, fits: f64, picked: &str) -> (Verdict, String) {
+    fn choice_colour(
+        &self,
+        rubric: &ChoiceRubric,
+        fits: f64,
+        picked: &str,
+    ) -> (TriageColour, String) {
         if fits <= self.config.noul_no {
             (
                 rubric.colour_nothing_fits,

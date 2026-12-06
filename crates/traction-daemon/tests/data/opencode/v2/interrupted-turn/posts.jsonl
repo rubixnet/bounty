@@ -1,0 +1,5 @@
+{"major":2,"ts":1796274135454,"kind":"session_start","session_id":"ses_dc5b7e09dffeTGEp4V2D952Mh5","cwd":"<REPO>"}
+{"major":2,"ts":1796274135454,"kind":"prompt","session_id":"ses_dc5b7e09dffeTGEp4V2D952Mh5","message_id":"msg_23a482144001qFwkb8f2zkNvp1","cwd":"<REPO>","prompt":"Run the shell command `sleep 60 && echo TRACTION-CANARY-interrupted-turn` and wait for it."}
+{"major":2,"ts":1796274137920,"kind":"tool_pre","session_id":"ses_dc5b7e09dffeTGEp4V2D952Mh5","message_id":"msg_23a4821a9001lSfrGZVPqRdeHz","call_id":"chatcmpl-tool-b3760196c2b56517","tool":"shell","cwd":"<REPO>"}
+{"major":2,"ts":1796274140240,"kind":"tool_fail","session_id":"ses_dc5b7e09dffeTGEp4V2D952Mh5","message_id":"msg_23a4821a9001lSfrGZVPqRdeHz","call_id":"chatcmpl-tool-b3760196c2b56517","tool":"shell","cwd":"<REPO>"}
+{"major":2,"ts":1796274140265,"kind":"turn_abort","session_id":"ses_dc5b7e09dffeTGEp4V2D952Mh5","cwd":"<REPO>"}

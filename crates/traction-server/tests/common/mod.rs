@@ -7,8 +7,10 @@
 //! missing URL into a failure so CI can never skip silently.
 #![allow(dead_code)]
 
+pub mod airtable;
 pub mod github;
 pub mod idp;
+pub mod review_fixtures;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -112,6 +114,8 @@ pub struct Reply {
     pub status: u16,
     pub retry_after: Option<String>,
     pub set_cookie: Option<String>,
+    /// Every `Set-Cookie` header, in order.
+    pub set_cookies: Vec<String>,
     pub location: Option<String>,
     pub body: String,
 }
@@ -136,6 +140,12 @@ fn reply(mut response: ureq::http::Response<ureq::Body>) -> Reply {
         status: response.status().as_u16(),
         retry_after: header("retry-after"),
         set_cookie: header("set-cookie"),
+        set_cookies: response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect(),
         location: header("location"),
         body: response.body_mut().read_to_string().unwrap_or_default(),
     }
@@ -316,6 +326,8 @@ pub fn bucket(minute_start_ms: u64, human: u32) -> WorkBucket {
         },
         verified_struggle: 600,
         struggle_credit_sec: human / 2,
+        file_mutations: None,
+        agent_cloud_sec: None,
     }
 }
 

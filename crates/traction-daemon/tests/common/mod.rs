@@ -15,8 +15,14 @@
 #![allow(dead_code)]
 
 pub mod chain;
+pub mod exec;
 pub mod fixtures;
+pub mod focus_window;
+pub mod frames;
+pub mod harness_data;
 pub mod http_server;
+pub mod opencode;
+pub mod opencode_loop;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -52,6 +58,8 @@ impl TestDaemon {
         let mut config = test_config(data_dir.path());
         config.home_dir = Some(canonical(home.path()));
         config.claude_config_dir = Some(canonical(home.path()).join(".claude"));
+        config.codex_home = Some(canonical(home.path()).join(".codex"));
+        config.opencode_db = None;
         adjust(&mut config);
         let handle = traction_daemon::start(config).expect("daemon starts");
         let addr = handle.local_addr();
@@ -74,6 +82,8 @@ impl TestDaemon {
         let mut config = test_config(self.data_dir.path());
         config.home_dir = Some(self.home());
         config.claude_config_dir = Some(self.home().join(".claude"));
+        config.codex_home = Some(self.home().join(".codex"));
+        config.opencode_db = None;
         adjust(&mut config);
         let handle = start_after_shutdown(config);
         self.addr = handle.local_addr();
@@ -87,6 +97,8 @@ impl TestDaemon {
         let mut config = test_config(self.data_dir.path());
         config.home_dir = Some(self.home());
         config.claude_config_dir = Some(self.home().join(".claude"));
+        config.codex_home = Some(self.home().join(".codex"));
+        config.opencode_db = None;
         adjust(&mut config);
         let handle = start_after_shutdown(config);
         self.addr = handle.local_addr();
@@ -157,6 +169,34 @@ impl TestDaemon {
         });
     }
 
+    /// Starts a Device Pause now, for `length_ms` (`None` = until Resume),
+    /// through the Router's queue. Returns once it is committed.
+    pub fn pause_device(&self, length_ms: Option<i64>) -> traction_daemon::DevicePauseStatus {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .device_pause(wall_ms(), length_ms)
+            .expect("the Router answers")
+    }
+
+    /// Ends the Device Pause now (a no-op when not paused).
+    pub fn resume_device(&self) -> traction_daemon::DevicePauseStatus {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .device_resume(wall_ms())
+            .expect("the Router answers")
+    }
+
+    /// The Device Pause state now.
+    pub fn device_status(&self) -> traction_daemon::DevicePauseStatus {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .device_pause_status(wall_ms())
+            .expect("the Router answers")
+    }
+
     /// Graceful shutdown: flushes pending events, then stops. Idempotent.
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -191,6 +231,15 @@ impl TestDaemon {
     }
 }
 
+/// The wall clock, as the signed milliseconds the daemon stores.
+pub fn wall_ms() -> i64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    i64::try_from(ms).expect("fits")
+}
+
 /// How long a test waits for the watcher: generous, for loaded CI runners.
 pub const WATCH_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -200,6 +249,14 @@ pub const WATCH_DEADLINE: Duration = Duration::from_secs(30);
 pub fn fast_watcher(config: &mut DaemonConfig) {
     config.writer.commit_interval = Duration::from_millis(50);
     config.watcher.hold = Duration::from_secs(1);
+}
+
+/// For tests that read Frame Records while the daemon runs: commit every
+/// 50 ms. [`test_config`] commits every 60 s, and a Frame is a plain queued
+/// write, so with it a Frame captured in time can stay uncommitted (and
+/// invisible) past a 60 s wait.
+pub fn live_frames(config: &mut DaemonConfig) {
+    config.writer.commit_interval = Duration::from_millis(50);
 }
 
 /// A stored `FILE_MUTATION`.
@@ -283,6 +340,9 @@ pub fn test_config(data_dir: &Path) -> DaemonConfig {
     config.home_dir = Some(data_dir.join("fake-home"));
     // Hermetic: never the developer's real Claude transcripts.
     config.claude_config_dir = Some(data_dir.join("fake-home").join(".claude"));
+    // Hermetic: never the developer's real Codex rollouts.
+    config.codex_home = Some(data_dir.join("fake-home").join(".codex"));
+    config.opencode_db = None;
     config.http_port = 0;
     config.writer.commit_interval = Duration::from_secs(60);
     // Hermetic: never the real `$XDG_RUNTIME_DIR`. A temp data folder keeps
@@ -514,21 +574,45 @@ fn is_disconnect(error: &std::io::Error) -> bool {
 pub struct BusResponse {
     pub status: u16,
     pub body: String,
+    /// `(lowercased name, value)`, in order.
+    pub headers: Vec<(String, String)>,
+    /// The raw body bytes (`body` is their lossy UTF-8).
+    pub bytes: Vec<u8>,
 }
 
 impl BusResponse {
     fn parse(raw: &[u8]) -> Self {
-        let text = String::from_utf8_lossy(raw);
-        let (head, body) = text.split_once("\r\n\r\n").expect("HTTP response head");
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response head");
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let bytes = raw[split + 4..].to_vec();
         let status = head
             .split_whitespace()
             .nth(1)
             .and_then(|code| code.parse().ok())
             .expect("HTTP status code");
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
         Self {
             status,
-            body: body.to_owned(),
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+            headers,
+            bytes,
         }
+    }
+
+    /// The first value of header `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -767,4 +851,4 @@ pub fn assert_no_file_contains(data_dir: &Path, needle: &str) -> Vec<String> {
 /// The daemon's current SQLite `user_version` (the number of migrations in
 /// `storage::MIGRATIONS`). Bump it here, once, when a migration is appended.
 #[allow(dead_code)]
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 18;

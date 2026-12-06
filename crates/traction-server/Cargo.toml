@@ -38,5 +38,6 @@ jpeg-encoder.workspace = true
 proptest.workspace = true
 rsa = { workspace = true, features = ["encoding"] }
 tempfile.workspace = true
+webp.workspace = true
 rusqlite.workspace = true
 traction-daemon = { path = "../traction-daemon" }

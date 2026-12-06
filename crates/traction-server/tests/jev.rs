@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 use traction_server::config::{Config, Heuristic, Jev};
 use traction_server::decision::{
-    AnchorFlags, DecisionEngine, ReviewContext, Slot, Triage, TriageInput, Verdict,
+    AnchorFlags, DecisionEngine, ReviewContext, Slot, Triage, TriageColour, TriageInput,
     VerificationSummary, decide,
 };
 use traction_server::jev::JevEngine;
@@ -106,6 +106,8 @@ fn green_input() -> TriageInput {
         },
         slots: (0..3).map(honest_slot).collect(),
         review: ReviewContext::Submitted,
+        frame_timing: Default::default(),
+        frame_static: Default::default(),
         frames: Vec::new(),
     }
 }
@@ -124,7 +126,10 @@ fn has(triage: &Triage, reason: &str) -> bool {
 async fn the_request_has_the_schema_shape_the_pinned_model_and_the_bearer_key() {
     let rig = Rig::new().await;
     let t = triage(&rig.engine(), &green_input()).await;
-    assert_eq!((t.verdict, t.engine_id.as_str()), (Verdict::Green, "jev"));
+    assert_eq!(
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Green, "jev")
+    );
     assert!(t.rubric_version.contains("jev-rubric/1"), "{t:?}");
     assert!(
         t.rubric_version.contains("jev-1.14.0"),
@@ -243,7 +248,7 @@ async fn nothing_fits_routes_to_yellow_and_a_fitting_option_uses_its_colour() {
         }
     });
     let t = triage(&rig.engine(), &green_input()).await;
-    assert_eq!(t.verdict, Verdict::Yellow, "{t:?}");
+    assert_eq!(t.colour, TriageColour::Yellow, "{t:?}");
     assert!(has(&t, "jev_work_pattern_nothing_fits"));
 
     let rig = Rig::new().await;
@@ -260,7 +265,7 @@ async fn nothing_fits_routes_to_yellow_and_a_fitting_option_uses_its_colour() {
         }
     });
     let t = triage(&rig.engine(), &green_input()).await;
-    assert_eq!(t.verdict, Verdict::Yellow);
+    assert_eq!(t.colour, TriageColour::Yellow);
     assert!(has(&t, "jev_work_pattern_presence_without_output"));
 }
 
@@ -275,7 +280,7 @@ async fn an_unsettled_fits_noul_is_yellow_too() {
         }
     });
     let t = triage(&rig.engine(), &green_input()).await;
-    assert_eq!(t.verdict, Verdict::Yellow);
+    assert_eq!(t.colour, TriageColour::Yellow);
     assert!(has(&t, "jev_work_pattern_fit_unsettled"));
 }
 
@@ -294,16 +299,16 @@ async fn verdict_for_scripted(p: f64) -> Triage {
 #[tokio::test]
 async fn noul_thresholds_start_at_0_7_and_0_3() {
     let yes = verdict_for_scripted(0.7).await;
-    assert_eq!(yes.verdict, Verdict::Yellow);
+    assert_eq!(yes.colour, TriageColour::Yellow);
     assert!(has(&yes, "jev_scripted_input"));
     assert_eq!(
-        verdict_for_scripted(0.69).await.verdict,
-        Verdict::Green,
+        verdict_for_scripted(0.69).await.colour,
+        TriageColour::Green,
         "unsettled"
     );
     assert_eq!(
-        verdict_for_scripted(0.3).await.verdict,
-        Verdict::Green,
+        verdict_for_scripted(0.3).await.colour,
+        TriageColour::Green,
         "no"
     );
 }
@@ -313,7 +318,7 @@ async fn the_noul_thresholds_and_colours_are_config() {
     let rig = Rig::new().await;
     let mut config = rig.config();
     config.noul_yes = 0.9;
-    config.nouls[0].colour_unsettled = Verdict::Yellow;
+    config.nouls[0].colour_unsettled = TriageColour::Yellow;
     rig.fake.respond_with(|name, q| {
         if name == "scripted_input__w03" {
             Some(noul(0.8))
@@ -322,7 +327,7 @@ async fn the_noul_thresholds_and_colours_are_config() {
         }
     });
     let t = triage(&engine_with(config), &green_input()).await;
-    assert_eq!(t.verdict, Verdict::Yellow);
+    assert_eq!(t.colour, TriageColour::Yellow);
     assert!(has(&t, "jev_scripted_input_unsettled"), "{t:?}");
 }
 
@@ -344,12 +349,12 @@ async fn two_score_distributions_with_the_same_mean_route_differently() {
     let split = verdict_for_effort([0.5, 0.0, 0.5]).await;
     let middle = verdict_for_effort([0.0, 1.0, 0.0]).await;
     assert_eq!(
-        split.verdict,
-        Verdict::Yellow,
+        split.colour,
+        TriageColour::Yellow,
         "half the mass on `no effort`"
     );
     assert!(has(&split, "jev_visible_effort_no_visible_effort"));
-    assert_eq!(middle.verdict, Verdict::Green);
+    assert_eq!(middle.colour, TriageColour::Green);
 }
 
 #[tokio::test]
@@ -359,13 +364,19 @@ async fn jev_escalates_heuristic_but_never_downgrades_it() {
     let mut input = green_input();
     input.flags.offline_buffered_windows = 1;
     let t = triage(&rig.engine(), &input).await;
-    assert_eq!((t.verdict, t.engine_id.as_str()), (Verdict::Yellow, "jev"));
+    assert_eq!(
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Yellow, "jev")
+    );
     assert!(has(&t, "offline_buffered"), "Heuristic reasons are kept");
     assert_eq!(rig.fake.seen().len(), 1, "Jev was asked");
 
     // Heuristic Green, Jev Yellow.
     let t = verdict_for_scripted(0.95).await;
-    assert_eq!((t.verdict, t.engine_id.as_str()), (Verdict::Yellow, "jev"));
+    assert_eq!(
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Yellow, "jev")
+    );
 }
 
 #[tokio::test]
@@ -377,16 +388,16 @@ async fn jev_is_not_called_when_heuristic_or_a_deterministic_check_is_red() {
     late.flags.late_anchor_windows = 5; // 25% of realtime windows: Red
     let t = triage(&engine, &late).await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Red, "heuristic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Red, "heuristic")
     );
 
     let mut broken = green_input();
     broken.verification.failure = Some("tip_mismatch".into());
     let t = triage(&engine, &broken).await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Red, "deterministic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Red, "deterministic")
     );
 
     assert!(rig.fake.seen().is_empty(), "no Jev request at all");
@@ -399,7 +410,7 @@ async fn jev_cannot_upgrade_a_deterministic_red_even_through_the_engine_itself()
     broken.verification.failure = Some("rows_mismatch".into());
     // Called directly (bypassing `decide`), the engine still stays Red.
     let t = rig.engine().triage(&broken).await.unwrap();
-    assert_eq!(t.verdict, Verdict::Red);
+    assert_eq!(t.colour, TriageColour::Red);
     assert!(rig.fake.seen().is_empty());
 }
 
@@ -407,7 +418,7 @@ async fn jev_cannot_upgrade_a_deterministic_red_even_through_the_engine_itself()
 async fn the_router_never_bans_even_when_every_answer_is_alarming() {
     let rig = Rig::new().await;
     let mut config = rig.config();
-    config.nouls[0].colour_yes = Verdict::Red;
+    config.nouls[0].colour_yes = TriageColour::Red;
     rig.fake.respond_with(|name, q| match q["type"].as_str() {
         Some("noul") if name.contains("_fits__") => Some(noul(0.0)),
         Some("noul") => Some(noul(1.0)),
@@ -415,10 +426,10 @@ async fn the_router_never_bans_even_when_every_answer_is_alarming() {
     });
     let t = triage(&engine_with(config), &green_input()).await;
     // Red is an anomaly pin for Fraud Squad, the worst an engine can say.
-    assert_eq!(t.verdict, Verdict::Red);
+    assert_eq!(t.colour, TriageColour::Red);
     assert!(matches!(
-        t.verdict,
-        Verdict::Green | Verdict::Yellow | Verdict::Red
+        t.colour,
+        TriageColour::Green | TriageColour::Yellow | TriageColour::Red
     ));
     assert!(t.reasons.iter().all(|r| !r.contains("ban")));
 }
@@ -437,7 +448,7 @@ async fn frames_go_only_with_submitted_or_flagged_bundles_with_the_danger_zone_h
     for review in [ReviewContext::Submitted, ReviewContext::Flagged] {
         let rig = Rig::new().await;
         let t = triage(&rig.engine(), &with_frames(review, &[NORMAL, LARGE])).await;
-        assert_eq!(t.verdict, Verdict::Green, "{t:?}");
+        assert_eq!(t.colour, TriageColour::Green, "{t:?}");
         let seen = rig.fake.seen();
         let with_assets: Vec<_> = seen
             .iter()
@@ -503,7 +514,7 @@ async fn frame_answers_are_reviewer_hints_that_never_change_the_colour() {
         &with_frames(ReviewContext::Submitted, &[NORMAL]),
     )
     .await;
-    assert_eq!(t.verdict, Verdict::Green);
+    assert_eq!(t.colour, TriageColour::Green);
     assert!(has(&t, "jev_frame_hint_no_software_work"), "{t:?}");
 }
 
@@ -516,7 +527,7 @@ async fn frames_under_280_px_are_skipped_and_an_all_skipped_bundle_is_at_least_y
         &with_frames(ReviewContext::Submitted, &[TINY, NORMAL]),
     )
     .await;
-    assert_eq!(t.verdict, Verdict::Green, "{t:?}");
+    assert_eq!(t.colour, TriageColour::Green, "{t:?}");
     assert!(has(&t, "frame_too_small_skipped"));
     assert!(!has(&t, "frame_skip_share"));
     let frame_reqs: Vec<_> = rig
@@ -534,7 +545,7 @@ async fn frames_under_280_px_are_skipped_and_an_all_skipped_bundle_is_at_least_y
         &with_frames(ReviewContext::Submitted, &[TINY, TINY]),
     )
     .await;
-    assert_eq!(t.verdict, Verdict::Yellow, "{t:?}");
+    assert_eq!(t.colour, TriageColour::Yellow, "{t:?}");
     assert!(has(&t, "frame_too_small_skipped") && has(&t, "frame_skip_share"));
     assert!(
         rig.fake
@@ -552,7 +563,7 @@ async fn frames_under_280_px_are_skipped_and_an_all_skipped_bundle_is_at_least_y
         &with_frames(ReviewContext::Submitted, &[TINY, NORMAL]),
     )
     .await;
-    assert_eq!(t.verdict, Verdict::Yellow);
+    assert_eq!(t.colour, TriageColour::Yellow);
 }
 
 #[tokio::test]
@@ -565,8 +576,8 @@ async fn the_all_skipped_guard_holds_even_when_jev_falls_back() {
     )
     .await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Yellow, "heuristic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Yellow, "heuristic")
     );
     assert!(has(&t, "frame_skip_share") && has(&t, "jev_fallback_error"));
 }
@@ -581,8 +592,8 @@ async fn an_error_reply_falls_back_to_heuristic_and_is_recorded() {
     input.flags.clock_skew = true; // Heuristic Yellow
     let t = triage(&rig.engine(), &input).await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Yellow, "heuristic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Yellow, "heuristic")
     );
     assert!(
         has(&t, "jev_fallback_error") && has(&t, "clock_skew"),
@@ -603,8 +614,8 @@ async fn a_reply_missing_an_answer_is_an_error_never_a_no() {
     });
     let t = triage(&rig.engine(), &green_input()).await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Green, "heuristic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Green, "heuristic")
     );
     assert!(has(&t, "jev_fallback_error"));
 }
@@ -632,8 +643,8 @@ async fn a_timeout_falls_back_to_heuristic_and_is_recorded() {
     config.timeout_ms = 200;
     let t = triage(&engine_with(config), &green_input()).await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Green, "heuristic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Green, "heuristic")
     );
     assert!(has(&t, "jev_fallback_timeout"), "{t:?}");
 }
@@ -646,8 +657,8 @@ async fn the_spend_limit_falls_back_before_any_request_is_sent() {
     let engine = engine_with(config);
     let t = triage(&engine, &green_input()).await;
     assert_eq!(
-        (t.verdict, t.engine_id.as_str()),
-        (Verdict::Green, "heuristic")
+        (t.colour, t.engine_id.as_str()),
+        (TriageColour::Green, "heuristic")
     );
     assert!(has(&t, "jev_fallback_spend_limit"));
     assert!(rig.fake.seen().is_empty(), "nothing is sent over the limit");

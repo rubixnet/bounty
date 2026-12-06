@@ -1,0 +1,7 @@
+{"major":1,"ts":1796274222320,"kind":"session_start","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","cwd":"<REPO>"}
+{"major":1,"ts":1796274222329,"kind":"prompt","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","message_id":"msg_23a4974f7001eeE67C0Vcpjlra","cwd":"<REPO>","model_id":"hy4-flash-free","provider_id":"opencode","prompt":"\"Reply with the phrase TRACTION-CANARY-two-turns-1 and do nothing else.\""}
+{"major":1,"ts":1796274226294,"kind":"turn_end","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","cwd":"<REPO>"}
+{"major":1,"ts":1796274227835,"kind":"prompt","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","message_id":"msg_23a498a7a001Du74bHXftkH7a5","cwd":"<REPO>","model_id":"hy4-flash-free","provider_id":"opencode","prompt":"\"Run the shell command `ls` and reply with the phrase TRACTION-CANARY-two-turns-2.\""}
+{"major":1,"ts":1796274230198,"kind":"tool_pre","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","call_id":"chatcmpl-tool-b7bfed8a82acf8c5","tool":"bash","cwd":"<REPO>"}
+{"major":1,"ts":1796274230248,"kind":"tool_post","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","call_id":"chatcmpl-tool-b7bfed8a82acf8c5","tool":"bash","exit_code":0,"cwd":"<REPO>"}
+{"major":1,"ts":1796274232541,"kind":"turn_end","session_id":"ses_dc5b68b12ffeL1fUizJwg58cb2","cwd":"<REPO>"}

@@ -56,6 +56,19 @@ const MAX_HISTORY: usize = 64;
 /// Sessions are swept for expired state every this many events.
 const SWEEP_EVERY: u32 = 256;
 
+/// A session whose turn was open when a Device Pause began: its Agent
+/// Compute timer must end at the pause timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTurn {
+    pub harness_id: HarnessId,
+    pub session_id: String,
+    pub project_id: Option<String>,
+    pub network_class: NetworkClass,
+    /// How the session's events reach the daemon (the source of its latest
+    /// event), so the closing event looks like one of its own.
+    pub source: AttributionSource,
+}
+
 /// Who a claimed mutation belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
@@ -92,6 +105,8 @@ impl Window {
 #[derive(Debug)]
 struct SessionWindows {
     network_class: NetworkClass,
+    /// The source of the session's latest event.
+    source: AttributionSource,
     project: Option<String>,
     /// A hook-reported turn is open (`PROMPT_SUBMIT`, no turn end yet).
     turn_open: bool,
@@ -157,6 +172,7 @@ impl Attribution {
             .entry((harness, session_id.clone()))
             .or_insert_with(|| SessionWindows {
                 network_class: event.network_class,
+                source: event.attribution_source,
                 project: event.project_id.clone(),
                 turn_open: false,
                 log_tailed: false,
@@ -166,8 +182,15 @@ impl Attribution {
                 last_ms: ts,
                 asked_ms: None,
             });
-        state.network_class = event.network_class;
+        // A session that showed a local model stays local: only the prompt
+        // (OpenCode) or the session start (Codex) may carry the provider.
+        if event.network_class == NetworkClass::LocalModel
+            || state.network_class != NetworkClass::LocalModel
+        {
+            state.network_class = event.network_class;
+        }
         state.last_ms = state.last_ms.max(ts);
+        state.source = event.attribution_source;
         if state.project != event.project_id {
             state.move_to(event.project_id.clone(), ts);
         }
@@ -182,10 +205,7 @@ impl Attribution {
                 if log && event.event_type == EventType::TurnEnd {
                     state.has_boundaries = true;
                 }
-                state.turn_open = false;
-                state.asked_ms = None;
-                state.close(Kind::Hook, ts);
-                state.close(Kind::LogTurn, ts);
+                state.end_turn(ts);
             }
             EventType::ToolPre if hook => {
                 state.asked_ms = None;
@@ -229,6 +249,33 @@ impl Attribution {
             self.since_sweep = 0;
             self.sweep(now_ms);
         }
+    }
+
+    /// A Device Pause began at `ts`: closes every open window exactly as a
+    /// `STOP_FAILURE` does ([`SessionWindows::end_turn`]) and forgets every
+    /// trailing mark, so no edit after Resume is claimed by a window that
+    /// began before the pause. Returns the sessions whose turn was open
+    /// (their Agent Compute timers must end at `ts` too), lowest session
+    /// key first.
+    pub fn pause_all(&mut self, ts: u64) -> Vec<OpenTurn> {
+        let mut open = Vec::new();
+        for ((harness_id, session_id), state) in &mut self.sessions {
+            if state.turn_open || state.has_open(Kind::LogTurn) {
+                open.push(OpenTurn {
+                    harness_id: *harness_id,
+                    session_id: session_id.clone(),
+                    project_id: state.project.clone(),
+                    network_class: state.network_class,
+                    source: state.source,
+                });
+            }
+            state.end_turn(ts);
+            state.marks.clear();
+        }
+        open.sort_by(|a, b| {
+            (a.harness_id.as_str(), &a.session_id).cmp(&(b.harness_id.as_str(), &b.session_id))
+        });
+        open
     }
 
     /// The session whose window on a Project accepted by `on_project`
@@ -299,6 +346,15 @@ impl Attribution {
 }
 
 impl SessionWindows {
+    /// The turn ended (`TURN_END`, `STOP_FAILURE`, `SESSION_END`, or a
+    /// Device Pause): every open window closes at `ts`.
+    fn end_turn(&mut self, ts: u64) {
+        self.turn_open = false;
+        self.asked_ms = None;
+        self.close(Kind::Hook, ts);
+        self.close(Kind::LogTurn, ts);
+    }
+
     fn open(&mut self, kind: Kind, ts: u64) {
         self.windows.push_back(Window {
             kind,
@@ -355,4 +411,80 @@ impl SessionWindows {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use traction_core::{AttributionSource, EventType, MetricsOnly, SCHEMA_VERSION};
+
+    use super::*;
+
+    const S: &str = "s";
+
+    fn event(event_type: EventType, source: AttributionSource, ts: u64) -> TractionEvent {
+        TractionEvent {
+            schema_version: SCHEMA_VERSION,
+            event_id: String::new(),
+            timestamp_ms: ts,
+            harness_id: Some(HarnessId::ClaudeCode),
+            session_id: Some(S.to_owned()),
+            parent_orchestrator_id: None,
+            event_type,
+            end_reason: None,
+            cwd: None,
+            project_id: Some("p".to_owned()),
+            model_id: None,
+            network_class: NetworkClass::CloudApi,
+            attribution_source: source,
+            metrics_only: MetricsOnly::default(),
+        }
+    }
+
+    fn windows() -> Attribution {
+        Attribution::new(&WatcherSettings::default())
+    }
+
+    fn claimed(windows: &Attribution, ts: u64) -> bool {
+        windows.claim(ts, |p| p == "p").is_some()
+    }
+
+    #[test]
+    fn a_device_pause_closes_an_open_hook_window_and_reports_its_open_turn() {
+        let mut w = windows();
+        let hook = AttributionSource::HarnessHook;
+        w.observe(&event(EventType::PromptSubmit, hook, 1_000), 1_000);
+        w.observe(&event(EventType::ToolPre, hook, 1_100), 1_100);
+        assert!(claimed(&w, 1_500));
+        let open = w.pause_all(2_000);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].session_id, S);
+        assert_eq!(open[0].source, hook);
+        assert_eq!(open[0].project_id.as_deref(), Some("p"));
+        assert!(claimed(&w, 1_500), "a mutation before the pause still is");
+        let past_grace = 2_000 + millis(WINDOW_CLOSE_GRACE) + 1;
+        assert!(!claimed(&w, past_grace));
+        // A tool call after Resume without a new prompt opens nothing.
+        w.observe(&event(EventType::ToolPre, hook, 100_000), 100_000);
+        assert!(!claimed(&w, 100_500));
+        assert!(w.pause_all(200_000).is_empty(), "no turn is open any more");
+    }
+
+    #[test]
+    fn a_device_pause_closes_a_log_turn_and_forgets_trailing_marks() {
+        let mut w = windows();
+        let log = AttributionSource::HarnessLog;
+        w.observe(&event(EventType::PromptSubmit, log, 1_000), 1_000);
+        let open = w.pause_all(2_000);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].source, log);
+        assert!(!claimed(&w, 2_000 + millis(WINDOW_CLOSE_GRACE) + 1));
+
+        // A log-tailed session that never reported a turn boundary claims
+        // through its trailing mark; the pause forgets it.
+        let mut w = windows();
+        w.observe(&event(EventType::ToolPost, log, 1_000), 1_000);
+        assert!(claimed(&w, 1_500));
+        assert!(w.pause_all(2_000).is_empty());
+        assert!(!claimed(&w, 2_500));
+    }
 }

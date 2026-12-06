@@ -37,10 +37,12 @@ pub struct LinkRequest {
     pub user_token: String,
 }
 
+fn raw_client(state: &AppState) -> Result<Arc<GithubClient>, GithubError> {
+    GithubClient::from_config(&state.config.github, |name| std::env::var(name).ok()).map(Arc::new)
+}
+
 fn client(state: &AppState) -> Result<Arc<GithubClient>, ApiError> {
-    GithubClient::from_config(&state.config.github, |name| std::env::var(name).ok())
-        .map(Arc::new)
-        .map_err(map_error)
+    raw_client(state).map_err(map_error)
 }
 
 fn map_error(error: GithubError) -> ApiError {
@@ -129,6 +131,147 @@ async fn store_commits(
     Ok(commits.len())
 }
 
+/// Stores what GitHub said about the repo's visibility, and when. A private
+/// answer also flags the user's already-submitted bundles of the Project (and
+/// its aliases) `repo_visibility_changed`: a reviewer flag only, the Triage
+/// colour, reasons and acceptance are never touched (ADR 0002).
+async fn store_visibility(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+    private: bool,
+) -> Result<(), sqlx::Error> {
+    let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
+    sqlx::query(
+        "UPDATE linked_repos SET repo_private = $3, checked_at_ms = $4
+         WHERE user_id = $1 AND project_id = $2",
+    )
+    .bind(user_id)
+    .bind(project_id)
+    .bind(private)
+    .bind(now_ms)
+    .execute(&state.pool)
+    .await?;
+    if private {
+        let aliases = crate::aliases::load(&state.pool, user_id).await?;
+        let target = aliases.resolve(project_id);
+        let mut group = aliases.members_of(&target);
+        group.push(target);
+        group.push(project_id.to_owned());
+        let stamped: Vec<String> = sqlx::query_scalar(
+            "UPDATE bundles SET repo_visibility_changed_at_ms = $3
+             WHERE user_id = $1 AND project_id = ANY($2) AND status = 'submitted'
+               AND repo_visibility_changed_at_ms IS NULL
+             RETURNING id",
+        )
+        .bind(user_id)
+        .bind(&group)
+        .bind(now_ms)
+        .fetch_all(&state.pool)
+        .await?;
+        // The reviewer flag is embedded in the audit report.
+        sqlx::query(
+            "UPDATE submission_audits
+             SET flags = jsonb_set(flags, '{repo_visibility_changed}', 'true')
+             WHERE bundle_id = ANY($1)",
+        )
+        .bind(&stamped)
+        .execute(&state.pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Submission Eligibility at upload start (ADR 0002): the Project (or the
+/// Project it is merged into, or one merged into it) must have a Linked Repo
+/// that is public. Refuses with a value-free `422` code (`not_linked`,
+/// `repo_not_public`). A stored check older than `[github] check_staleness_sec`
+/// is redone live with the installation token and stored; if that live check
+/// fails, the start fails closed (never passes silently).
+pub async fn ensure_submittable(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+) -> Result<(), ApiError> {
+    check_eligibility(state, user_id, project_id, false, map_error).await
+}
+
+/// Submission Eligibility at `complete`: always asks GitHub (the stored check
+/// is never trusted here), stores the answer, and refuses `repo_not_public`
+/// when private. A failed check is `github_unavailable` with `Retry-After`
+/// (never a silent pass, and the caller keeps the bundle `pending`).
+pub async fn ensure_submittable_live(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+) -> Result<(), ApiError> {
+    check_eligibility(state, user_id, project_id, true, retryable_unavailable).await
+}
+
+/// How long a client is told to wait after a failed live check that carries
+/// no hint of its own.
+const UNAVAILABLE_RETRY_SEC: u64 = 30;
+
+fn retryable_unavailable(error: GithubError) -> ApiError {
+    let retry_after = match error {
+        GithubError::RateLimited { retry_after_sec } => retry_after_sec.max(1),
+        _ => UNAVAILABLE_RETRY_SEC,
+    };
+    ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "github_unavailable",
+        retry_after_sec: Some(retry_after),
+    }
+}
+
+async fn check_eligibility(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+    always_live: bool,
+    on_error: fn(GithubError) -> ApiError,
+) -> Result<(), ApiError> {
+    let aliases = crate::aliases::load(&state.pool, user_id).await?;
+    let target = aliases.resolve(project_id);
+    let mut group = aliases.members_of(&target);
+    group.push(target);
+    group.push(project_id.to_owned());
+    let row: Option<(String, String, i64, bool, i64)> = sqlx::query_as(
+        "SELECT project_id, full_name, installation_id, repo_private, checked_at_ms
+         FROM linked_repos
+         WHERE user_id = $1 AND project_id = ANY($2)
+         ORDER BY (project_id = $3) DESC, linked_at_ms DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(&group)
+    .bind(project_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((linked_project, full_name, installation, mut private, checked_at)) = row else {
+        return Err(ApiError::unprocessable("not_linked"));
+    };
+    let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
+    let bound_ms = i64::try_from(state.config.github.check_staleness_sec)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    if always_live || (!private && now_ms.saturating_sub(checked_at) > bound_ms) {
+        let client = raw_client(state).map_err(on_error)?;
+        let now_sec = state.now_ms() / 1000;
+        private = tokio::task::spawn_blocking(move || {
+            let token = client.installation_token(installation, now_sec)?;
+            Ok(client.repo_access(&token, &full_name, now_sec)?.private)
+        })
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
+        .map_err(on_error)?;
+        store_visibility(state, user_id, &linked_project, private).await?;
+    }
+    if private {
+        return Err(ApiError::unprocessable("repo_not_public"));
+    }
+    Ok(())
+}
+
 /// Fetches and stores the commits of a linked Project.
 async fn fetch_linked(
     state: &AppState,
@@ -155,11 +298,18 @@ async fn fetch_linked(
     let since = last_fetch.map(|t| t - REFETCH_OVERLAP_MS);
     let now_sec = state.now_ms() / 1000;
     let repo = full_name.clone();
-    let commits = blocking(move || {
+    // Visibility first, so a rate-limited commit fetch still refreshes it.
+    let (private, commits) = blocking(move || {
         let token = client.installation_token(installation, now_sec)?;
-        client.fetch_commits(&token, &repo, since, now_sec)
+        let access = client.repo_access(&token, &repo, now_sec)?;
+        Ok((
+            access.private,
+            client.fetch_commits(&token, &repo, since, now_sec),
+        ))
     })
     .await?;
+    store_visibility(state, user_id, project_id, private).await?;
+    let commits = commits.map_err(map_error)?;
     Ok(store_commits(state, user_id, project_id, &login, &commits).await?)
 }
 
@@ -227,11 +377,12 @@ pub async fn link(
     .await?;
     sqlx::query(
         "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
-                                   installation_id, linked_at_ms)
-         VALUES ($1, $2, $3, $4, $5, $6)
+                                   installation_id, linked_at_ms, repo_private, checked_at_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $6)
          ON CONFLICT (user_id, project_id) DO UPDATE SET
              github_repo_id = EXCLUDED.github_repo_id, full_name = EXCLUDED.full_name,
-             installation_id = EXCLUDED.installation_id, last_fetch_ms = NULL",
+             installation_id = EXCLUDED.installation_id, last_fetch_ms = NULL,
+             repo_private = EXCLUDED.repo_private, checked_at_ms = EXCLUDED.checked_at_ms",
     )
     .bind(&caller.user_id)
     .bind(&request.project_id)
@@ -239,6 +390,7 @@ pub async fn link(
     .bind(&access.full_name)
     .bind(installation)
     .bind(now_ms)
+    .bind(access.private)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE projects SET linked_repo = $3 WHERE user_id = $1 AND project_id = $2")

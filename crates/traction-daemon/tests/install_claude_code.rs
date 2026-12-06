@@ -10,6 +10,9 @@
 //! to a scratch `HKCU` key (the test-only `--windows-env-key`) that is
 //! deleted afterwards, with its `HKCU\Software\TractionTest` parent once empty.
 
+#[path = "common/exec.rs"]
+mod exec;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -187,6 +190,8 @@ fn fake_program(dir: &Path, name: &str, output: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // The installer runs it; never while a fork still holds it open.
+        exec::settle(&path, &[]);
         path
     }
     #[cfg(windows)]

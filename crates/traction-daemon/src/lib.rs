@@ -7,13 +7,16 @@
 mod attribution;
 mod audit;
 mod bus;
+mod capture;
 mod claude_code;
 mod clock;
+mod codex;
 mod commits;
 mod config;
 mod content_metrics;
 mod coverage;
 mod daemon;
+mod device_pause;
 mod event_id;
 mod exclusions;
 mod finalizer;
@@ -24,12 +27,15 @@ mod install;
 mod lock;
 mod log;
 mod login;
+mod opencode;
 #[cfg(windows)]
 mod owner_only;
 mod paths;
 mod pause;
+mod pause_client;
 mod presence;
 mod provenance;
+mod review;
 mod router;
 mod secret;
 mod signing_key;
@@ -39,13 +45,69 @@ mod storage;
 mod submit;
 mod symbol_index;
 mod sync;
+mod tail;
 mod token;
 mod watcher;
 mod writer;
 
 #[doc(hidden)]
-pub use audit::{ExportError, Outcome, export_bundle, run_export, run_verify};
-pub use bus::{EVENT_PATH, MAX_BODY_BYTES, PROJECT_PATH};
+pub use audit::{
+    Container, ExportError, ExportSummary, Outcome, export_bundle, export_bundle_bytes,
+    queue_redaction, redact_frames, run_export, run_verify,
+};
+pub use bus::{EVENT_PATH, MAX_BODY_BYTES, PAUSE_PATH, PROJECT_PATH, RESUME_PATH};
+#[doc(hidden)]
+pub use capture::child::{
+    ChildArgs, ChildReport, dhash_hex, run as run_capture_frame, store as store_frame,
+};
+#[doc(hidden)]
+pub use capture::engine::{Attempt, Engine, Readings};
+#[doc(hidden)]
+pub use capture::grab::Bgra;
+#[doc(hidden)]
+pub use capture::grab::Focus;
+#[doc(hidden)]
+pub use capture::grab::focus as current_focus;
+#[doc(hidden)]
+pub use capture::grab::snapshot as current_focus_snapshot;
+#[doc(hidden)]
+pub use capture::grab::{main_display, permission_granted as screen_capture_granted};
+#[doc(hidden)]
+pub use capture::nonce::{CAPTURE_NONCE_FILE, StoredNonce, store as store_capture_nonce};
+#[doc(hidden)]
+pub use capture::permission::{
+    Status as VisualProofStatus, Unsupported, compose as compose_status,
+};
+#[doc(hidden)]
+pub use capture::policy::{
+    Activity, Decision, DenyReason, FocusSnapshot, PRIVATE_WINDOW_PATTERNS, TitleRead, decide,
+    title_has_env_file, title_is_private_window,
+};
+#[doc(hidden)]
+pub use capture::retention::{
+    PENDING_DIR, PINS_FILE, PendingSubmission, pin as pin_project, pinned as pinned_projects,
+    run_vault, unpin as unpin_project,
+};
+#[doc(hidden)]
+pub use capture::runner::run_child as run_capture_child;
+#[doc(hidden)]
+pub use capture::schedule::{Schedule, Slot};
+pub use capture::scheduler::CaptureSettings;
+#[doc(hidden)]
+pub use capture::settings::run as run_visual_proof;
+pub use capture::settings::{
+    VISUAL_PROOF_FILE, disable as disable_visual_proof, enable as enable_visual_proof,
+};
+#[doc(hidden)]
+pub use capture::triggers::{EventTriggers, RateFloor, read_activity};
+pub use capture::vault::{VAULT_DIR, VAULT_KEY_FILE};
+#[doc(hidden)]
+pub use capture::vault::{VaultKey, frame_path, read_frame, write_frame};
+pub use capture::{
+    CAPTURE_ACTIVE_WINDOW, CAPTURE_CHILD_TIMEOUT, CAPTURE_MIN_GAP, CAPTURE_NONCE_MAX_AGE,
+    DEFAULT_VAULT_MAX_BYTES, DEFAULT_WEBP_QUALITY, DHASH_SKIP_DISTANCE, RETENTION_INTERVAL,
+    TRIGGER_FRESHNESS, VAULT_RETENTION,
+};
 pub use claude_code::config_dir::{CLAUDE_CONFIG_DIR_ENV, claude_config_dir};
 pub use claude_code::hook::{HOOK_PATH as CLAUDE_CODE_HOOK_PATH, MAX_HOOK_BODY_BYTES};
 pub use claude_code::pause::{Command as PauseCommand, PauseAction, RESUME_TRACK, STOP_TRACK};
@@ -59,20 +121,31 @@ pub use config::{
 #[cfg(unix)]
 pub use config::{DATA_DIR_SOCKET_FILE, RUNTIME_SOCKET_FILE, default_socket_path};
 pub use daemon::{DaemonHandle, ShutdownError, StartError, start};
+pub use device_pause::DevicePauseStatus;
 pub use exclusions::{DEPENDENCY_FOLDERS, PROJECT_MARKER_EXTENSION, PROJECT_MARKERS};
 pub use finalizer::FinalizerSettings;
 #[doc(hidden)]
 pub use finalizer::finalize_settled;
+pub use install::autostart::{AutostartInstall, AutostartReport};
 pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
+pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};
 pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
 pub use lock::LOCK_FILE;
-#[doc(hidden)]
 pub use login::{LoginOptions, login, run_login};
+pub use opencode::plugin::{MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH as OPENCODE_PLUGIN_PATH};
+#[doc(hidden)]
+pub use pause_client::{PauseCommand as PauseCliCommand, UNREACHABLE_EXIT, run_pause};
 pub use presence::{DEFAULT_SUBSLOT, PresenceSettings};
+pub use review::{
+    COOKIE_NAME as REVIEW_COOKIE_NAME, REVIEW_CODE_PATH, REVIEW_CODE_TTL, REVIEW_SESSION_TTL,
+    ReviewSettings, SUBMIT_PATH,
+};
 pub use router::RESOLUTION_TTL;
 pub use secret::DEVICE_SECRET_FILE;
 pub use signing_key::{SIGNING_KEY_FILE, SIGNING_PUB_FILE};
 pub use storage::{DB_FILE, PROJECT_EVENT_VIEW};
+#[doc(hidden)]
+pub use storage::{FrameRecordWrite, record_frame};
 #[doc(hidden)]
 pub use storage::{VerifyDatabaseError, verify_database, verify_database_with};
 pub use submit::{run_submit, submit_project};

@@ -14,12 +14,18 @@
 pub mod aliases;
 pub mod anchors;
 pub mod app;
+pub mod audit;
 pub mod auth;
 pub mod blob;
+pub mod capture_nonce;
 pub mod config;
 pub mod decision;
 pub mod error;
+pub mod export;
 pub mod fanout;
+pub mod flamegraph;
+pub mod frame_schedule;
+pub mod frame_static;
 pub mod github;
 pub mod github_api;
 pub mod heuristic;
@@ -31,10 +37,13 @@ pub mod pairing;
 pub mod partition;
 pub mod provenance;
 pub mod rate_limit;
+pub mod review;
+pub mod review_api;
 pub mod store;
 pub mod submission;
 pub mod token;
 pub mod transcode;
+pub mod verdict;
 pub mod views;
 
 use std::collections::HashSet;
@@ -127,6 +136,14 @@ pub fn build_state_with_engine(
         }),
         other => return Err(format!("unknown auth provider `{other}`")),
     };
+    let unified_projects_db = if config.export.unified_projects_db.enabled {
+        Some(Arc::new(export::UnifiedProjectsDbExporter::from_config(
+            &config.export.unified_projects_db,
+            |name| std::env::var(name).ok(),
+        )?))
+    } else {
+        None
+    };
     let limiter = RateLimiter::new(
         config.anchor_policy.rate_limit_burst,
         config.anchor_policy.rate_limit_refill_ms,
@@ -137,6 +154,7 @@ pub fn build_state_with_engine(
         auth,
         blobs,
         engine,
+        unified_projects_db,
         fanout: Arc::new(BroadcastFanout::new(64)),
         limiter,
         clock,

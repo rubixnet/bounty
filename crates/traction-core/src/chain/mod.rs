@@ -7,8 +7,10 @@
 //! every signature input starts with its own tag, so no byte string is valid
 //! in two domains.
 
+pub mod archive;
 mod bundle;
 mod error;
+mod frames;
 mod hex;
 mod keys;
 mod manifest;
@@ -16,12 +18,22 @@ mod rows;
 mod types;
 mod verify;
 
+pub use archive::{
+    ARCHIVE_DECOMPRESSION_FACTOR, ARCHIVE_MAX_ENTRIES, ArchiveLimits, FrameFiles, MAX_BUNDLE_BYTES,
+    write_archive,
+};
 pub use bundle::{
-    AuditBundle, BUNDLE_SCHEMA, BundleBuildError, BundleChain, BundleError, BundleInput,
-    BundlePolicy, DeviceRowsSection, Manifest, ManifestBody, ManifestTip, ProjectRowsSection,
-    build_bundle, verify_bundle,
+    AuditBundle, BUNDLE_SCHEMA, BUNDLE_SCHEMA_V1, BundleBuildError, BundleChain, BundleContainer,
+    BundleError, BundleInput, BundlePolicy, BundleReport, DeviceRowsSection, FrameEntry,
+    FrameSummary, Manifest, ManifestBody, ManifestTip, OpenedBundle, ProjectRowsSection,
+    RedactionReason, VAULT_RETENTION_MS, build_bundle, frames_digest, open_bundle, verify_bundle,
+    verify_opened,
 };
 pub use error::{ChainError, PayloadPart, SealError};
+pub use frames::{
+    FRAME_SALT_LEN, FrameRecord, FrameRecordError, FrameTrigger, TAG_FRAME, frame_digest,
+    frame_hash, frame_hash_hex, frame_id, parse_frame_id,
+};
 pub use keys::{DeviceSigningKey, VerifyingKeyHex};
 pub use manifest::{manifest_digest, sign_manifest, verify_manifest};
 pub use rows::{ProjectWindowRows, RowScope, RowSet, RowsError};
@@ -53,7 +65,7 @@ pub const TAG_SIG_LINK: &[u8] = b"traction/v1/sig/link\0";
 pub const TAG_MANIFEST: &[u8] = b"traction/v1/manifest\0";
 /// Domain tag: what a manifest signature covers (the manifest digest).
 pub const TAG_SIG_MANIFEST: &[u8] = b"traction/v1/sig/manifest\0";
-/// Domain tag reserved for the snapshot-frame digest (Step 3b).
+/// Domain tag: one window's sorted Frame Records (the `frame_digest`).
 pub const TAG_FRAMES: &[u8] = b"traction/v1/frames\0";
 
 /// `SHA-256(tag || bytes)`.

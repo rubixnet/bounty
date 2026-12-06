@@ -120,9 +120,11 @@ pub async fn delete_me(
     }
     let mut tx = state.pool.begin().await?;
     for statement in [
+        "DELETE FROM submission_audits WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
         "DELETE FROM triage_decisions WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
         "DELETE FROM bundles WHERE user_id = $1",
         "DELETE FROM anchors WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",
+        "DELETE FROM capture_nonces WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",
         "DELETE FROM work_buckets WHERE user_id = $1",
         "DELETE FROM activity_rollups WHERE user_id = $1",
         "DELETE FROM timeline_marks WHERE user_id = $1",
@@ -240,6 +242,9 @@ struct BucketDetail {
     struggle_credit_sec: i64,
     late_anchor: bool,
     offline_buffered: bool,
+    axis_friction: i64,
+    file_mutations: Option<i64>,
+    agent_cloud_sec: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -253,6 +258,8 @@ struct RollupDetail {
     share_ai_desktop: i64,
     share_other: i64,
     switch_rate_milli: i64,
+    mean_cadence_entropy_milli: Option<i64>,
+    injected_ratio_milli: Option<i64>,
     telemetry_tier: String,
 }
 
@@ -301,17 +308,32 @@ pub async fn project_timeline(
     if !caller.sees_private_of(&user_id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"));
     }
-    if range.from_ms >= range.to_ms || range.to_ms - range.from_ms > MAX_TIMELINE_SPAN_MS {
+    timeline_json(&state, &user_id, &project_id, range.from_ms, range.to_ms)
+        .await
+        .map(Json)
+}
+
+/// One Project's per-minute timeline over `[from_ms, to_ms)`: the body of
+/// the timeline endpoint, shared with the reviewer API (the caller has
+/// already been authorized).
+pub async fn timeline_json(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+    from_ms: u64,
+    to_ms: u64,
+) -> Result<Value, ApiError> {
+    if from_ms >= to_ms || to_ms - from_ms > MAX_TIMELINE_SPAN_MS {
         return Err(ApiError::unprocessable("bad_range"));
     }
     let (from, to) = (
-        i64::try_from(range.from_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
-        i64::try_from(range.to_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
+        i64::try_from(from_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
+        i64::try_from(to_ms).map_err(|_| ApiError::unprocessable("bad_range"))?,
     );
     let from = minute_of(from);
     // The Project and every Project merged into it (alias-only merge).
-    let aliases = crate::aliases::load(&state.pool, &user_id).await?;
-    let project_id = aliases.resolve(&project_id);
+    let aliases = crate::aliases::load(&state.pool, user_id).await?;
+    let project_id = aliases.resolve(project_id);
     let members = aliases.members_of(&project_id);
 
     // Merge over every Project of the user: the cap is per user and minute.
@@ -321,7 +343,7 @@ pub async fn project_timeline(
          FROM work_buckets
          WHERE user_id = $1 AND minute_start_ms >= $2 AND minute_start_ms < $3",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(from)
     .bind(to)
     .fetch_all(&state.pool)
@@ -332,12 +354,13 @@ pub async fn project_timeline(
         "SELECT project_id, device_id, minute_start_ms, agent_compute_sec, idle_autonomous_sec,
                 human_active_sec, permission_wait_ms, commits_human, commits_agent,
                 injected_hid_detected, auto_approver_suspected, telemetry_tier, tier_limited,
-                verified_struggle, struggle_credit_sec, late_anchor, offline_buffered
+                verified_struggle, struggle_credit_sec, late_anchor, offline_buffered,
+                axis_friction, file_mutations, agent_cloud_sec
          FROM work_buckets
          WHERE user_id = $1 AND project_id = ANY($2) AND minute_start_ms >= $3 AND minute_start_ms < $4
          ORDER BY minute_start_ms, device_id",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(&members)
     .bind(from)
     .bind(to)
@@ -350,7 +373,7 @@ pub async fn project_timeline(
          WHERE user_id = $1 AND project_id = ANY($2) AND minute_start_ms >= $3 AND minute_start_ms < $4
          ORDER BY minute_start_ms, device_id",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(&members)
     .bind(from)
     .bind(to)
@@ -361,7 +384,7 @@ pub async fn project_timeline(
          WHERE user_id = $1 AND project_id = ANY($2) AND committed_at_ms >= $3 AND committed_at_ms < $4
          ORDER BY committed_at_ms, oid",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(&members)
     .bind(from)
     .bind(to)
@@ -369,12 +392,13 @@ pub async fn project_timeline(
     .await?;
     let rollups: Vec<RollupDetail> = sqlx::query_as(
         "SELECT device_id, window_start_ms, minutes_observed, share_ide, share_terminal,
-                share_browser, share_ai_desktop, share_other, switch_rate_milli, telemetry_tier
+                share_browser, share_ai_desktop, share_other, switch_rate_milli,
+                mean_cadence_entropy_milli, injected_ratio_milli, telemetry_tier
          FROM activity_rollups
          WHERE user_id = $1 AND window_start_ms >= $2 AND window_start_ms < $3
          ORDER BY window_start_ms, device_id",
     )
-    .bind(&user_id)
+    .bind(user_id)
     .bind(from - 2 * i64::try_from(MINUTE_MS).unwrap_or(60_000))
     .bind(to)
     .fetch_all(&state.pool)
@@ -413,6 +437,9 @@ pub async fn project_timeline(
             "verified_struggle": b.verified_struggle,
             "late_anchor": b.late_anchor,
             "offline_buffered": b.offline_buffered,
+            "axis_friction": b.axis_friction,
+            "file_mutations": b.file_mutations,
+            "agent_cloud_sec": b.agent_cloud_sec,
         }));
     }
     for m in marks {
@@ -454,6 +481,8 @@ pub async fn project_timeline(
                 "ai_desktop": r.share_ai_desktop, "other": r.share_other,
             },
             "switch_rate_milli": r.switch_rate_milli,
+            "mean_cadence_entropy_milli": r.mean_cadence_entropy_milli,
+            "injected_ratio_milli": r.injected_ratio_milli,
             "telemetry_tier": r.telemetry_tier,
         });
         for minute in [r.window_start_ms, r.window_start_ms + 60_000] {
@@ -486,11 +515,11 @@ pub async fn project_timeline(
             })
         })
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "project_id": project_id,
         "from_ms": from,
         "to_ms": to,
         "timeline_marks_integrity": "unsigned",
         "minutes": minutes,
-    })))
+    }))
 }

@@ -22,18 +22,22 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::oneshot;
+use traction_core::HarnessId;
 
 use crate::bus::Bus;
 use crate::claude_code::tailer::{self, TailerThread};
+use crate::codex;
 use crate::commits::{self, CommitObserver};
 use crate::config::{DaemonConfig, GLOBAL_IGNORE_FILE};
+use crate::device_pause::DevicePauseStatus;
 use crate::exclusions::Exclusions;
 use crate::finalizer::{self, FinalizerThread};
 use crate::git::Git;
 use crate::http::Listeners;
 use crate::lock::{InstanceLock, LockError};
+use crate::opencode::poller::{self as opencode_poller, PollerThread};
 use crate::presence::{self, PresenceSensor};
-use crate::router::{self, Router, RouterThread};
+use crate::router::{self, DevicePauseCommand, Router, RouterSender, RouterThread};
 use crate::secret::DeviceSecret;
 use crate::signing_key;
 #[cfg(unix)]
@@ -41,6 +45,7 @@ use crate::socket::{self, SocketError, SocketFile};
 use crate::storage::Sealer;
 use crate::symbol_index::SymbolIndexes;
 use crate::sync::{self, SyncThread};
+use crate::tail::TailThread;
 use crate::token::BusToken;
 use crate::watcher::{self, WatcherThread, Watches};
 use crate::writer::{self, WriterThread};
@@ -53,6 +58,10 @@ pub struct DaemonHandle {
     server: Option<JoinHandle<()>>,
     /// The Claude transcript tailer (absent without a Claude config dir).
     tailer: Option<TailerThread>,
+    /// The Codex rollout tailer (absent without a Codex home).
+    codex: Option<TailThread>,
+    /// The OpenCode DB poller (absent without a database path).
+    opencode: Option<PollerThread>,
     watcher: Option<WatcherThread>,
     /// The Presence Sensor (device-wide; unaffected by pause).
     presence: Option<PresenceSensor>,
@@ -60,7 +69,12 @@ pub struct DaemonHandle {
     commits: Option<CommitObserver>,
     /// The Work Bucket finalizer.
     finalizer: Option<FinalizerThread>,
+    /// The Visual Proof Mode scheduler.
+    capture: Option<crate::capture::scheduler::CaptureThread>,
     sync: Option<SyncThread>,
+    /// The Router's queue, for the Device Pause API. Dropped first when the
+    /// daemon stops, so it never holds the Router open.
+    control: Option<RouterSender>,
     router: Option<RouterThread>,
     writer: Option<WriterThread>,
     #[cfg(unix)]
@@ -88,8 +102,17 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let signing_key =
         signing_key::load_or_create(&config.data_dir).map_err(StartError::SigningKey)?;
     let sealer = Sealer::open(&conn, signing_key).map_err(StartError::Database)?;
+    // A killed child or an uncommitted record leaves a Vault file (or temp
+    // file) with no Frame Record: removed before anything else runs.
+    if let Err(error) = storage::remove_vault_orphans(&conn, &config.data_dir) {
+        log::error("cannot clean the Vault", &error);
+    }
     let registry = storage::load_registry(&conn).map_err(StartError::Database)?;
-    let tailer_state = storage::load_tailer_state(&conn).map_err(StartError::Database)?;
+    let tailer_state =
+        storage::load_tailer_state(&conn, HarnessId::ClaudeCode).map_err(StartError::Database)?;
+    let codex_state =
+        storage::load_tailer_state(&conn, HarnessId::CodexCli).map_err(StartError::Database)?;
+    let poll_cursors = storage::load_poll_cursors(&conn).map_err(StartError::Database)?;
 
     // Loopback IPv4 only: never `0.0.0.0` or `::`. No fallback port.
     let listener =
@@ -137,8 +160,16 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let commits_writer = writer_sender.clone();
     let finalizer_writer = writer_sender.clone();
     let sync_writer = writer_sender.clone();
+    let capture_writer = writer_sender.clone();
+    let review = Arc::new(crate::review::Review::new(
+        config.data_dir.clone(),
+        writer_sender.clone(),
+        config.review,
+    ));
+    let in_flight = crate::capture::scheduler::InFlight::new();
     let mut router = Router::new(git, exclusions, device_secret, writer_sender, registry);
     router.set_attribution_timing(&config.watcher);
+    let device_pause = router.device_pause_handle();
     // Re-attach every stored (non-merged) Project before anything can edit
     // unobserved; later registrations attach on the Router thread before
     // they are answered.
@@ -222,11 +253,45 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         },
     };
 
-    let hints = tailer_thread.as_ref().map(TailerThread::hints);
+    let codex_thread = match &config.codex_home {
+        None => None,
+        Some(dir) => match codex::start(dir, codex_state, router_sender.clone(), symbols.clone()) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                drop(router_sender);
+                if let Some(tailer) = tailer_thread {
+                    let _ = tailer.stop();
+                }
+                let _ = watcher_thread.stop();
+                let _ = router_thread.join();
+                let _ = writer_thread.join();
+                return Err(StartError::Runtime(error));
+            }
+        },
+    };
+
+    // The poller is a fallback source: one that cannot start never stops the
+    // daemon or the other sources.
+    let opencode_thread = match &config.opencode_db {
+        None => None,
+        Some(db) => {
+            match opencode_poller::start(db, poll_cursors, router_sender.clone(), symbols.clone()) {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    log::error("cannot start the OpenCode database poller", &error);
+                    None
+                }
+            }
+        }
+    };
+
+    let hints = tailer_thread.as_ref().map(tailer::hints);
+    let control = router_sender.clone();
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
             .with_transcript_hints(hints)
-            .with_symbols(symbols),
+            .with_symbols(symbols)
+            .with_review(review),
     );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server = thread::Builder::new()
@@ -251,8 +316,15 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         Err(error) => {
             // The closure (and its Router sender) was dropped; flush the
             // watcher, then let the Router, then the writer, exit.
+            drop(control);
             if let Some(tailer) = tailer_thread {
                 let _ = tailer.stop();
+            }
+            if let Some(codex) = codex_thread {
+                let _ = codex.stop();
+            }
+            if let Some(opencode) = opencode_thread {
+                let _ = opencode.stop();
             }
             let _ = watcher_thread.stop();
             let _ = router_thread.join();
@@ -269,6 +341,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             presence::detect(),
             presence_writer,
             config.presence.subslot,
+            device_pause.clone(),
         ) {
             Ok(sensor) => Some(sensor),
             Err(error) => {
@@ -281,7 +354,12 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     };
 
     let finalizer = if config.finalizer.enabled {
-        match finalizer::spawn(&config.data_dir, finalizer_writer, config.finalizer) {
+        match finalizer::spawn(
+            &config.data_dir,
+            finalizer_writer,
+            config.finalizer,
+            in_flight.clone(),
+        ) {
             Ok(thread) => Some(thread),
             Err(error) => {
                 log::error("failed to start the finalizer", &error);
@@ -289,6 +367,25 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             }
         }
     } else {
+        None
+    };
+
+    let capture = if config.capture.enabled {
+        match crate::capture::scheduler::spawn(
+            &config.data_dir,
+            capture_writer,
+            in_flight,
+            config.capture.clone(),
+            device_pause,
+        ) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                log::error("failed to start the capture scheduler", &error);
+                None
+            }
+        }
+    } else {
+        drop(capture_writer);
         None
     };
 
@@ -309,11 +406,15 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         shutdown: Some(shutdown_tx),
         server: Some(server),
         tailer: tailer_thread,
+        codex: codex_thread,
+        opencode: opencode_thread,
         watcher: Some(watcher_thread),
         presence,
         commits: commit_observer,
         finalizer,
+        capture,
         sync: sync_thread,
+        control: Some(control),
         router: Some(router_thread),
         writer: Some(writer_thread),
         #[cfg(unix)]
@@ -374,6 +475,42 @@ impl DaemonHandle {
             .map_or(0, CommitObserver::baselined_worktrees)
     }
 
+    /// Starts a Device Pause at `from_ms` (now), lasting `length_ms`
+    /// (`None` = until Resume). Repeating it while paused replaces the
+    /// planned end. Blocks until the Router has applied and committed it;
+    /// `None` when the Router is busy or gone. The bus routes (ticket 03)
+    /// send the same command through the Router's queue.
+    ///
+    /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
+    /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
+    /// asynchronously instead.
+    pub fn device_pause(&self, from_ms: i64, length_ms: Option<i64>) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Pause { from_ms, length_ms })
+    }
+
+    /// Ends the Device Pause at `at_ms` (now); a no-op when not paused.
+    ///
+    /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
+    /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
+    /// asynchronously instead.
+    pub fn device_resume(&self, at_ms: i64) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Resume { at_ms })
+    }
+
+    /// Whether the device is paused at `now_ms`, and until when.
+    ///
+    /// Blocks (`blocking_recv`): never call it from inside a Tokio runtime.
+    /// The bus path (ticket 03) uses `RouterSender::try_device_pause`
+    /// asynchronously instead.
+    pub fn device_pause_status(&self, now_ms: i64) -> Option<DevicePauseStatus> {
+        self.device_pause_command(DevicePauseCommand::Status { now_ms })
+    }
+
+    fn device_pause_command(&self, command: DevicePauseCommand) -> Option<DevicePauseStatus> {
+        let answer = self.control.as_ref()?.try_device_pause(command).ok()?;
+        answer.blocking_recv().ok()
+    }
+
     /// Stops accepting requests, commits every accepted Traction Event and
     /// waits for all daemon threads to finish.
     pub fn shutdown(mut self) -> Result<(), ShutdownError> {
@@ -381,12 +518,15 @@ impl DaemonHandle {
     }
 
     fn stop(&mut self) -> Result<(), ShutdownError> {
+        self.control.take();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
         let server = self.server.take().map(JoinHandle::join);
         // Every batch the tailer handed over is already queued to the Router.
         let tailer = self.tailer.take().map(TailerThread::stop);
+        let codex = self.codex.take().map(TailThread::stop);
+        let opencode = self.opencode.take().map(PollerThread::stop);
         // Held mutations are decided and handed to the Router while it (and
         // the writer) still run.
         let watcher = self.watcher.take().map(WatcherThread::stop);
@@ -396,6 +536,15 @@ impl DaemonHandle {
         }
         if let Some(Err(_)) = self.sync.take().map(SyncThread::stop) {
             log::warn("the sync client thread panicked");
+        }
+        // Before the finalizer: a running child finishes (or is killed)
+        // and its Frame reaches the writer first.
+        if let Some(Err(_)) = self
+            .capture
+            .take()
+            .map(crate::capture::scheduler::CaptureThread::stop)
+        {
+            log::warn("the capture scheduler thread panicked");
         }
         if let Some(Err(_)) = self.finalizer.take().map(FinalizerThread::stop) {
             log::warn("the finalizer thread panicked");
@@ -414,7 +563,10 @@ impl DaemonHandle {
         if matches!(server, Some(Err(_))) {
             return Err(ShutdownError::ServerPanicked);
         }
-        if matches!(tailer, Some(Err(_))) {
+        if matches!(tailer, Some(Err(_)))
+            || matches!(codex, Some(Err(_)))
+            || matches!(opencode, Some(Err(_)))
+        {
             return Err(ShutdownError::TailerPanicked);
         }
         if matches!(watcher, Some(Err(_))) {
@@ -553,7 +705,7 @@ impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ServerPanicked => f.write_str("the bus thread panicked"),
-            Self::TailerPanicked => f.write_str("the Claude transcript tailer thread panicked"),
+            Self::TailerPanicked => f.write_str("a Harness log tailer thread panicked"),
             Self::WatcherPanicked => f.write_str("the file watcher thread panicked"),
             Self::RouterPanicked => f.write_str("the Project Router thread panicked"),
             Self::WriterPanicked => f.write_str("the SQLite writer thread panicked"),

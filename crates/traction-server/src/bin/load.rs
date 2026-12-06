@@ -310,6 +310,8 @@ fn bucket(project: &str, minute: u64) -> WorkBucket {
         },
         verified_struggle: 600,
         struggle_credit_sec: 20,
+        file_mutations: None,
+        agent_cloud_sec: None,
     }
 }
 

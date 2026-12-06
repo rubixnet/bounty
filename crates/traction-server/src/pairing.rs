@@ -271,7 +271,13 @@ pub async fn callback(
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
-    let location = format!("/auth/login?pair={}", crate::oidc::url_encode(&done.pair));
+    // A reviewer sign-in rides the same provider callback; it returns to its
+    // own entry point (which also receives this `Path=/auth` cookie).
+    let location = if done.pair == crate::review::SIGN_IN_MARKER {
+        "/auth/review".to_owned()
+    } else {
+        format!("/auth/login?pair={}", crate::oidc::url_encode(&done.pair))
+    };
     if let Ok(value) = HeaderValue::from_str(&location) {
         response.headers_mut().insert(LOCATION, value);
     }

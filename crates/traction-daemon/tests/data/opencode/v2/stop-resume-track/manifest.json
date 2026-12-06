@@ -1,0 +1,86 @@
+{
+  "scenario": "stop-resume-track",
+  "major": "v2",
+  "opencode_version": "2.4.3",
+  "package": "@opencode/cli@2.4.3",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "The two commands run against the session of the first turn, as installed by `traction-daemon install opencode` for that major (major 1: command files + plugin hook; major 2: the plugin's own commands only).",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Reply with the phrase TRACTION-CANARY-stop-resume-track and do nothing else."
+  ],
+  "commands": [
+    "stop-track",
+    "resume-track"
+  ],
+  "session_ids": [
+    "ses_dc5b56e22ffed9ugMa1t97UdgL"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "turn_end",
+    "pause",
+    "resume"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 1
+    },
+    {
+      "user": 1,
+      "assistant": 1
+    },
+    {
+      "user": 1,
+      "assistant": 1
+    }
+  ],
+  "assistant_messages_after_first_turn": 1,
+  "process_names": [
+    "opencode",
+    "opencode.exe"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "> build · hy4-flash-free\nTRACTION-CANARY-stop-resume-track"
+    },
+    {
+      "kind": "command",
+      "command": "stop-track",
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": ""
+    },
+    {
+      "kind": "command",
+      "command": "resume-track",
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": ""
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}

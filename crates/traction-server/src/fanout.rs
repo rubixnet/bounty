@@ -30,6 +30,10 @@ pub trait LiveFanout: Send + Sync {
     fn subscribe(&self, user: &str) -> broadcast::Receiver<LiveEvent>;
     /// Sends `event` to every open stream of `user`.
     fn publish(&self, user: &str, event: LiveEvent);
+    /// Whether `user` has an open stream. A heartbeat skips computing the
+    /// totals when nobody listens: a stream subscribes before it reads its
+    /// first totals, so it still sees every committed update.
+    fn has_subscribers(&self, user: &str) -> bool;
 }
 
 /// The in-process implementation.
@@ -46,23 +50,33 @@ impl BroadcastFanout {
         }
     }
 
-    fn sender(&self, user: &str) -> broadcast::Sender<LiveEvent> {
-        let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        channels
-            .entry(user.to_owned())
-            .or_insert_with(|| broadcast::channel(self.capacity).0)
-            .clone()
+    fn channels(&self) -> std::sync::MutexGuard<'_, HashMap<String, broadcast::Sender<LiveEvent>>> {
+        self.channels.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl LiveFanout for BroadcastFanout {
     fn subscribe(&self, user: &str) -> broadcast::Receiver<LiveEvent> {
-        self.sender(user).subscribe()
+        self.channels()
+            .entry(user.to_owned())
+            .or_insert_with(|| broadcast::channel(self.capacity).0)
+            .subscribe()
     }
 
     fn publish(&self, user: &str, event: LiveEvent) {
-        // No subscriber is not an error.
-        let _ = self.sender(user).send(event);
+        // Only an open stream has a channel; a closed one's is dropped here.
+        let mut channels = self.channels();
+        if let Some(sender) = channels.get(user)
+            && sender.send(event).is_err()
+        {
+            channels.remove(user);
+        }
+    }
+
+    fn has_subscribers(&self, user: &str) -> bool {
+        self.channels()
+            .get(user)
+            .is_some_and(|sender| sender.receiver_count() > 0)
     }
 }
 
@@ -91,6 +105,23 @@ mod tests {
         fanout.publish("a", LiveEvent::Totals(totals));
         assert_eq!(next_event(&mut a).await, Some(LiveEvent::Totals(totals)));
         assert!(b.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_an_open_stream_counts_as_a_listener_and_unheard_publishes_keep_no_channel() {
+        let fanout = BroadcastFanout::new(8);
+        assert!(!fanout.has_subscribers("a"));
+        // Publishing to nobody must not grow the per-user map.
+        fanout.publish("a", LiveEvent::Resync);
+        assert!(fanout.channels.lock().unwrap().is_empty());
+        let stream = fanout.subscribe("a");
+        assert!(fanout.has_subscribers("a"));
+        assert!(!fanout.has_subscribers("b"));
+        drop(stream);
+        assert!(!fanout.has_subscribers("a"));
+        // The closed stream's channel is dropped on the next publish.
+        fanout.publish("a", LiveEvent::Resync);
+        assert!(fanout.channels.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

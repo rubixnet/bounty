@@ -39,6 +39,41 @@
 //!    gets `200 {"decision":"block","reason":"..."}`, so the command never
 //!    reaches the model, and stores no event
 //!
+//! And for `/v1/hooks/opencode` (a Traction OpenCode plugin post):
+//!
+//! 6. map to at most one content-free Traction Event (see
+//!    [`crate::opencode::plugin`]); the body buffer is dropped right after
+//! 7. queue it to the Project Router, never waiting for an answer
+//! 8. `200 {}`: an unusable post, a kind outside the mapping and a full
+//!    Router queue all get the same non-blocking answer. The exception is a
+//!    `pause` / `resume` post (Session Pause), which gets
+//!    `200 {"paused":true}` / `200 {"resumed":true}` once queued, or
+//!    `503 {"error":"busy"}` when the Router queue is full, so the V1 plugin
+//!    can pick its toast
+//!
+//! And for `/v1/review` (`{"project_id": "<id>"}`): a one-time code that
+//! opens the Review & Redact page, `200 {"code": "<32 hex>"}`, or `422
+//! unknown_project` (see [`crate::review`]).
+//!
+//! Requests under `/submit` (the Review & Redact page) take the `Host`
+//! check and then [`crate::review`]'s own pipeline: session cookie instead
+//! of the bearer token, stricter `Origin` rules. Over the Unix socket they
+//! are `404`: the page is for a browser on loopback HTTP only.
+//!
+//! And for the Device Pause routes (`POST /v1/pause`, `POST /v1/resume`,
+//! `GET /v1/pause`; same checks, same body cap):
+//!
+//! 6. `POST /v1/pause` body `{"for": "30m" | "2h" | null}`, unknown fields
+//!    refused (`400 malformed_pause`); any other duration is `400
+//!    invalid_duration`. A missing `for` is `400 malformed_pause`; only an
+//!    explicit `null` means until Resume. The times are the daemon's own
+//!    wall clock.
+//! 7. the Router applies it and the answer waits for the commit: `200
+//!    {"paused":true,"from_ms":<i64>,"until_ms":<i64|null>}` (`POST
+//!    /v1/resume` answers `200 {"paused":false}`, and is idempotent;
+//!    `GET /v1/pause` answers either shape and changes nothing), or `503
+//!    busy` when the Router is full, gone or slow
+//!
 //! Responses never echo the request: every body is a fixed reason code.
 //!
 //! A request refused before its body is fully read has the rest of the body
@@ -49,6 +84,7 @@
 use crate::clock::now_ms;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -61,10 +97,13 @@ use serde::Deserialize;
 use traction_core::{AttributionSource, EventType, HarnessId, MAX_CWD_LEN, TractionEvent};
 
 use crate::claude_code::hook::{self, HOOK_PATH, HookAction, MAX_HOOK_BODY_BYTES};
-use crate::claude_code::pause::BUSY_REASON;
+use crate::claude_code::pause::{BUSY_REASON, PauseAction};
 use crate::claude_code::tailer::TranscriptHints;
+use crate::device_pause::DevicePauseStatus;
 use crate::log;
-use crate::router::{Pause, RouterSender};
+use crate::opencode::plugin::{self as opencode, MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH, PluginAction};
+use crate::review::{REVIEW_CODE_PATH, Review, SUBMIT_PATH};
+use crate::router::{DevicePauseCommand, Pause, RouterSender};
 use crate::storage::EventRow;
 use crate::symbol_index::SymbolIndexes;
 use crate::token::BusToken;
@@ -72,6 +111,15 @@ use crate::token::BusToken;
 pub const EVENT_PATH: &str = "/v1/event";
 /// Registers a Project path (`docs/protocol.md` section 2a).
 pub const PROJECT_PATH: &str = "/v1/project";
+/// Starts or replaces the Device Pause, or (`GET`) reads it.
+pub const PAUSE_PATH: &str = "/v1/pause";
+/// Ends the Device Pause (idempotent).
+pub const RESUME_PATH: &str = "/v1/resume";
+/// A Device Pause command still unanswered after this long gets `503 busy`.
+const DEVICE_PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// What `{"for":"30m"}` and `{"for":"2h"}` mean.
+const PAUSE_30M_MS: i64 = 30 * 60 * 1000;
+const PAUSE_2H_MS: i64 = 2 * 60 * 60 * 1000;
 /// A registration still unanswered after this long gets `503 busy`.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request bodies above this many bytes are refused with `413`.
@@ -98,6 +146,9 @@ pub struct Bus {
     transcript_hints: Option<TranscriptHints>,
     /// File-name indexes, for a hook prompt's `repo_symbol_hits`.
     symbols: SymbolIndexes,
+    /// The Review & Redact page (absent: `/submit` and `/v1/review` are
+    /// `404`).
+    review: Option<Arc<Review>>,
 }
 
 /// Which listener a request arrived on. Only loopback HTTP checks `Host`: a
@@ -113,9 +164,11 @@ pub enum Transport {
 /// Why a request was refused: a status and a fixed reason code. Holds no
 /// request data, so it cannot echo input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rejection {
-    status: StatusCode,
-    code: &'static str,
+pub(crate) struct Rejection {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    /// The `Allow` header of a `405`.
+    allow: &'static str,
 }
 
 impl Rejection {
@@ -125,14 +178,24 @@ impl Rejection {
     const NOT_FOUND: Self = Self::new(StatusCode::NOT_FOUND, "not_found");
     const METHOD_NOT_ALLOWED: Self =
         Self::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    const METHOD_NOT_ALLOWED_GET_POST: Self = Self {
+        allow: "GET, POST",
+        ..Self::METHOD_NOT_ALLOWED
+    };
     const BODY_TOO_LARGE: Self = Self::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     const UNREADABLE_BODY: Self = Self::new(StatusCode::BAD_REQUEST, "unreadable_body");
     const BUSY: Self = Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy");
     const MALFORMED_REGISTRATION: Self = Self::bad_request("malformed_registration");
     const INVALID_PATH: Self = Self::bad_request("invalid_path");
+    const MALFORMED_PAUSE: Self = Self::bad_request("malformed_pause");
+    const INVALID_DURATION: Self = Self::bad_request("invalid_duration");
 
     const fn new(status: StatusCode, code: &'static str) -> Self {
-        Self { status, code }
+        Self {
+            status,
+            code,
+            allow: "POST",
+        }
     }
 
     const fn bad_request(code: &'static str) -> Self {
@@ -151,6 +214,13 @@ enum Reply {
     /// `200 {"decision":"block","reason":<reason>}`: a Session Pause
     /// command, kept from the model.
     BlockHook(&'static str),
+    /// A response built in full elsewhere (the review routes).
+    Raw(BusResponse),
+    /// `200` with a fixed body: an OpenCode plugin post (`{}`, or the
+    /// answer to a pause or resume).
+    Plugin(&'static str),
+    /// `200` with a Device Pause status body.
+    DevicePause(DevicePauseStatus),
 }
 
 /// The `/v1/project` body.
@@ -158,6 +228,22 @@ enum Reply {
 #[serde(deny_unknown_fields)]
 struct Registration {
     path: String,
+}
+
+/// The `POST /v1/pause` body. `for` is required: `null` is until Resume,
+/// a missing field is malformed (the closed set has no default).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseRequest {
+    #[serde(rename = "for", deserialize_with = "present")]
+    duration: Option<String>,
+}
+
+/// Deserializes a field that must be present, `null` included (serde
+/// treats a missing `Option` as `None` unless the field has a custom
+/// deserializer, which makes it required).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
 }
 
 impl Bus {
@@ -169,7 +255,15 @@ impl Bus {
             dropped_hooks: AtomicU64::new(0),
             transcript_hints: None,
             symbols: SymbolIndexes::default(),
+            review: None,
         }
+    }
+
+    /// Serves the Review & Redact page and its code route.
+    #[must_use]
+    pub fn with_review(mut self, review: Arc<Review>) -> Self {
+        self.review = Some(review);
+        self
     }
 
     /// Matches hook prompts against these file-name indexes.
@@ -200,12 +294,15 @@ impl Bus {
                 StatusCode::OK,
                 serde_json::json!({"decision": "block", "reason": reason}).to_string(),
             ),
+            Ok(Reply::Raw(response)) => response,
+            Ok(Reply::Plugin(body)) => respond_json(StatusCode::OK, body.to_owned()),
+            Ok(Reply::DevicePause(status)) => respond_json(StatusCode::OK, pause_body(status)),
             Err(rejection) => {
                 let mut response = respond(rejection.status, "error", rejection.code);
-                if rejection == Rejection::METHOD_NOT_ALLOWED {
+                if rejection.status == StatusCode::METHOD_NOT_ALLOWED {
                     response
                         .headers_mut()
-                        .insert(ALLOW, HeaderValue::from_static("POST"));
+                        .insert(ALLOW, HeaderValue::from_static(rejection.allow));
                 }
                 response
             }
@@ -222,7 +319,9 @@ impl Bus {
         let result = self
             .check_parts(&parts, &mut body, &mut read, transport)
             .await;
-        if result.is_err() && !body.is_end_stream() && !expects_continue(&parts) {
+        // A review route may answer without reading its body.
+        let unread = result.is_err() || matches!(result, Ok(Reply::Raw(_)));
+        if unread && !body.is_end_stream() && !expects_continue(&parts) {
             discard_body(&mut body, read).await;
         }
         result
@@ -239,14 +338,48 @@ impl Bus {
         if transport == Transport::Http {
             self.check_host(parts)?;
         }
+        let path = parts.uri.path();
+        if is_page_path(path) {
+            return match (&self.review, transport) {
+                (Some(review), Transport::Http) => Ok(Reply::Raw(
+                    review
+                        .handle_page(parts, body, read, |origin| self.is_own_origin(origin))
+                        .await,
+                )),
+                _ => Err(Rejection::NOT_FOUND),
+            };
+        }
         self.check_origin(parts)?;
         self.authorize(parts)?;
-        let path = parts.uri.path();
-        if path != EVENT_PATH && path != PROJECT_PATH && path != HOOK_PATH {
+        let review = (path == REVIEW_CODE_PATH)
+            .then_some(self.review.as_ref())
+            .flatten();
+        if path != EVENT_PATH
+            && path != PROJECT_PATH
+            && path != PAUSE_PATH
+            && path != RESUME_PATH
+            && path != HOOK_PATH
+            && path != PLUGIN_PATH
+            && review.is_none()
+        {
             return Err(Rejection::NOT_FOUND);
         }
+        if path == PAUSE_PATH && parts.method == Method::GET {
+            read_capped_body(body, read, MAX_BODY_BYTES).await?;
+            return self
+                .device_pause(DevicePauseCommand::Status { now_ms: wall_ms() })
+                .await;
+        }
         if parts.method != Method::POST {
-            return Err(Rejection::METHOD_NOT_ALLOWED);
+            return Err(if path == PAUSE_PATH {
+                Rejection::METHOD_NOT_ALLOWED_GET_POST
+            } else {
+                Rejection::METHOD_NOT_ALLOWED
+            });
+        }
+        if let Some(review) = review {
+            let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
+            return Ok(Reply::Raw(review.issue_code(&body).await));
         }
         if path == HOOK_PATH {
             let body = read_capped_body(body, read, MAX_HOOK_BODY_BYTES).await?;
@@ -257,7 +390,22 @@ impl Bus {
             }
             return Ok(self.queue_hook(mapped.action));
         }
+        if path == PLUGIN_PATH {
+            let body = read_capped_body(body, read, MAX_PLUGIN_BODY_BYTES).await?;
+            let action = opencode::map_post(&body, now_ms(), &self.symbols);
+            drop(body);
+            return self.queue_plugin(action);
+        }
         let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
+        if path == PAUSE_PATH {
+            return self.pause(&body).await;
+        }
+        if path == RESUME_PATH {
+            let at_ms = wall_ms();
+            return self
+                .device_pause(DevicePauseCommand::Resume { at_ms })
+                .await;
+        }
         if path == PROJECT_PATH {
             return self.register(&body).await;
         }
@@ -315,6 +463,76 @@ impl Bus {
         Reply::Hook
     }
 
+    /// Queues what an OpenCode plugin post asked for, without waiting.
+    fn queue_plugin(&self, action: PluginAction) -> Result<Reply, Rejection> {
+        let queued = match action {
+            PluginAction::Nothing => return Ok(Reply::Plugin("{}")),
+            PluginAction::Pause {
+                action,
+                session_id,
+                at_ms,
+            } => {
+                let pause = Pause {
+                    action,
+                    harness: HarnessId::OpenCode,
+                    session_id,
+                    at_ms,
+                };
+                return match self.router.try_pause(pause) {
+                    Ok(()) => Ok(Reply::Plugin(match action {
+                        PauseAction::Stop => r#"{"paused":true}"#,
+                        PauseAction::Resume => r#"{"resumed":true}"#,
+                    })),
+                    Err(_) => {
+                        log::warn("could not queue a Session Pause command: the Router is full");
+                        Err(Rejection::BUSY)
+                    }
+                };
+            }
+            PluginAction::Event(event) => self.router.try_route(*event),
+        };
+        if queued.is_err() {
+            let count = self.dropped_hooks.fetch_add(1, Ordering::Relaxed) + 1;
+            log::warn_counted(
+                "dropped an OpenCode plugin event: the Project Router queue is full",
+                count,
+            );
+        }
+        Ok(Reply::Plugin("{}"))
+    }
+
+    /// `POST /v1/pause`: the body's closed duration set, then the Router.
+    async fn pause(&self, body: &[u8]) -> Result<Reply, Rejection> {
+        let request: PauseRequest =
+            serde_json::from_slice(body).map_err(|_| Rejection::MALFORMED_PAUSE)?;
+        let length = match request.duration.as_deref() {
+            None => None,
+            Some("30m") => Some(PAUSE_30M_MS),
+            Some("2h") => Some(PAUSE_2H_MS),
+            Some(_) => return Err(Rejection::INVALID_DURATION),
+        };
+        let from_ms = wall_ms();
+        self.device_pause(DevicePauseCommand::Pause {
+            from_ms,
+            length_ms: length,
+        })
+        .await
+    }
+
+    /// Sends a Device Pause command to the Router and waits (bounded) for
+    /// the status it commits. Never blocks the runtime: the oneshot is
+    /// awaited. A full, gone or slow Router is `503 busy`.
+    async fn device_pause(&self, command: DevicePauseCommand) -> Result<Reply, Rejection> {
+        let answer = self
+            .router
+            .try_device_pause(command)
+            .map_err(|_| Rejection::BUSY)?;
+        match tokio::time::timeout(DEVICE_PAUSE_TIMEOUT, answer).await {
+            Ok(Ok(status)) => Ok(Reply::DevicePause(status)),
+            Ok(Err(_)) | Err(_) => Err(Rejection::BUSY),
+        }
+    }
+
     /// `/v1/project`: asks the Router to register the body's path.
     async fn register(&self, body: &[u8]) -> Result<Reply, Rejection> {
         let registration: Registration =
@@ -359,12 +577,7 @@ impl Bus {
         let mut origins = parts.headers.get_all(ORIGIN).iter();
         let allowed = match (origins.next(), origins.next()) {
             (None, _) => true,
-            (Some(origin), None) => origin
-                .as_bytes()
-                .split_at_checked(HTTP_SCHEME.len())
-                .is_some_and(|(scheme, authority)| {
-                    scheme.eq_ignore_ascii_case(HTTP_SCHEME) && self.is_own_authority(authority)
-                }),
+            (Some(origin), None) => self.is_own_origin(origin.as_bytes()),
             _ => false,
         };
         if allowed {
@@ -372,6 +585,15 @@ impl Bus {
         } else {
             Err(Rejection::FORBIDDEN_ORIGIN)
         }
+    }
+
+    /// `http://` plus [`Self::is_own_authority`].
+    fn is_own_origin(&self, origin: &[u8]) -> bool {
+        origin
+            .split_at_checked(HTTP_SCHEME.len())
+            .is_some_and(|(scheme, authority)| {
+                scheme.eq_ignore_ascii_case(HTTP_SCHEME) && self.is_own_authority(authority)
+            })
     }
 
     /// `127.0.0.1:<port>` or `localhost:<port>` (host case-insensitive).
@@ -437,9 +659,15 @@ fn bearer_value(header: &[u8]) -> Option<&[u8]> {
         .then(|| rest.trim_ascii())
 }
 
+/// `/submit` or anything under `/submit/`.
+fn is_page_path(path: &str) -> bool {
+    path.strip_prefix(SUBMIT_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Reads the whole body, refusing it once it passes `limit` bytes. Adds
 /// every byte read to `read`, so a refusal can drain the rest.
-async fn read_capped_body(
+pub(crate) async fn read_capped_body(
     body: &mut Incoming,
     read: &mut usize,
     limit: usize,
@@ -485,6 +713,25 @@ fn registration_path(path: impl AsRef<Path>) -> Option<PathBuf> {
     let text = path.to_str()?;
     (path.is_absolute() && text.len() <= MAX_CWD_LEN && !text.chars().any(char::is_control))
         .then(|| path.to_path_buf())
+}
+
+/// The daemon's wall clock as the signed milliseconds a Device Pause keeps.
+fn wall_ms() -> i64 {
+    crate::clock::now_ms_i64()
+}
+
+/// `{"paused":false}`, or `{"paused":true,"from_ms":..,"until_ms":..|null}`.
+/// Numbers only: nothing here comes from the request.
+fn pause_body(status: DevicePauseStatus) -> String {
+    match (status.paused, status.from_ms) {
+        (true, Some(from_ms)) => serde_json::json!({
+            "paused": true,
+            "from_ms": from_ms,
+            "until_ms": status.until_ms,
+        })
+        .to_string(),
+        _ => r#"{"paused":false}"#.to_owned(),
+    }
 }
 
 /// `200 {"project_id":"<id>"}`. The ID is daemon-derived (`git:`/`dir:`

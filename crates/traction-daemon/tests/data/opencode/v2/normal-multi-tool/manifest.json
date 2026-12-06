@@ -1,0 +1,62 @@
+{
+  "scenario": "normal-multi-tool",
+  "major": "v2",
+  "opencode_version": "2.4.3",
+  "package": "@opencode/cli@2.4.3",
+  "captured_at": "2026-12-03",
+  "os": "macos",
+  "os_release": "25.5.0",
+  "simulated": false,
+  "note": "",
+  "model": "opencode/hy4-flash-free",
+  "prompts": [
+    "Use your file tools to create a file named notes.txt containing the line TRACTION-CANARY-normal-multi-tool, then run the shell command `ls`. Then reply with one short sentence."
+  ],
+  "commands": [],
+  "session_ids": [
+    "ses_dc5b9ad7bffe6AnhqieTLp9MeC"
+  ],
+  "post_kinds": [
+    "session_start",
+    "prompt",
+    "tool_pre",
+    "tool_post",
+    "tool_pre",
+    "tool_post",
+    "turn_end"
+  ],
+  "message_counts_after_each_step": [
+    {
+      "user": 1,
+      "assistant": 3
+    }
+  ],
+  "assistant_messages_after_first_turn": 3,
+  "process_names": [
+    "opencode",
+    "opencode-pty",
+    "opencode.exe"
+  ],
+  "stray_process_names": [],
+  "install_output_files": [
+    "traction.ts"
+  ],
+  "runs": [
+    {
+      "kind": "prompt",
+      "command": null,
+      "exit_code": 0,
+      "timed_out": false,
+      "interrupted": false,
+      "output_tail": "> build · hy4-flash-free\n← Write notes.txt\nCreated file successfully: notes.txt\n> build · hy4-flash-free\n$ ls\nnotes.txt\nREADME.md\n> build · hy4-flash-free\nCreated notes.txt and listed the directory contents."
+    }
+  ],
+  "placeholders": [
+    "<REPO>",
+    "<HOME>",
+    "<TMP>",
+    "<OPENCODE_CONFIG>",
+    "<USER>",
+    "<HOST>"
+  ]
+}
