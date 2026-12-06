@@ -8,6 +8,9 @@
 //! `XDG_CONFIG_HOME` at a temp home, and on Windows redirects the per-user
 //! env var to a scratch `HKCU` key that is deleted afterwards.
 
+#[path = "common/exec.rs"]
+mod exec;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -123,6 +126,8 @@ fn fake_program(dir: &Path, name: &str, output: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // The installer runs it; never while a fork still holds it open.
+        exec::settle(&path, &[]);
         path
     }
     #[cfg(windows)]

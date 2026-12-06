@@ -6,6 +6,9 @@
 //! overrides and `--no-load`, and points `HOME`/`USERPROFILE`/
 //! `XDG_CONFIG_HOME` at a temp home.
 
+#[path = "common/exec.rs"]
+mod exec;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -373,10 +376,8 @@ fn default_tray_is_the_helper_next_to_the_daemon_binary() {
     let daemon = bin_dir.join("traction-daemon");
     fs::copy(BIN, &daemon).unwrap();
     fs::write(bin_dir.join("traction-tray"), b"fake tray").unwrap();
-    let output = setup
-        .cmd("install", daemon.to_str().unwrap())
-        .output()
-        .unwrap();
+    // The copy was just written: run it through the busy-retry.
+    let output = exec::output(&mut setup.cmd("install", daemon.to_str().unwrap())).unwrap();
     ok(&output);
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
     let [daemon_file, tray_file] = entry_paths(&setup).try_into().unwrap();

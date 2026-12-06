@@ -688,8 +688,11 @@ fn policy_now(dir: &Path) -> traction_daemon::Decision {
     traction_daemon::decide(activity, traction_daemon::current_focus_snapshot())
 }
 
-/// What a failed control saw: activity, the policy on the focused window,
-/// and the Frame rows.
+/// What a failed control saw, for its message: the daemon's own activity
+/// reading, the policy on the real focused window, the Frame rows, the
+/// Vault files (a file with no row means the daemon dropped a `written`
+/// report), and what a real capture child answers on the current focus,
+/// unchained and then chained on its own dHash as the daemon chains them.
 #[cfg(any(target_os = "linux", windows))]
 fn diagnosis(dir: &Path) -> String {
     let activity =
@@ -697,10 +700,44 @@ fn diagnosis(dir: &Path) -> String {
     let frames: i64 = Connection::open(dir.join(traction_daemon::DB_FILE))
         .and_then(|db| db.query_row("SELECT count(*) FROM frame", [], |r| r.get(0)))
         .unwrap_or(-1);
+    let vault_files = fs::read_dir(dir.join(traction_daemon::VAULT_DIR))
+        .map(|entries| entries.count().to_string())
+        .unwrap_or_else(|e| format!("unreadable ({e})"));
+    let (first, dhash) = direct_capture(dir, None);
+    let (chained, _) = direct_capture(dir, dhash.as_deref());
     format!(
-        "activity {activity:?}; policy on the focused window {:?}; {frames} frame row(s)",
+        "activity {activity:?}; policy on the focused window {:?}; {frames} frame row(s); \
+         {vault_files} Vault file(s) before probing; a direct capture child reports {first}, \
+         and chained on its dHash {chained}",
         policy_now(dir)
     )
+}
+
+/// One real capture child on the current focus: its status line and its
+/// dHash, if it reported one.
+#[cfg(any(target_os = "linux", windows))]
+fn direct_capture(dir: &Path, prev_dhash: Option<&str>) -> (String, Option<String>) {
+    let Some(focus) = traction_daemon::current_focus() else {
+        return ("no focus".to_owned(), None);
+    };
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_traction-daemon"))
+        .args(["capture-frame", "--data-dir"])
+        .arg(dir)
+        .args(["--display", &focus.display])
+        .args(["--prev-dhash", prev_dhash.unwrap_or("none")])
+        .args(["--trigger", "scheduled", "--scheduled-at-ms", "none"])
+        .args(["--nonce-id", "none", "--expect-focus", &focus.token])
+        .output();
+    match out {
+        Ok(out) => {
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let dhash = serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| v.get("dhash")?.as_str().map(str::to_owned));
+            (line, dhash)
+        }
+        Err(e) => (format!("not run: {e}"), None),
+    }
 }
 
 /// The copied test binary runs this as the Windows helper window (see

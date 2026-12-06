@@ -187,7 +187,9 @@ mod tests {
             return;
         }
         let focus = focus().expect("an X display has a focus");
-        let image = grab(&focus.display).expect("the real X11 grab succeeds");
+        let image = grab(&focus.display).unwrap_or_else(|e| {
+            panic!("the real X11 grab failed ({e:?}); {}", why(&focus.display))
+        });
         assert!(image.width > 0 && image.height > 0);
         assert_eq!(
             image.pixels.len(),
@@ -197,5 +199,44 @@ mod tests {
             matches!(grab("7"), Err(GrabError::Error)),
             "an unknown screen"
         );
+    }
+
+    /// The same steps as [`grab`], each with its own error, for a failure
+    /// message: [`GrabError`] carries no detail by design.
+    fn why(display: &str) -> String {
+        let (conn, default_screen) = match RustConnection::connect(None) {
+            Ok(connected) => connected,
+            Err(e) => return format!("a second connect fails: {e}"),
+        };
+        let setup = conn.setup();
+        let Some(screen) = setup.roots.get(default_screen) else {
+            return format!("no screen {default_screen}");
+        };
+        let bpp = setup
+            .pixmap_formats
+            .iter()
+            .find(|f| f.depth == screen.root_depth)
+            .map(|f| f.bits_per_pixel);
+        let shape = format!(
+            "display {display:?}, default screen {default_screen}, {}x{} depth {} bpp {bpp:?}, \
+             byte order {:?}",
+            screen.width_in_pixels,
+            screen.height_in_pixels,
+            screen.root_depth,
+            setup.image_byte_order
+        );
+        let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
+        let again = match conn.get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, w, h, !0) {
+            Err(e) => format!("sending GetImage fails: {e}"),
+            Ok(cookie) => match cookie.reply() {
+                Err(e) => format!("GetImage fails: {e:?}"),
+                Ok(reply) => format!(
+                    "a second GetImage returns {} bytes (expected {})",
+                    reply.data.len(),
+                    usize::from(w) * usize::from(h) * 4
+                ),
+            },
+        };
+        format!("{shape}; {again}")
     }
 }

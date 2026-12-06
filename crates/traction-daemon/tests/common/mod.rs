@@ -15,6 +15,7 @@
 #![allow(dead_code)]
 
 pub mod chain;
+pub mod exec;
 pub mod fixtures;
 pub mod focus_window;
 pub mod frames;

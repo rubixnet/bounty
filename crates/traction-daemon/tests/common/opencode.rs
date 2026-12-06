@@ -52,13 +52,14 @@ impl FakeOpencode {
         let program = dir.path().join(name);
         fs::copy(std::env::current_exe().expect("test binary"), &program)
             .expect("copy the test binary");
-        let child = Command::new(&program)
-            .args(["--ignored", "--exact", "stand_in_opencode_process"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn the stand-in opencode");
+        let child = super::exec::spawn(
+            Command::new(&program)
+                .args(["--ignored", "--exact", "stand_in_opencode_process"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .expect("spawn the stand-in opencode");
         Self { child, _dir: dir }
     }
 }

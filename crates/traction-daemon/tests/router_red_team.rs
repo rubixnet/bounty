@@ -116,6 +116,8 @@ fn hanging_git(dir: &Path) -> std::path::PathBuf {
     let script = dir.join("slow-git");
     std::fs::write(&script, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The daemon runs it; never while a fork still holds it open (ETXTBSY).
+    common::exec::settle(&script, &[]);
     script
 }
 
