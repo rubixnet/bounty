@@ -620,9 +620,9 @@ fn no_frame_is_grabbed_while_a_device_pause_runs_and_one_is_after_resume() {
         return;
     }
     #[cfg(any(target_os = "linux", windows))]
-    let _window = common::focus_window::FocusedWindow::open(
+    let window = common::focus_window::FocusedWindow::open(
         &common::focus_window::EDITOR,
-        Some("main.rs - project - Visual Studio Code"),
+        Some(CAPTURABLE_TITLE),
     );
     let mut daemon = TestDaemon::start_with(|c| {
         c.capture.program = Some(env!("CARGO_BIN_EXE_traction-daemon").into());
@@ -644,13 +644,69 @@ fn no_frame_is_grabbed_while_a_device_pause_runs_and_one_is_after_resume() {
     };
     // Dozens of schedule slots pass (and the scheduler's idle wait is 5 s).
     sleep(Duration::from_secs(7));
+    // The zero below is the pause's doing: the policy would capture this
+    // window right now (a Project is active, the editor has focus).
+    #[cfg(any(target_os = "linux", windows))]
+    assert!(
+        matches!(policy_now(&dir), traction_daemon::Decision::Allow(_)),
+        "the control window is not capturable even before Resume; {}",
+        diagnosis(&dir)
+    );
     assert_eq!(frames(&dir), 0, "a Frame was grabbed during the pause");
     daemon.resume_device();
     #[cfg(any(target_os = "linux", windows))]
-    poll_until(
-        Duration::from_secs(60),
-        "a Frame after Resume (the control)",
-        || (frames(&dir) > 0).then_some(()),
-    );
+    {
+        // A fresh focused editor window right before waiting, as the
+        // `capture_policy` control does.
+        drop(window);
+        let _window = common::focus_window::FocusedWindow::open(
+            &common::focus_window::EDITOR,
+            Some(CAPTURABLE_TITLE),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while frames(&dir) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no Frame within 60 s after Resume (the control); {}",
+                diagnosis(&dir)
+            );
+            sleep(Duration::from_millis(200));
+        }
+    }
     daemon.shutdown();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+const CAPTURABLE_TITLE: &str = "main.rs - project - Visual Studio Code";
+
+/// The policy's answer for the real focused window, with the daemon's own
+/// activity reading.
+#[cfg(any(target_os = "linux", windows))]
+fn policy_now(dir: &Path) -> traction_daemon::Decision {
+    let activity =
+        traction_daemon::read_activity(dir, wall_ms() as u64, Duration::from_secs(365 * 86_400));
+    traction_daemon::decide(activity, traction_daemon::current_focus_snapshot())
+}
+
+/// What a failed control saw: activity, the policy on the focused window,
+/// and the Frame rows.
+#[cfg(any(target_os = "linux", windows))]
+fn diagnosis(dir: &Path) -> String {
+    let activity =
+        traction_daemon::read_activity(dir, wall_ms() as u64, Duration::from_secs(365 * 86_400));
+    let frames: i64 = Connection::open(dir.join(traction_daemon::DB_FILE))
+        .and_then(|db| db.query_row("SELECT count(*) FROM frame", [], |r| r.get(0)))
+        .unwrap_or(-1);
+    format!(
+        "activity {activity:?}; policy on the focused window {:?}; {frames} frame row(s)",
+        policy_now(dir)
+    )
+}
+
+/// The copied test binary runs this as the Windows helper window (see
+/// `common::focus_window`); in a normal run it returns at once.
+#[cfg(windows)]
+#[test]
+fn focus_window_helper() {
+    common::focus_window::helper_main();
 }

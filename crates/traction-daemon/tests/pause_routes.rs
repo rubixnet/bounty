@@ -14,9 +14,11 @@ const TWO_HOURS_MS: i64 = 2 * 60 * 60 * 1000;
 
 /// Every transport this OS serves, by name.
 fn transports(daemon: &TestDaemon) -> Vec<(&'static str, BusCaller)> {
-    let mut callers = vec![("http", daemon.caller())];
+    let http = ("http", daemon.caller());
     #[cfg(unix)]
-    callers.push(("socket", daemon.socket_caller()));
+    let callers = vec![http, ("socket", daemon.socket_caller())];
+    #[cfg(not(unix))]
+    let callers = vec![http];
     callers
 }
 
