@@ -77,11 +77,10 @@ tamper was already caught with a stable code leading the page (attack 4
 - Attack 2: no prompt-free real jiggler exists on macOS or Windows, so those
   runs emit `reason=no_prompt_free_injector` skips for the real sensor and
   only the reduced-tier signals (no credit, Zero-Change Stretch) are asserted.
-- Attack 2: the real X11 `xdotool` test has been compiled but not run on the
-  authoring Mac; its first real run is Linux CI (xvfb and
-  `TRACTION_REQUIRE_X11=1`). It has no explicit timeout around `xdotool` (the
-  loop is bounded to about 3 min wall clock). It does not assert pins or
-  colour; the server test covers those with seeded Presence Minutes.
+- Attack 2: the real X11 `xdotool` test ran for real in Linux CI (run
+  `47615860046`, Xvfb, `TRACTION_REQUIRE_X11=1`) and passed. It does not
+  assert pins or colour; the server test covers those with seeded Presence
+  Minutes.
 - Attack 3: the static-Frame thresholds (share 0.50, 4 frames, luma stddev
   2.0) are untuned against real idle desktops; a flat desktop can trip them
   (Yellow only). `skipped_frames` is reported but raises no pin. A panic in
@@ -106,8 +105,33 @@ as the walkthrough fixture) was not built.
 
 ## Sign-off status
 
-- Gate 1 (all 4 attacks detected and surfaced): the tests exist; the local
-  run is recorded in ticket 19. Linux CI (real OpenCode and X11) and macOS and
-  Windows CI results are pending.
-- Gate 2 (timed walkthrough): not run.
-- Nothing here is ticked; the human signs off at the Step 5 Exit Gate.
+- Gate 1 (all 4 attacks detected and surfaced): **green in CI run
+  `47615860046`** (`step-1e-controls` @ `7195279`, 11/11 jobs green), ticked
+  at human sign-off on 2026-12-06.
+  - Linux (`Rust (ubuntu-latest)`, under Xvfb, `TRACTION_REQUIRE_OPENCODE=1`,
+    `TRACTION_REQUIRE_X11=1`): attack 1 ran against a real OpenCode and
+    attack 2 drove a real X11 `xdotool` jiggler, no skip; every `attack1_` to
+    `attack4_` test passed.
+  - Linux (`Postgres 17 (ubuntu-latest)`, `TRACTION_REQUIRE_DB=1`): the
+    Postgres-backed server halves of attacks 1 to 4 ran for real and passed.
+  - macOS and Windows (`Rust`): every attack test passed. The two declared
+    skips were printed: `SKIPPED (attack 1 scripted opencode loop):
+    reason=no_opencode_binary` and `SKIPPED (attack 2 real jiggler on
+    macos|windows): reason=no_prompt_free_injector`. The reduced-tier attack 2
+    signals and `attack2_the_real_macos_and_windows_sensor_never_claims_injection`
+    ran and passed.
+- Gate 2 (timed walkthrough): not run; stays unticked.
+
+## Human dispositions of the open items (2026-12-06)
+
+Recorded at the Gate 1 sign-off so no Step 5 item stays undecided.
+
+| # | Open item | Disposition |
+|---|-----------|-------------|
+| a | No DB-level `DELETE` block on `verdicts` (TRUNCATE is guarded by `0014_verdicts_no_truncate.sql`; account deletion cascades into verdicts) | **Deferred to Step 6 hardening.** The account-deletion cascade stays as is. |
+| b | Attack 4f: a Vault swap through the honest exporter is Yellow `redacted_share` only, never Red | **Accepted as a v1 design limit.** A daemon-side `vault_hash_failed` marker is not built in v1. |
+| c | Attack 4g: the post-Anchor `unanchored_tail` has no size cap | **Tracked as a small post-merge / Step 6 follow-up.** |
+| d | Attack 3: static-Frame thresholds (share 0.50, 4 frames, luma stddev 2.0) untuned against real idle desktops | **Deferred to real-desktop dogfooding.** |
+| e | The server clock is not injectable; fixtures set `max_anchor_lag_ms` to 48 h in places | **Accepted as test-only tech debt.** The attack 4 tamper cases use the real lag policy. |
+| f | Project B' (the live OpenCode loop as a manual walkthrough fixture) not built | **Waived.** The live loop is covered by the automated attack 1 run on Ubuntu CI. |
+| g | `traction doctor` and `traction uninstall` (optional `5d`) | **Scheduled in Step 6 packaging.** |
