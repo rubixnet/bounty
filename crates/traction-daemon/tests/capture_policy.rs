@@ -533,6 +533,7 @@ mod gate3 {
         }
         let active_window = Duration::from_secs(100 * 365 * 86_400);
         let mut daemon = TestDaemon::start_with(|c| {
+            common::live_frames(c);
             c.capture.program = Some(BIN.into());
             c.capture.interval_override = Some(Duration::from_millis(300));
             c.capture.min_gap = Duration::from_millis(1);

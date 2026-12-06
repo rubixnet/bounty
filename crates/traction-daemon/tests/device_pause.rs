@@ -620,11 +620,12 @@ fn no_frame_is_grabbed_while_a_device_pause_runs_and_one_is_after_resume() {
         return;
     }
     #[cfg(any(target_os = "linux", windows))]
-    let window = common::focus_window::FocusedWindow::open(
+    let _window = common::focus_window::FocusedWindow::open(
         &common::focus_window::EDITOR,
         Some(CAPTURABLE_TITLE),
     );
     let mut daemon = TestDaemon::start_with(|c| {
+        common::live_frames(c);
         c.capture.program = Some(env!("CARGO_BIN_EXE_traction-daemon").into());
         c.capture.interval_override = Some(Duration::from_millis(300));
         c.capture.min_gap = Duration::from_millis(1);
@@ -653,16 +654,15 @@ fn no_frame_is_grabbed_while_a_device_pause_runs_and_one_is_after_resume() {
         diagnosis(&dir)
     );
     assert_eq!(frames(&dir), 0, "a Frame was grabbed during the pause");
+    // No child wrote a Vault file either, committed or not.
+    assert_eq!(
+        screenshots(&dir),
+        0,
+        "a screenshot was taken during the pause"
+    );
     daemon.resume_device();
     #[cfg(any(target_os = "linux", windows))]
     {
-        // A fresh focused editor window right before waiting, as the
-        // `capture_policy` control does.
-        drop(window);
-        let _window = common::focus_window::FocusedWindow::open(
-            &common::focus_window::EDITOR,
-            Some(CAPTURABLE_TITLE),
-        );
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while frames(&dir) == 0 {
             assert!(
@@ -674,6 +674,16 @@ fn no_frame_is_grabbed_while_a_device_pause_runs_and_one_is_after_resume() {
         }
     }
     daemon.shutdown();
+}
+
+/// Files in the Vault besides its key: Frame files, finished or partial.
+fn screenshots(dir: &Path) -> usize {
+    fs::read_dir(dir.join(traction_daemon::VAULT_DIR)).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name() != traction_daemon::VAULT_KEY_FILE)
+            .count()
+    })
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -700,14 +710,12 @@ fn diagnosis(dir: &Path) -> String {
     let frames: i64 = Connection::open(dir.join(traction_daemon::DB_FILE))
         .and_then(|db| db.query_row("SELECT count(*) FROM frame", [], |r| r.get(0)))
         .unwrap_or(-1);
-    let vault_files = fs::read_dir(dir.join(traction_daemon::VAULT_DIR))
-        .map(|entries| entries.count().to_string())
-        .unwrap_or_else(|e| format!("unreadable ({e})"));
+    let vault_files = screenshots(dir);
     let (first, dhash) = direct_capture(dir, None);
     let (chained, _) = direct_capture(dir, dhash.as_deref());
     format!(
         "activity {activity:?}; policy on the focused window {:?}; {frames} frame row(s); \
-         {vault_files} Vault file(s) before probing; a direct capture child reports {first}, \
+         {vault_files} Vault Frame file(s) before probing; a direct capture child reports {first}, \
          and chained on its dHash {chained}",
         policy_now(dir)
     )

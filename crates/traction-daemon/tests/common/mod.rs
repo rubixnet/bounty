@@ -251,6 +251,14 @@ pub fn fast_watcher(config: &mut DaemonConfig) {
     config.watcher.hold = Duration::from_secs(1);
 }
 
+/// For tests that read Frame Records while the daemon runs: commit every
+/// 50 ms. [`test_config`] commits every 60 s, and a Frame is a plain queued
+/// write, so with it a Frame captured in time can stay uncommitted (and
+/// invisible) past a 60 s wait.
+pub fn live_frames(config: &mut DaemonConfig) {
+    config.writer.commit_interval = Duration::from_millis(50);
+}
+
 /// A stored `FILE_MUTATION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationRow {

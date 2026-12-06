@@ -424,6 +424,7 @@ fn a_real_scheduled_capture_is_sealed_with_a_matching_frame_digest() {
         Some("main.rs - project - Visual Studio Code"),
     );
     let mut daemon = TestDaemon::start_with(|c| {
+        common::live_frames(c);
         c.capture.program = Some(BIN.into());
         c.capture.interval_override = Some(Duration::from_millis(300));
         c.capture.min_gap = Duration::from_millis(1);
