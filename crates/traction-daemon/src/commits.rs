@@ -56,6 +56,7 @@ impl Default for CommitSettings {
 
 enum Msg {
     Watch { project_id: String, folder: PathBuf },
+    ObserveHeads(Sender<String>),
     Stop,
 }
 
@@ -91,6 +92,13 @@ impl CommitObserver {
         CommitWatch(self.tx.clone())
     }
 
+    /// A test seam for HEAD changes that do not produce a Commit Observation.
+    pub(crate) fn head_updates(&self) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(Msg::ObserveHeads(tx));
+        rx
+    }
+
     /// Stops the thread and waits for it (dropping its writer sender).
     pub fn stop(self) -> thread::Result<()> {
         let _ = self.tx.send(Msg::Stop);
@@ -124,19 +132,29 @@ pub fn spawn(
         .name("traction-commits".to_owned())
         .spawn(move || {
             let mut tracked: HashMap<PathBuf, Tracked> = HashMap::new();
+            let mut head_updates = None;
             loop {
                 match rx.recv_timeout(settings.poll) {
                     Ok(Msg::Watch { project_id, folder }) => {
                         track(&git, &mut tracked, project_id, folder);
                         published.store(tracked.len(), Ordering::Release);
                     }
+                    Ok(Msg::ObserveHeads(tx)) => head_updates = Some(tx),
                     Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {
                         for t in tracked.values_mut() {
+                            let previous = head_updates.as_ref().map(|_| t.head.clone());
                             if let Some(commit) = poll(rules, &git, t, now_ms())
                                 && writer.send(WriteOp::Commit(commit)).is_err()
                             {
                                 return;
+                            }
+                            if let (Some(tx), Some(previous), Some(head)) =
+                                (&head_updates, previous, &t.head)
+                                && previous.as_ref() != Some(head)
+                                && tx.send(head.clone()).is_err()
+                            {
+                                head_updates = None;
                             }
                         }
                     }

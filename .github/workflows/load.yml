@@ -12,6 +12,15 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      db_max_connections:
+        description: Postgres connections in the server pool
+        type: choice
+        default: "16"
+        options:
+          - "8"
+          - "16"
+          - "32"
 
 permissions:
   contents: read
@@ -45,6 +54,7 @@ jobs:
       - name: Disk before the run
         run: df -h /
       - name: Run the full-scale load test
+        if: github.event_name == 'schedule'
         run: |
           mkdir -p report
           target/release/load \
@@ -52,19 +62,33 @@ jobs:
             --devices 15488 --seed-buckets 6600000 \
             --max-p95-ms 50 --max-rss-mb 512 \
             --report report/gate1-load-report.json
+      - name: Run the full-scale load ladder
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TRACTION_DB_MAX_CONNECTIONS: ${{ inputs.db_max_connections }}
+        run: |
+          mkdir -p report
+          target/release/load \
+            --database-url postgres://postgres:postgres@localhost:5432/postgres \
+            --devices 15488 --seed-buckets 6600000 --peak-devices 1530 \
+            --interval-ms 15300 --interval-ms 7650 --interval-ms 3825 --interval-ms 2000 \
+            --max-p95-ms 50 --max-rss-mb 512 \
+            --report report/gate1-load-report.json
       - name: Summarize
         if: always()
         run: |
-          if [ -f report/gate1-load-report.json ]; then
+          for suffix in '' -15300ms -7650ms -3825ms -2000ms; do
+            file="report/gate1-load-report${suffix}.json"
+            [ -f "$file" ] || continue
             echo '### Gate 1 load report' >> "$GITHUB_STEP_SUMMARY"
             echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat report/gate1-load-report.json >> "$GITHUB_STEP_SUMMARY"
+            cat "$file" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          done
       - name: Publish the report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gate1-load-report
-          path: report/gate1-load-report.json
+          path: report/gate1-load-report*.json
           if-no-files-found: warn

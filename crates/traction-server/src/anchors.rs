@@ -7,12 +7,14 @@
 //! The server never runs chain verification here (`docs/adr/0004`).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use sqlx::PgConnection;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use sqlx::{Acquire, PgConnection};
 use traction_core::sync::{
     AnchorStatus, HeartbeatRequest, HeartbeatResponse, ItemKind, ItemRef, ProjectMeta,
     RejectedItem, SyncMode, TimelineMark, codes, validate_project_id, validate_rollup,
@@ -35,6 +37,29 @@ pub struct Classified {
     pub rollups: Vec<ActivityRollup>,
     pub marks: Vec<TimelineMark>,
     pub rejected: Vec<RejectedItem>,
+}
+
+impl Classified {
+    fn accepted(&self) -> Vec<ItemRef> {
+        self.buckets
+            .iter()
+            .map(|bucket| ItemRef {
+                kind: ItemKind::WorkBucket,
+                start_ms: bucket.minute_start_ms,
+                project_id: Some(bucket.project_id.clone()),
+            })
+            .chain(self.rollups.iter().map(|rollup| ItemRef {
+                kind: ItemKind::ActivityRollup,
+                start_ms: rollup.window_start_ms,
+                project_id: None,
+            }))
+            .chain(self.marks.iter().map(|mark| ItemRef {
+                kind: ItemKind::TimelineMark,
+                start_ms: mark.minute_start_ms,
+                project_id: Some(mark.project_id.clone()),
+            }))
+            .collect()
+    }
 }
 
 /// The timing tags for a bucket whose minute ended at `end_ms`, first
@@ -277,7 +302,7 @@ pub async fn post_anchors(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<HeartbeatResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let device = authenticate(&state, &headers).await?;
     let now_us = (state.clock)();
     if let Err(retry_after) = state.limiter.check(&device.id, now_us / 1000) {
@@ -316,15 +341,20 @@ pub async fn post_anchors(
     let classified = classify(&request, now_ms, policy);
     ensure_partitions(&state, &months_needed(&classified, now_ms)).await?;
 
-    let mut tx = state.pool.begin().await?;
+    let acquire_started = state.config.server.benchmark_timing.then(Instant::now);
+    let mut conn = state.pool.acquire().await?;
+    let pool_acquire = acquire_started.map(|started| started.elapsed());
+    let transaction_started = state.config.server.benchmark_timing.then(Instant::now);
+    let mut tx = conn.begin().await?;
     // One heartbeat at a time per device: makes the (device, key_id, seq)
     // check-then-insert atomic and `server_received_at` monotonic.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(&device.id)
         .execute(&mut *tx)
         .await?;
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT entry_hash FROM anchors WHERE device_id = $1 AND key_id = $2 AND seq = $3",
+    let existing: Option<(String, i64)> = sqlx::query_as(
+        "SELECT entry_hash, server_received_us FROM anchors
+         WHERE device_id = $1 AND key_id = $2 AND seq = $3",
     )
     .bind(&device.id)
     .bind(request.tip.key_id.as_str())
@@ -332,21 +362,10 @@ pub async fn post_anchors(
     .fetch_optional(&mut *tx)
     .await?;
     let (status, received_us) = match existing {
-        Some(hash) if hash != request.tip.entry_hash => {
+        Some((hash, _)) if hash != request.tip.entry_hash => {
             return Err(ApiError::new(StatusCode::CONFLICT, codes::ANCHOR_CONFLICT));
         }
-        Some(_) => {
-            let us: i64 = sqlx::query_scalar(
-                "SELECT server_received_us FROM anchors
-                 WHERE device_id = $1 AND key_id = $2 AND seq = $3",
-            )
-            .bind(&device.id)
-            .bind(request.tip.key_id.as_str())
-            .bind(seq)
-            .fetch_one(&mut *tx)
-            .await?;
-            (AnchorStatus::Duplicate, u64::try_from(us).unwrap_or(0))
-        }
+        Some((_, us)) => (AnchorStatus::Duplicate, u64::try_from(us).unwrap_or(0)),
         None => {
             let last: Option<i64> = sqlx::query_scalar(
                 "SELECT max(server_received_us) FROM anchors WHERE device_id = $1",
@@ -406,43 +425,28 @@ pub async fn post_anchors(
         .execute(&mut *tx)
         .await?;
 
-    let mut accepted = Vec::new();
-    for bucket in &classified.buckets {
-        let timing = timing_for(
-            request.sync_mode,
-            bucket.minute_start_ms + MINUTE_MS,
-            received_us / 1000,
-            policy,
-        );
-        store::insert_bucket_timed(&mut tx, &device.user_id, &device.id, bucket, timing)
-            .await
-            .map_err(store_error)?;
-        accepted.push(ItemRef {
-            kind: ItemKind::WorkBucket,
-            start_ms: bucket.minute_start_ms,
-            project_id: Some(bucket.project_id.clone()),
-        });
-    }
-    for rollup in &classified.rollups {
-        store::insert_rollup(&mut tx, &device.user_id, &device.id, rollup)
-            .await
-            .map_err(store_error)?;
-        accepted.push(ItemRef {
-            kind: ItemKind::ActivityRollup,
-            start_ms: rollup.window_start_ms,
-            project_id: None,
-        });
-    }
-    for mark in &classified.marks {
-        store::insert_mark(&mut tx, &device.user_id, &device.id, mark)
-            .await
-            .map_err(store_error)?;
-        accepted.push(ItemRef {
-            kind: ItemKind::TimelineMark,
-            start_ms: mark.minute_start_ms,
-            project_id: Some(mark.project_id.clone()),
-        });
-    }
+    let timed_buckets: Vec<_> = classified
+        .buckets
+        .iter()
+        .map(|bucket| {
+            let timing = timing_for(
+                request.sync_mode,
+                bucket.minute_start_ms + MINUTE_MS,
+                received_us / 1000,
+                policy,
+            );
+            (bucket, timing)
+        })
+        .collect();
+    store::insert_buckets(&mut tx, &device.user_id, &device.id, &timed_buckets)
+        .await
+        .map_err(store_error)?;
+    store::insert_rollups(&mut tx, &device.user_id, &device.id, &classified.rollups)
+        .await
+        .map_err(store_error)?;
+    store::insert_marks(&mut tx, &device.user_id, &device.id, &classified.marks)
+        .await
+        .map_err(store_error)?;
     for meta in &request.projects {
         if validate_project_id(&meta.project_id).is_ok() {
             upsert_project(&mut tx, &device.user_id, meta, now_ms).await?;
@@ -456,6 +460,8 @@ pub async fn post_anchors(
     )
     .await?;
     tx.commit().await?;
+    let transaction = transaction_started.map(|started| started.elapsed());
+    drop(conn);
 
     // The totals re-read the user's month: only worth it for an open stream.
     if !classified.buckets.is_empty() && state.fanout.has_subscribers(&device.user_id) {
@@ -464,13 +470,26 @@ pub async fn post_anchors(
             .fanout
             .publish(&device.user_id, LiveEvent::Totals(totals));
     }
-    Ok(Json(HeartbeatResponse {
+    let mut response = Json(HeartbeatResponse {
         anchor: status,
         server_received_at_ms: received_us / 1000,
-        accepted,
+        accepted: classified.accepted(),
         rejected: classified.rejected,
         capture_nonce: Some(capture_nonce),
-    }))
+    })
+    .into_response();
+    if let (Some(pool_acquire), Some(transaction)) = (pool_acquire, transaction) {
+        let timing = format!(
+            "pool-acquire;dur={:.3}, transaction;dur={:.3}",
+            pool_acquire.as_secs_f64() * 1000.0,
+            transaction.as_secs_f64() * 1000.0,
+        );
+        response.headers_mut().insert(
+            "server-timing",
+            HeaderValue::from_str(&timing).expect("numeric Server-Timing header"),
+        );
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -592,6 +611,54 @@ mod tests {
                 "invalid_project_id",
                 "window_after_tip",
                 "window_too_old"
+            ]
+        );
+    }
+
+    #[test]
+    fn batched_anchor_writes_acknowledge_every_valid_item_in_request_order() {
+        let mut request = request(NOW, vec![bucket(NOW), bucket(NOW - MINUTE_MS), bucket(NOW)]);
+        request.activity_rollups = [NOW, NOW - WINDOW]
+            .map(|window_start_ms| ActivityRollup {
+                window_start_ms,
+                ruleset_id: "traction-rules/1".into(),
+                minutes_observed: 2,
+                category_share_milli: Default::default(),
+                switch_rate_milli: 0,
+                mean_cadence_entropy_milli: None,
+                injected_ratio_milli: None,
+                telemetry_tier: TelemetryTier::Full,
+            })
+            .to_vec();
+        request.timeline_marks = [NOW + MINUTE_MS, NOW]
+            .map(|minute_start_ms| TimelineMark {
+                project_id: request.work_buckets[0].project_id.clone(),
+                minute_start_ms,
+                mutations_manual: 1,
+                mutations_harness: 0,
+                turns_started: 0,
+                tool_failures: 0,
+                harnesses: vec![],
+            })
+            .to_vec();
+
+        let classified = classify(&request, NOW, &AnchorPolicy::default());
+        assert!(classified.rejected.is_empty());
+        let accepted: Vec<_> = classified
+            .accepted()
+            .into_iter()
+            .map(|item| (item.kind, item.start_ms))
+            .collect();
+        assert_eq!(
+            accepted,
+            [
+                (ItemKind::WorkBucket, NOW),
+                (ItemKind::WorkBucket, NOW - MINUTE_MS),
+                (ItemKind::WorkBucket, NOW),
+                (ItemKind::ActivityRollup, NOW),
+                (ItemKind::ActivityRollup, NOW - WINDOW),
+                (ItemKind::TimelineMark, NOW + MINUTE_MS),
+                (ItemKind::TimelineMark, NOW),
             ]
         );
     }

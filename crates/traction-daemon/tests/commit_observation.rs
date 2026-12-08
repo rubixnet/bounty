@@ -30,15 +30,6 @@ fn watching_daemon_with(adjust: impl FnOnce(&mut DaemonConfig)) -> TestDaemon {
     })
 }
 
-/// Spaces two Git operations by more than a poll so the observer sees them
-/// as separate transitions. It proves nothing by itself: no assertion may
-/// rely on "nothing happened during the wait"; negative claims are checked
-/// after a later, known commit has been observed (the observer handles a
-/// worktree's transitions in order).
-fn settle() {
-    std::thread::sleep(Duration::from_millis(250));
-}
-
 fn observed(db: &Connection) -> Vec<(String, String)> {
     let mut stmt = db
         .prepare("SELECT project_id, commit_oid FROM commit_observation ORDER BY observed_ms")
@@ -118,11 +109,16 @@ fn branch_switches_pulls_resets_and_amends_are_not_commits() {
     commit(&other, "pushed from the other clone");
     git(&other, &["push", "-q", "origin", "main"]);
 
+    let head_updates = daemon.commit_head_updates();
     register(&daemon, &watched);
 
     let step = |args: &[&str]| {
         git(&watched, args);
-        settle();
+        let expected = git_output(&watched, &["rev-parse", "HEAD"]);
+        let processed = head_updates
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("waiting for HEAD {expected} after {args:?}: {error}"));
+        assert_eq!(processed, expected, "HEAD after {args:?}");
     };
     step(&["checkout", "-q", "side"]);
     step(&["switch", "-q", "main"]);
@@ -137,7 +133,7 @@ fn branch_switches_pulls_resets_and_amends_are_not_commits() {
     let db = daemon.live_db();
     let rows = poll_until(Duration::from_secs(10), "the real commit", || {
         let rows = observed(&db);
-        (!rows.is_empty()).then_some(rows)
+        rows.iter().any(|(_, seen)| *seen == oid).then_some(rows)
     });
     // The real commit comes after every operation above and the observer
     // handles them in order, so anything wrongly counted is already stored.
