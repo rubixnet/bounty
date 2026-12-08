@@ -1,7 +1,11 @@
 //! X11 `GetImage` of the root window of the default screen. Wayland (no
 //! `DISPLAY`) is `unsupported`; the portal is never tried.
 
+use std::fmt;
+use std::num::ParseIntError;
+
 use x11rb::connection::Connection;
+use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
 use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, ImageFormat, ImageOrder};
 use x11rb::rust_connection::RustConnection;
 
@@ -9,12 +13,66 @@ use super::{Bgra, Focus, GrabError};
 use crate::capture::policy::{FocusSnapshot, TitleRead, X11TitleEncoding};
 use crate::presence::platform::linux::{Session, choose};
 
-fn connect() -> Result<(RustConnection, usize), GrabError> {
+enum X11GrabError {
+    NoX11,
+    Connect(ConnectError),
+    InvalidScreenIndex(ParseIntError),
+    NonDefaultScreen {
+        requested: usize,
+        default: usize,
+    },
+    MissingScreen {
+        index: usize,
+        available: usize,
+    },
+    UnsupportedPixelFormat {
+        depth: u8,
+        bits_per_pixel: Option<u8>,
+        byte_order: ImageOrder,
+    },
+    GetImageRequest(ConnectionError),
+    GetImageReply(ReplyError),
+    UnexpectedImageLength {
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for X11GrabError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoX11 => f.write_str("no X11 session"),
+            Self::Connect(error) => write!(f, "X11 connection failed: {error:?}"),
+            Self::InvalidScreenIndex(error) => write!(f, "invalid X11 screen index: {error}"),
+            Self::NonDefaultScreen { requested, default } => {
+                write!(f, "requested X11 screen {requested}, default is {default}")
+            }
+            Self::MissingScreen { index, available } => {
+                write!(f, "X11 setup has {available} screens and no screen {index}")
+            }
+            Self::UnsupportedPixelFormat {
+                depth,
+                bits_per_pixel,
+                byte_order,
+            } => write!(
+                f,
+                "unsupported X11 pixel format (depth {depth}, bpp {bits_per_pixel:?}, byte order {byte_order:?})"
+            ),
+            Self::GetImageRequest(error) => write!(f, "sending GetImage failed: {error:?}"),
+            Self::GetImageReply(error) => write!(f, "GetImage reply failed: {error:?}"),
+            Self::UnexpectedImageLength { expected, actual } => {
+                write!(f, "GetImage returned {actual} bytes, expected {expected}")
+            }
+        }
+    }
+}
+
+fn connect() -> Result<(RustConnection, usize), X11GrabError> {
     let display = std::env::var_os("DISPLAY");
     let wayland = std::env::var_os("WAYLAND_DISPLAY");
     match choose(display.as_deref(), wayland.as_deref()) {
-        Session::X11 => RustConnection::connect(None).map_err(|_| GrabError::Error),
-        Session::NoX11 => Err(GrabError::Unsupported),
+        Session::X11 => RustConnection::connect(None).map_err(X11GrabError::Connect),
+        Session::NoX11 => Err(X11GrabError::NoX11),
     }
 }
 
@@ -141,13 +199,31 @@ pub fn snapshot() -> Option<FocusSnapshot> {
 }
 
 pub fn grab(display: &str) -> Result<Bgra, GrabError> {
+    grab_with_details(display).map_err(|error| match error {
+        X11GrabError::NoX11 | X11GrabError::UnsupportedPixelFormat { .. } => GrabError::Unsupported,
+        _ => GrabError::Error,
+    })
+}
+
+fn grab_with_details(display: &str) -> Result<Bgra, X11GrabError> {
     let (conn, default_screen) = connect()?;
-    let screen_index = display.parse::<usize>().map_err(|_| GrabError::Error)?;
+    let screen_index = display
+        .parse::<usize>()
+        .map_err(X11GrabError::InvalidScreenIndex)?;
     if screen_index != default_screen {
-        return Err(GrabError::Error);
+        return Err(X11GrabError::NonDefaultScreen {
+            requested: screen_index,
+            default: default_screen,
+        });
     }
     let setup = conn.setup();
-    let screen = setup.roots.get(screen_index).ok_or(GrabError::Error)?;
+    let screen = setup
+        .roots
+        .get(screen_index)
+        .ok_or(X11GrabError::MissingScreen {
+            index: screen_index,
+            available: setup.roots.len(),
+        })?;
     let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
     let bpp = setup
         .pixmap_formats
@@ -156,16 +232,21 @@ pub fn grab(display: &str) -> Result<Bgra, GrabError> {
         .map(|f| f.bits_per_pixel);
     // Only the 24/32-bit little-endian TrueColor layout (BGRX) is read.
     if bpp != Some(32) || setup.image_byte_order != ImageOrder::LSB_FIRST {
-        return Err(GrabError::Unsupported);
+        return Err(X11GrabError::UnsupportedPixelFormat {
+            depth: screen.root_depth,
+            bits_per_pixel: bpp,
+            byte_order: setup.image_byte_order,
+        });
     }
     let reply = conn
         .get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, width, height, !0)
-        .map_err(|_| GrabError::Error)?
+        .map_err(X11GrabError::GetImageRequest)?
         .reply()
-        .map_err(|_| GrabError::Error)?;
+        .map_err(X11GrabError::GetImageReply)?;
     let expected = usize::from(width) * usize::from(height) * 4;
-    if reply.data.len() != expected {
-        return Err(GrabError::Error);
+    let actual = reply.data.len();
+    if actual != expected {
+        return Err(X11GrabError::UnexpectedImageLength { expected, actual });
     }
     Ok(Bgra {
         width: u32::from(width),
@@ -187,8 +268,11 @@ mod tests {
             return;
         }
         let focus = focus().expect("an X display has a focus");
-        let image = grab(&focus.display).unwrap_or_else(|e| {
-            panic!("the real X11 grab failed ({e:?}); {}", why(&focus.display))
+        let image = grab_with_details(&focus.display).unwrap_or_else(|error| {
+            panic!(
+                "the real X11 grab failed for screen {:?}: {error}",
+                focus.display
+            )
         });
         assert!(image.width > 0 && image.height > 0);
         assert_eq!(
@@ -199,44 +283,5 @@ mod tests {
             matches!(grab("7"), Err(GrabError::Error)),
             "an unknown screen"
         );
-    }
-
-    /// The same steps as [`grab`], each with its own error, for a failure
-    /// message: [`GrabError`] carries no detail by design.
-    fn why(display: &str) -> String {
-        let (conn, default_screen) = match RustConnection::connect(None) {
-            Ok(connected) => connected,
-            Err(e) => return format!("a second connect fails: {e}"),
-        };
-        let setup = conn.setup();
-        let Some(screen) = setup.roots.get(default_screen) else {
-            return format!("no screen {default_screen}");
-        };
-        let bpp = setup
-            .pixmap_formats
-            .iter()
-            .find(|f| f.depth == screen.root_depth)
-            .map(|f| f.bits_per_pixel);
-        let shape = format!(
-            "display {display:?}, default screen {default_screen}, {}x{} depth {} bpp {bpp:?}, \
-             byte order {:?}",
-            screen.width_in_pixels,
-            screen.height_in_pixels,
-            screen.root_depth,
-            setup.image_byte_order
-        );
-        let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
-        let again = match conn.get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, w, h, !0) {
-            Err(e) => format!("sending GetImage fails: {e}"),
-            Ok(cookie) => match cookie.reply() {
-                Err(e) => format!("GetImage fails: {e:?}"),
-                Ok(reply) => format!(
-                    "a second GetImage returns {} bytes (expected {})",
-                    reply.data.len(),
-                    usize::from(w) * usize::from(h) * 4
-                ),
-            },
-        };
-        format!("{shape}; {again}")
     }
 }
