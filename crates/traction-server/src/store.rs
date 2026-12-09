@@ -2,6 +2,7 @@
 //! back to exactly the struct that was stored, so the later submission
 //! cross-check is plain struct equality. Runtime `sqlx::query` only.
 
+use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection};
 use traction_core::sync::TimelineMark;
 use traction_core::{ActivityRollup, CategoryShareMilli, StruggleAxes, TelemetryTier, WorkBucket};
@@ -126,32 +127,59 @@ pub struct Timing {
     pub offline_buffered: bool,
 }
 
+fn column<'a, Row, T>(rows: &'a [Row], get: impl FnMut(&'a Row) -> T) -> Vec<T> {
+    rows.iter().map(get).collect()
+}
+
 /// Stores one Timeline Mark (unsigned); `false` when already stored.
 pub async fn insert_mark(
     conn: &mut PgConnection,
     user_id: &str,
     device_id: &str,
-    m: &TimelineMark,
+    mark: &TimelineMark,
 ) -> Result<bool, StoreError> {
-    let harnesses: Vec<&str> = m.harnesses.iter().map(|h| h.as_str()).collect();
+    Ok(insert_marks(conn, user_id, device_id, std::slice::from_ref(mark)).await? == 1)
+}
+
+/// Inserts a heartbeat's Timeline Marks and returns the number of new rows.
+pub(crate) async fn insert_marks(
+    conn: &mut PgConnection,
+    user_id: &str,
+    device_id: &str,
+    marks: &[TimelineMark],
+) -> Result<u64, StoreError> {
+    if marks.is_empty() {
+        return Ok(0);
+    }
+    let minutes = marks
+        .iter()
+        .map(|m| to_i64(m.minute_start_ms))
+        .collect::<Result<Vec<_>, _>>()?;
+    // JSON arrays preserve each mark's harness list, including empty lists
+    // and differing lengths, when bound as one Postgres array.
     let result = sqlx::query(
         "INSERT INTO timeline_marks (user_id, device_id, project_id, minute_start_ms,
             mutations_manual, mutations_harness, turns_started, tool_failures, harnesses)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         SELECT $1, $2, project_id, minute_start_ms, mutations_manual, mutations_harness,
+                turns_started, tool_failures, ARRAY(SELECT jsonb_array_elements_text(harnesses))
+         FROM UNNEST($3::text[], $4::bigint[], $5::bigint[], $6::bigint[],
+                     $7::bigint[], $8::bigint[], $9::jsonb[])
+            AS mark(project_id, minute_start_ms, mutations_manual, mutations_harness,
+                    turns_started, tool_failures, harnesses)
          ON CONFLICT DO NOTHING",
     )
     .bind(user_id)
     .bind(device_id)
-    .bind(&m.project_id)
-    .bind(to_i64(m.minute_start_ms)?)
-    .bind(i64::from(m.mutations_manual))
-    .bind(i64::from(m.mutations_harness))
-    .bind(i64::from(m.turns_started))
-    .bind(i64::from(m.tool_failures))
-    .bind(harnesses)
+    .bind(column(marks, |m| m.project_id.as_str()))
+    .bind(minutes)
+    .bind(column(marks, |m| i64::from(m.mutations_manual)))
+    .bind(column(marks, |m| i64::from(m.mutations_harness)))
+    .bind(column(marks, |m| i64::from(m.turns_started)))
+    .bind(column(marks, |m| i64::from(m.tool_failures)))
+    .bind(column(marks, |m| Json(&m.harnesses)))
     .execute(conn)
     .await?;
-    Ok(result.rows_affected() == 1)
+    Ok(result.rows_affected())
 }
 
 /// Stores one bucket; `false` when that `(device, project, minute, ruleset)`
@@ -173,6 +201,29 @@ pub async fn insert_bucket_timed(
     b: &WorkBucket,
     timing: Timing,
 ) -> Result<bool, StoreError> {
+    Ok(insert_buckets(conn, user_id, device_id, &[(b, timing)]).await? == 1)
+}
+
+/// Inserts a heartbeat's Work Buckets and returns the number of new rows.
+pub(crate) async fn insert_buckets(
+    conn: &mut PgConnection,
+    user_id: &str,
+    device_id: &str,
+    buckets: &[(&WorkBucket, Timing)],
+) -> Result<u64, StoreError> {
+    if buckets.is_empty() {
+        return Ok(0);
+    }
+    let minutes = buckets
+        .iter()
+        .map(|(b, _)| to_i64(b.minute_start_ms))
+        .collect::<Result<Vec<_>, _>>()?;
+    let wait_ms = buckets
+        .iter()
+        .map(|(b, _)| to_i64(b.permission_wait_ms))
+        .collect::<Result<Vec<_>, _>>()?;
+    // One array per column keeps the number of bind parameters constant,
+    // even when the heartbeat carries a large offline backlog.
     let result = sqlx::query(
         "INSERT INTO work_buckets (user_id, device_id, project_id, minute_start_ms, ruleset_id,
             agent_compute_sec, idle_autonomous_sec, human_active_sec, permission_wait_ms,
@@ -180,38 +231,51 @@ pub async fn insert_bucket_timed(
             telemetry_tier, tier_limited, axis_steering, axis_specificity, axis_friction,
             axis_comfort_delta, verified_struggle, struggle_credit_sec,
             late_anchor, offline_buffered, file_mutations, agent_cloud_sec)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
-                 $24,$25)
+         SELECT $1, $2, bucket.*
+         FROM UNNEST($3::text[], $4::bigint[], $5::text[], $6::bigint[], $7::bigint[],
+                     $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[],
+                     $12::boolean[], $13::boolean[], $14::text[], $15::boolean[],
+                     $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[],
+                     $20::bigint[], $21::bigint[], $22::boolean[], $23::boolean[],
+                     $24::bigint[], $25::bigint[]) AS bucket
          ON CONFLICT DO NOTHING",
     )
     .bind(user_id)
     .bind(device_id)
-    .bind(&b.project_id)
-    .bind(to_i64(b.minute_start_ms)?)
-    .bind(&b.ruleset_id)
-    .bind(i64::from(b.agent_compute_sec))
-    .bind(i64::from(b.idle_autonomous_sec))
-    .bind(i64::from(b.human_active_sec))
-    .bind(to_i64(b.permission_wait_ms)?)
-    .bind(i64::from(b.commits_human))
-    .bind(i64::from(b.commits_agent))
-    .bind(b.injected_hid_detected)
-    .bind(b.auto_approver_suspected)
-    .bind(tier_text(b.telemetry_tier))
-    .bind(b.tier_limited)
-    .bind(i64::from(b.struggle_axes.steering))
-    .bind(i64::from(b.struggle_axes.specificity))
-    .bind(i64::from(b.struggle_axes.friction))
-    .bind(i64::from(b.struggle_axes.comfort_delta))
-    .bind(i64::from(b.verified_struggle))
-    .bind(i64::from(b.struggle_credit_sec))
-    .bind(timing.late_anchor)
-    .bind(timing.offline_buffered)
-    .bind(b.file_mutations.map(i64::from))
-    .bind(b.agent_cloud_sec.map(i64::from))
+    .bind(column(buckets, |(b, _)| b.project_id.as_str()))
+    .bind(minutes)
+    .bind(column(buckets, |(b, _)| b.ruleset_id.as_str()))
+    .bind(column(buckets, |(b, _)| i64::from(b.agent_compute_sec)))
+    .bind(column(buckets, |(b, _)| i64::from(b.idle_autonomous_sec)))
+    .bind(column(buckets, |(b, _)| i64::from(b.human_active_sec)))
+    .bind(wait_ms)
+    .bind(column(buckets, |(b, _)| i64::from(b.commits_human)))
+    .bind(column(buckets, |(b, _)| i64::from(b.commits_agent)))
+    .bind(column(buckets, |(b, _)| b.injected_hid_detected))
+    .bind(column(buckets, |(b, _)| b.auto_approver_suspected))
+    .bind(column(buckets, |(b, _)| tier_text(b.telemetry_tier)))
+    .bind(column(buckets, |(b, _)| b.tier_limited))
+    .bind(column(buckets, |(b, _)| {
+        i64::from(b.struggle_axes.steering)
+    }))
+    .bind(column(buckets, |(b, _)| {
+        i64::from(b.struggle_axes.specificity)
+    }))
+    .bind(column(buckets, |(b, _)| {
+        i64::from(b.struggle_axes.friction)
+    }))
+    .bind(column(buckets, |(b, _)| {
+        i64::from(b.struggle_axes.comfort_delta)
+    }))
+    .bind(column(buckets, |(b, _)| i64::from(b.verified_struggle)))
+    .bind(column(buckets, |(b, _)| i64::from(b.struggle_credit_sec)))
+    .bind(column(buckets, |(_, timing)| timing.late_anchor))
+    .bind(column(buckets, |(_, timing)| timing.offline_buffered))
+    .bind(column(buckets, |(b, _)| b.file_mutations.map(i64::from)))
+    .bind(column(buckets, |(b, _)| b.agent_cloud_sec.map(i64::from)))
     .execute(conn)
     .await?;
-    Ok(result.rows_affected() == 1)
+    Ok(result.rows_affected())
 }
 
 /// A device's stored buckets, oldest first.
@@ -276,33 +340,61 @@ pub async fn insert_rollup(
     conn: &mut PgConnection,
     user_id: &str,
     device_id: &str,
-    r: &ActivityRollup,
+    rollup: &ActivityRollup,
 ) -> Result<bool, StoreError> {
+    Ok(insert_rollups(conn, user_id, device_id, std::slice::from_ref(rollup)).await? == 1)
+}
+
+/// Inserts a heartbeat's Activity Rollups and returns the number of new rows.
+pub(crate) async fn insert_rollups(
+    conn: &mut PgConnection,
+    user_id: &str,
+    device_id: &str,
+    rollups: &[ActivityRollup],
+) -> Result<u64, StoreError> {
+    if rollups.is_empty() {
+        return Ok(0);
+    }
+    let windows = rollups
+        .iter()
+        .map(|r| to_i64(r.window_start_ms))
+        .collect::<Result<Vec<_>, _>>()?;
     let result = sqlx::query(
         "INSERT INTO activity_rollups (user_id, device_id, window_start_ms, ruleset_id,
             minutes_observed, share_ide, share_terminal, share_browser, share_ai_desktop,
             share_other, switch_rate_milli, mean_cadence_entropy_milli, injected_ratio_milli,
             telemetry_tier)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         SELECT $1, $2, rollup.*
+         FROM UNNEST($3::bigint[], $4::text[], $5::bigint[], $6::bigint[], $7::bigint[],
+                     $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[],
+                     $13::bigint[], $14::text[]) AS rollup
          ON CONFLICT DO NOTHING",
     )
     .bind(user_id)
     .bind(device_id)
-    .bind(to_i64(r.window_start_ms)?)
-    .bind(&r.ruleset_id)
-    .bind(i64::from(r.minutes_observed))
-    .bind(i64::from(r.category_share_milli.ide))
-    .bind(i64::from(r.category_share_milli.terminal))
-    .bind(i64::from(r.category_share_milli.browser))
-    .bind(i64::from(r.category_share_milli.ai_desktop))
-    .bind(i64::from(r.category_share_milli.other))
-    .bind(i64::from(r.switch_rate_milli))
-    .bind(r.mean_cadence_entropy_milli.map(i64::from))
-    .bind(r.injected_ratio_milli.map(i64::from))
-    .bind(tier_text(r.telemetry_tier))
+    .bind(windows)
+    .bind(column(rollups, |r| r.ruleset_id.as_str()))
+    .bind(column(rollups, |r| i64::from(r.minutes_observed)))
+    .bind(column(rollups, |r| i64::from(r.category_share_milli.ide)))
+    .bind(column(rollups, |r| {
+        i64::from(r.category_share_milli.terminal)
+    }))
+    .bind(column(rollups, |r| {
+        i64::from(r.category_share_milli.browser)
+    }))
+    .bind(column(rollups, |r| {
+        i64::from(r.category_share_milli.ai_desktop)
+    }))
+    .bind(column(rollups, |r| i64::from(r.category_share_milli.other)))
+    .bind(column(rollups, |r| i64::from(r.switch_rate_milli)))
+    .bind(column(rollups, |r| {
+        r.mean_cadence_entropy_milli.map(i64::from)
+    }))
+    .bind(column(rollups, |r| r.injected_ratio_milli.map(i64::from)))
+    .bind(column(rollups, |r| tier_text(r.telemetry_tier)))
     .execute(conn)
     .await?;
-    Ok(result.rows_affected() == 1)
+    Ok(result.rows_affected())
 }
 
 pub async fn fetch_rollups(

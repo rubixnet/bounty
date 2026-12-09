@@ -475,6 +475,13 @@ impl DaemonHandle {
             .map_or(0, CommitObserver::baselined_worktrees)
     }
 
+    /// Subscribe before registering a test worktree. Each notification comes
+    /// after processing the HEAD change and queueing any Commit Observation.
+    #[doc(hidden)]
+    pub fn commit_head_updates(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        self.commits.as_ref().map(CommitObserver::head_updates)
+    }
+
     /// Starts a Device Pause at `from_ms` (now), lasting `length_ms`
     /// (`None` = until Resume). Repeating it while paused replaces the
     /// planned end. Blocks until the Router has applied and committed it;

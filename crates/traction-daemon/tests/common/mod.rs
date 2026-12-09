@@ -169,6 +169,14 @@ impl TestDaemon {
         });
     }
 
+    pub fn commit_head_updates(&self) -> std::sync::mpsc::Receiver<String> {
+        self.handle
+            .as_ref()
+            .expect("daemon is running")
+            .commit_head_updates()
+            .expect("commit observer is enabled")
+    }
+
     /// Starts a Device Pause now, for `length_ms` (`None` = until Resume),
     /// through the Router's queue. Returns once it is committed.
     pub fn pause_device(&self, length_ms: Option<i64>) -> traction_daemon::DevicePauseStatus {

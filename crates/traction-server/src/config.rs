@@ -79,6 +79,8 @@ pub struct ServerConfig {
     pub database_url_env: String,
     /// Or a file holding it.
     pub database_url_file: Option<String>,
+    /// Include server-side Anchor timings in responses during load tests.
+    pub benchmark_timing: bool,
 }
 
 impl Default for ServerConfig {
@@ -88,6 +90,7 @@ impl Default for ServerConfig {
             public_url: "http://127.0.0.1:8080".into(),
             database_url_env: "TRACTION_DATABASE_URL".into(),
             database_url_file: None,
+            benchmark_timing: false,
         }
     }
 }

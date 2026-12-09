@@ -73,12 +73,13 @@ jobs:
       # server or xdotool is missing, so it can never be skipped silently.
       # TRACTION_REQUIRE_OPENCODE=1: likewise for the attack 1 real-OpenCode
       # loop.
+      # Keep Xvfb from resetting between short-lived X11 clients.
       - name: Test (under Xvfb)
         if: runner.os == 'Linux'
         env:
           TRACTION_REQUIRE_X11: "1"
           TRACTION_REQUIRE_OPENCODE: "1"
-        run: xvfb-run -a cargo test --workspace --no-fail-fast
+        run: xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' cargo test --workspace --no-fail-fast
       # macOS has no prompt-free injection signal: the injection test skips
       # loudly. Surface that in the job summary so it is never silent.
       - name: Report skipped macOS injection test
@@ -246,7 +247,8 @@ jobs:
           EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
           export TRACTION_DAEMON_BIN="$PWD/target/release/traction-daemon$EXE"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a cargo test --manifest-path crates/traction-tray/Cargo.toml --no-fail-fast
+            xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' \
+              cargo test --manifest-path crates/traction-tray/Cargo.toml --no-fail-fast
           else
             cargo test --manifest-path crates/traction-tray/Cargo.toml --no-fail-fast
           fi
@@ -261,7 +263,8 @@ jobs:
           EXE=""; [ "$RUNNER_OS" = "Windows" ] && EXE=".exe"
           TRAY="crates/traction-tray/target/release/traction-tray$EXE"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
+            xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' \
+              target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
           else
             target/release/traction-budget --tray "$TRAY" --report budget-report/budget-report.json
           fi

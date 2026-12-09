@@ -162,11 +162,23 @@ pub fn build_state_with_engine(
     })
 }
 
+/// The server pool limit, configurable through the process environment.
+pub fn database_max_connections() -> Result<u32, String> {
+    match std::env::var("TRACTION_DB_MAX_CONNECTIONS") {
+        Err(std::env::VarError::NotPresent) => Ok(16),
+        value => value
+            .ok()
+            .and_then(|value| value.parse::<std::num::NonZeroU32>().ok())
+            .map(std::num::NonZeroU32::get)
+            .ok_or_else(|| "TRACTION_DB_MAX_CONNECTIONS must be a positive integer".into()),
+    }
+}
+
 /// Connects to Postgres, migrates, creates partitions and starts the daily
 /// partition task. Returns the state ready for [`app::router`].
 pub async fn start(config: Config, database_url: &str) -> Result<Arc<AppState>, String> {
     let pool = PgPoolOptions::new()
-        .max_connections(16)
+        .max_connections(database_max_connections()?)
         .connect(database_url)
         .await
         .map_err(|e| format!("cannot connect to the database: {e}"))?;

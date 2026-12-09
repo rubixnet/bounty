@@ -18,6 +18,9 @@
 //!      [--max-p95-ms 50] [--max-rss-mb 512] [--report out.json] [--keep-db]
 //! ```
 //!
+//! Repeat `--interval-ms` to run several stages against separate clones of
+//! the seeded database. Each report filename gets an interval suffix.
+//!
 //! Gate 1 sizing: 15,488 MAU at 109,759 hours a month is 153 devices working
 //! at any moment on average; peak concurrency is 10x that (about 1,530).
 
@@ -51,7 +54,7 @@ struct Opts {
     peak_devices: u64,
     rounds: u64,
     burst_rounds: u64,
-    interval_ms: u64,
+    intervals_ms: Vec<u64>,
     backlog_chunks: u64,
     backlog_percent: u64,
     max_p95_ms: f64,
@@ -69,7 +72,7 @@ fn parse_opts() -> Result<Opts, String> {
         peak_devices: 0,
         rounds: 10,
         burst_rounds: 2,
-        interval_ms: 2000,
+        intervals_ms: Vec::new(),
         backlog_chunks: 4,
         backlog_percent: 10,
         max_p95_ms: 50.0,
@@ -92,7 +95,7 @@ fn parse_opts() -> Result<Opts, String> {
             "--peak-devices" => o.peak_devices = num(value()?)?,
             "--rounds" => o.rounds = num(value()?)?,
             "--burst-rounds" => o.burst_rounds = num(value()?)?,
-            "--interval-ms" => o.interval_ms = num(value()?)?.max(1),
+            "--interval-ms" => o.intervals_ms.push(num(value()?)?.max(1)),
             "--backlog-chunks" => o.backlog_chunks = num(value()?)?,
             "--backlog-percent" => o.backlog_percent = num(value()?)?,
             "--max-p95-ms" => o.max_p95_ms = value()?.parse().map_err(|_| "bad --max-p95-ms")?,
@@ -107,6 +110,14 @@ fn parse_opts() -> Result<Opts, String> {
     }
     if o.devices == 0 || o.seed_buckets == 0 {
         return Err("--devices and --seed-buckets must be above zero".into());
+    }
+    if o.intervals_ms.is_empty() {
+        o.intervals_ms.push(2000);
+    }
+    for (i, interval) in o.intervals_ms.iter().enumerate() {
+        if o.intervals_ms[..i].contains(interval) {
+            return Err("each --interval-ms stage must use a different interval".into());
+        }
     }
     if o.peak_devices == 0 {
         // 10x the average concurrency: monthly hours / 720 h, devices scaled.
@@ -383,6 +394,22 @@ struct Conn {
     host: String,
 }
 
+struct PostReply {
+    status: u16,
+    database_timing: Option<(u64, u64)>,
+}
+
+/// Returns the transaction's pool checkout and BEGIN-through-COMMIT times,
+/// in microseconds. Server-Timing reports milliseconds on the wire.
+fn database_timing(value: &str) -> Option<(u64, u64)> {
+    let (acquire, transaction) = value.trim().split_once(", ")?;
+    let micros = |value: &str| Some((value.parse::<f64>().ok()? * 1000.0).round() as u64);
+    Some((
+        micros(acquire.strip_prefix("pool-acquire;dur=")?)?,
+        micros(transaction.strip_prefix("transaction;dur=")?)?,
+    ))
+}
+
 impl Conn {
     async fn open(addr: &str) -> std::io::Result<Self> {
         let stream = TcpStream::connect(addr).await?;
@@ -393,7 +420,7 @@ impl Conn {
         })
     }
 
-    async fn post(&mut self, path: &str, token: &str, body: &[u8]) -> std::io::Result<u16> {
+    async fn post(&mut self, path: &str, token: &str, body: &[u8]) -> std::io::Result<PostReply> {
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -411,21 +438,27 @@ impl Conn {
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| std::io::Error::other("bad status line"))?;
         let mut length = 0usize;
+        let mut timing = None;
         loop {
             line.clear();
             self.stream.read_line(&mut line).await?;
             if line == "\r\n" || line.is_empty() {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse().unwrap_or(0);
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap_or(0);
+                } else if name.eq_ignore_ascii_case("server-timing") {
+                    timing = database_timing(value);
+                }
             }
         }
         let mut sink = vec![0u8; length];
         self.stream.read_exact(&mut sink).await?;
-        Ok(status)
+        Ok(PostReply {
+            status,
+            database_timing: timing,
+        })
     }
 }
 
@@ -436,6 +469,7 @@ struct Samples {
     backlog_us: Vec<u64>,
     /// Rounds where every device sends at the same instant (reported apart).
     burst_us: Vec<u64>,
+    database_us: Vec<(u64, u64)>,
     errors: BTreeMap<String, u64>,
 }
 
@@ -475,6 +509,12 @@ struct Plan {
     backlog_percent: u64,
 }
 
+struct Seeded {
+    plan: Plan,
+    buckets: i64,
+    seconds: f64,
+}
+
 async fn device_task(
     addr: String,
     device: u64,
@@ -497,17 +537,33 @@ async fn device_task(
             return samples;
         }
     };
-    let record =
-        |samples: &mut Samples, status: std::io::Result<u16>, micros: u64, kind: Kind| match status
-        {
-            Ok(200) => match kind {
+    let record = |samples: &mut Samples,
+                  reply: std::io::Result<PostReply>,
+                  micros: u64,
+                  kind: Kind| match reply {
+        Ok(PostReply {
+            status: 200,
+            database_timing,
+        }) => {
+            match kind {
                 Kind::Backlog => samples.backlog_us.push(micros),
                 Kind::Paced => samples.realtime_us.push(micros),
                 Kind::Burst => samples.burst_us.push(micros),
-            },
-            Ok(code) => *samples.errors.entry(format!("status {code}")).or_default() += 1,
-            Err(e) => *samples.errors.entry(format!("io: {e}")).or_default() += 1,
-        };
+            }
+            if kind != Kind::Burst
+                && let Some(timing) = database_timing
+            {
+                samples.database_us.push(timing);
+            }
+        }
+        Ok(reply) => {
+            *samples
+                .errors
+                .entry(format!("status {}", reply.status))
+                .or_default() += 1
+        }
+        Err(e) => *samples.errors.entry(format!("io: {e}")).or_default() += 1,
+    };
     // Offline backlog: a share of the devices replays chunks of 30 links.
     let has_backlog = device % 100 < plan.backlog_percent;
     backlog_barrier.wait().await;
@@ -584,7 +640,7 @@ fn start_server(o: &Opts, db_url: &str, port: u16, dir: &std::path::Path) -> Res
     });
     let config = format!(
         "[server]\nbind = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}\"\n\
-         database_url_env = \"TRACTION_DATABASE_URL\"\n[blob]\nlocal_dir = {:?}\n",
+         database_url_env = \"TRACTION_DATABASE_URL\"\nbenchmark_timing = true\n[blob]\nlocal_dir = {:?}\n",
         dir.join("blobs").to_string_lossy()
     );
     let config_path = dir.join("traction-server.toml");
@@ -621,7 +677,7 @@ async fn run(o: Opts) -> Result<bool, String> {
         .await
         .map_err(sql)?;
     let db_url = format!("{prefix}/{name}");
-    let result = run_in(&o, &db_url).await;
+    let result = run_in(&o, &admin, prefix, &name, &db_url).await;
     if !o.keep_db {
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
@@ -632,13 +688,77 @@ async fn run(o: Opts) -> Result<bool, String> {
     result
 }
 
-async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
+async fn run_in(
+    o: &Opts,
+    admin: &PgPool,
+    prefix: &str,
+    name: &str,
+    db_url: &str,
+) -> Result<bool, String> {
     let pool = connect_pool(db_url, 8).await?;
-    traction_server::migrate(&pool)
+    let seeded = prepare(o, &pool).await?;
+    if o.intervals_ms.len() == 1 {
+        return run_stage(
+            o,
+            db_url,
+            &pool,
+            &seeded,
+            o.intervals_ms[0],
+            o.report.clone(),
+        )
+        .await;
+    }
+
+    // Postgres requires that no sessions are connected to the template.
+    pool.close().await;
+    let mut passed = true;
+    for &interval in &o.intervals_ms {
+        let stage = format!("{name}_{interval}");
+        let stage_url = format!("{prefix}/{stage}");
+        eprintln!("load: cloning the seeded database for the {interval} ms stage");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {stage} TEMPLATE {name} STRATEGY FILE_COPY"
+        )))
+        .execute(admin)
+        .await
+        .map_err(sql)?;
+        let report = o.report.as_ref().map(|path| {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            path.with_file_name(format!("{stem}-{interval}ms.json"))
+        });
+        let result = match connect_pool(&stage_url, 8).await {
+            Ok(pool) => {
+                let result = run_stage(o, &stage_url, &pool, &seeded, interval, report).await;
+                pool.close().await;
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if !o.keep_db {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE {stage} WITH (FORCE)"
+            )))
+            .execute(admin)
+            .await
+            .map_err(sql)?;
+        }
+        match result {
+            Ok(pass) => passed &= pass,
+            Err(error) => {
+                eprintln!("load: the {interval} ms stage failed: {error}");
+                passed = false;
+            }
+        }
+    }
+    Ok(passed)
+}
+
+async fn prepare(o: &Opts, pool: &PgPool) -> Result<Seeded, String> {
+    traction_server::migrate(pool)
         .await
         .map_err(|e| format!("migration: {e}"))?;
     let now = now_ms();
-    traction_server::ensure_standard_partitions(&pool, now)
+    traction_server::ensure_standard_partitions(pool, now)
         .await
         .map_err(sql)?;
 
@@ -654,26 +774,44 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
         realtime_start: seed_end + o.backlog_chunks * LINKS_PER_CHUNK * WINDOW_MS,
         rounds: o.rounds,
         burst_rounds: o.burst_rounds,
-        interval_ms: o.interval_ms,
+        interval_ms: o.intervals_ms[0],
         backlog_chunks: o.backlog_chunks,
         backlog_percent: o.backlog_percent,
     };
 
     let started = Instant::now();
     eprintln!("load: enrolling {} devices", o.devices);
-    enroll(&pool, o.devices).await?;
+    enroll(pool, o.devices).await?;
     eprintln!(
         "load: seeding about {} buckets ({per} per device)",
         per * o.devices
     );
-    seed(&pool, o, per, seed_end).await?;
+    seed(pool, o, per, seed_end).await?;
     let seeded_buckets: i64 = sqlx::query_scalar("SELECT count(*) FROM work_buckets")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .map_err(sql)?;
-    sqlx::query("ANALYZE").execute(&pool).await.map_err(sql)?;
-    let seed_secs = started.elapsed().as_secs_f64();
+    sqlx::query("ANALYZE").execute(pool).await.map_err(sql)?;
+    Ok(Seeded {
+        plan,
+        buckets: seeded_buckets,
+        seconds: started.elapsed().as_secs_f64(),
+    })
+}
 
+async fn run_stage(
+    o: &Opts,
+    db_url: &str,
+    pool: &PgPool,
+    seeded: &Seeded,
+    interval_ms: u64,
+    report_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    let plan = Plan {
+        interval_ms,
+        ..seeded.plan
+    };
+    let db_max_connections = traction_server::database_max_connections()?;
     let dir = tempfile_dir()?;
     let port = free_port()?;
     let mut child = start_server(o, db_url, port, &dir)?;
@@ -729,6 +867,7 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
         all.realtime_us.extend(s.realtime_us);
         all.backlog_us.extend(s.backlog_us);
         all.burst_us.extend(s.burst_us);
+        all.database_us.extend(s.database_us);
         for (k, v) in s.errors {
             *all.errors.entry(k).or_default() += v;
         }
@@ -750,6 +889,9 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
     all.realtime_us.sort_unstable();
     all.backlog_us.sort_unstable();
     all.burst_us.sort_unstable();
+    let (mut acquire, mut transaction): (Vec<u64>, Vec<u64>) = all.database_us.into_iter().unzip();
+    acquire.sort_unstable();
+    transaction.sort_unstable();
     let p95 = percentile(&combined, 0.95);
     let errors: u64 = all.errors.values().sum();
 
@@ -761,11 +903,11 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
         "anchors",
         "timeline_marks",
     ] {
-        tables.insert(t, table_bytes(&pool, t).await?);
+        tables.insert(t, table_bytes(pool, t).await?);
     }
     let total: i64 = tables.values().sum();
     let buckets: i64 = sqlx::query_scalar("SELECT count(*) FROM work_buckets")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .map_err(sql)?;
     let bytes_per_bucket = total as f64 / buckets.max(1) as f64;
@@ -778,11 +920,11 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
         "scale": {
             "enrolled_devices": o.devices,
             "peak_concurrent_devices": o.peak_devices,
-            "seeded_buckets": seeded_buckets,
+            "seeded_buckets": seeded.buckets,
             "paced_rounds": o.rounds,
             "burst_rounds": o.burst_rounds,
-            "paced_interval_ms": o.interval_ms,
-            "offered_paced_requests_per_sec": o.peak_devices as f64 * 1000.0 / o.interval_ms as f64,
+            "paced_interval_ms": interval_ms,
+            "offered_paced_requests_per_sec": o.peak_devices as f64 * 1000.0 / interval_ms as f64,
             "real_world_peak_requests_per_sec": o.peak_devices as f64 / 120.0,
             "backlog_chunks_per_device": o.backlog_chunks,
             "backlog_device_percent": o.backlog_percent,
@@ -800,6 +942,14 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
             "burst_p95_informational": percentile(&all.burst_us, 0.95),
         },
         "errors": { "count": errors, "by_kind": all.errors },
+        "postgres_ms": {
+            "requests": acquire.len(),
+            "max_connections": db_max_connections,
+            "pool_acquire_p95": percentile(&acquire, 0.95),
+            "transaction_p50": percentile(&transaction, 0.50),
+            "transaction_p95": percentile(&transaction, 0.95),
+            "transaction_p99": percentile(&transaction, 0.99),
+        },
         "server_rss_mb": { "idle": idle_rss_kb as f64 / 1024.0, "peak": rss_mb },
         "postgres_bytes": {
             "by_table": tables,
@@ -807,12 +957,12 @@ async fn run_in(o: &Opts, db_url: &str) -> Result<bool, String> {
             "buckets": buckets,
             "bytes_per_bucket_all_in": bytes_per_bucket,
         },
-        "timing_sec": { "enroll_and_seed": seed_secs, "load": load_secs },
+        "timing_sec": { "enroll_and_seed": seeded.seconds, "load": load_secs },
         "environment": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
     });
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{text}");
-    if let Some(path) = &o.report {
+    if let Some(path) = report_path {
         std::fs::write(path, &text).map_err(|e| format!("cannot write the report: {e}"))?;
     }
     let _ = std::fs::remove_dir_all(&dir);

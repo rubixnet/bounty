@@ -6,8 +6,8 @@
 mod common;
 
 use common::*;
-use traction_core::CaptureNonce;
-use traction_core::sync::{AnchorStatus, ErrorBody, HeartbeatResponse};
+use traction_core::sync::{AnchorStatus, ErrorBody, HeartbeatResponse, SyncMode, TimelineMark};
+use traction_core::{CaptureNonce, HarnessId};
 use traction_server::config::Config;
 use traction_server::fanout::{LiveEvent, Totals};
 use traction_server::token::{hash_secret, hex_encode};
@@ -216,6 +216,101 @@ async fn a_heartbeat_stores_the_anchor_and_typed_rows_and_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(stored, "a".repeat(64));
+}
+
+#[tokio::test]
+async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
+    let Some(url) = database_url() else { return };
+    let now = now_ms();
+    let server = start(&url, Config::default(), Some(fixed_clock(now))).await;
+    let key = device_key(16);
+    let (token, device_id) = pair(&server, &key, None).await;
+    let window = recent_window();
+    let old_window = window - 30 * 60_000;
+    let mut request = heartbeat(&key, 0, 'a', window, now);
+    let old_bucket = bucket(old_window, 10);
+    request.work_buckets.push(old_bucket.clone());
+    request.work_buckets.push(bucket(old_window, 15));
+    let old_rollup = rollup(old_window);
+    request.activity_rollups.push(old_rollup.clone());
+    let mut conflicting_rollup = old_rollup.clone();
+    conflicting_rollup.switch_rate_milli += 1;
+    request.activity_rollups.push(conflicting_rollup);
+
+    let mark = |minute_start_ms, harnesses| TimelineMark {
+        project_id: PROJECT.into(),
+        minute_start_ms,
+        mutations_manual: 1,
+        mutations_harness: 2,
+        turns_started: 3,
+        tool_failures: 4,
+        harnesses,
+    };
+    let recent_mark = mark(window, vec![HarnessId::ClaudeCode, HarnessId::CodexCli]);
+    request.timeline_marks = vec![recent_mark, mark(old_window, vec![])];
+    let mut conflicting_mark = request.timeline_marks[0].clone();
+    conflicting_mark.mutations_manual = 99;
+    request.timeline_marks.push(conflicting_mark);
+
+    let first = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first: HeartbeatResponse = serde_json::from_str(&first.body).unwrap();
+    assert_eq!(first.accepted.len(), 10);
+    assert!(first.rejected.is_empty());
+
+    // Resending the same Anchor can fill in a missing item. Existing rows
+    // keep the payload and timing flags from their first write.
+    request.sync_mode = SyncMode::OfflineBuffered;
+    let offline_bucket = bucket(old_window + 60_000, 20);
+    request.work_buckets.push(offline_bucket.clone());
+    let retry = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(retry.status, 200, "{}", retry.body);
+    let retry: HeartbeatResponse = serde_json::from_str(&retry.body).unwrap();
+    assert_eq!(retry.anchor, AnchorStatus::Duplicate);
+    assert_eq!(retry.server_received_at_ms, first.server_received_at_ms);
+    assert_eq!(&retry.accepted[..4], &first.accepted[..4]);
+    assert_eq!(&retry.accepted[5..], &first.accepted[4..]);
+
+    let mut conn = server.pool.acquire().await.unwrap();
+    let stored = traction_server::store::fetch_buckets(&mut conn, &device_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            old_bucket,
+            offline_bucket,
+            request.work_buckets[0].clone(),
+            request.work_buckets[1].clone()
+        ]
+    );
+    let timing: Vec<(bool, bool)> = sqlx::query_as(
+        "SELECT late_anchor, offline_buffered FROM work_buckets ORDER BY minute_start_ms",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        timing,
+        [(true, false), (false, true), (false, false), (false, false)]
+    );
+    let rollups = traction_server::store::fetch_rollups(&mut conn, &device_id)
+        .await
+        .unwrap();
+    assert_eq!(rollups, [old_rollup, request.activity_rollups[0].clone()]);
+    let marks: Vec<(i64, Vec<String>)> = sqlx::query_as(
+        "SELECT mutations_manual, harnesses FROM timeline_marks ORDER BY minute_start_ms",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        marks,
+        [
+            (1, vec![]),
+            (1, vec!["claude-code".into(), "codex-cli".into()])
+        ]
+    );
 }
 
 #[tokio::test]
