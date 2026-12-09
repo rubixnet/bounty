@@ -1,8 +1,8 @@
 # Step 1, 2 and 4 Exit Gate Ledger (written by Step 1e ticket 06)
 
-For the human's sign-off. This file ticks nothing: it maps every still-unticked box in `docs/steps.md` Steps 1, 2 and 4 to the tests that prove it and to the CI evidence known today. Step 5 boxes and the Step 5 open decisions are not covered here.
+This ledger maps the sign-off boxes in `docs/steps.md` Steps 1, 2 and 4 to their tests and CI evidence. Step 5 evidence is in [the red-team report](redteam-step-5.md).
 
-**How to read the CI column.** A run id is quoted only where a repo doc or read-only `gh run view` (checked 2026-12-05, updated 2026-12-06) shows it. A green run proves the tests as they stood at that run's commit. **Run `47615860046` (`step-1e-controls` @ `7195279`, 11/11 jobs green) is the current-code evidence for every box below**; the older runs are kept as history. Paths are `crates/<crate>/tests/<file>.rs::<function>` unless a crate is named.
+**How to read the CI column.** A green run proves the tests at that run's commit. Run `47615860046` records the earlier Steps 1, 2 and 4 sign-off. Runs `48059104218` and `48235823425` record the full-scale load evidence and merged `main` CI, respectively. Paths are `crates/<crate>/tests/<file>.rs::<function>` unless a crate is named.
 
 **CI runs referred to**
 
@@ -15,6 +15,8 @@ For the human's sign-off. This file ticks nothing: it maps every still-unticked 
 | `47296468334` | `step-1d-ii-opencode` @ `49f60d4` (latest run on that branch) | failure: `Load smoke`; every other job green (cause not examined here) |
 | `47615860046` | `step-1e-controls` @ `7195279` | **success, 11/11**: `Rust` on ubuntu (under Xvfb), macOS and Windows (1,226, 1,223 and 1,187 tests passed, 0 failed), `Postgres 17` (328 passed with `TRACTION_REQUIRE_DB=1`; red-team attacks 1 and 2 ran for real, no skip), `Load smoke`, `OpenCode plugin` x3, `Idle Budget` x3 (Tray Helper tests 37, 37 and 36 passed with `TRACTION_DAEMON_BIN` set) |
 | `47646664942` | `main` @ `4e07879`, nightly `Load (Gate 1, full scale)` | failure: ingest p95 1,804 ms against 50 ms (see Step 4 Gate 1) |
+| [48059104218](https://github.com/rubixnet/bounty/actions/runs/48059104218) | `fix/step-4-load-and-commit-flake` @ `2daf396`, `Load (Gate 1, full scale)` | success: all four ladder stages passed with 16 Postgres connections |
+| [48235823425](https://github.com/rubixnet/bounty/actions/runs/48235823425) | `main` @ `8b88307`, `CI` | success, 11/11: `Rust`, `OpenCode plugin` and `Idle Budget` on Linux, macOS and Windows, plus `Postgres 17` and `Load smoke` on Linux |
 
 ## Step 1 Exit Gate
 
@@ -76,13 +78,24 @@ The 3-OS and Linux-only split is deviation 1 in `docs/steps.md` Step 4. The spec
 
 | Proving tests | CI evidence |
 |---|---|
-| The `load` binary (`crates/traction-server/src/bin/load.rs`; it has no `#[test]` functions) run by the `load-smoke` job in `ci.yml` (reduced scale: 1,000 devices, `--max-p95-ms 50 --max-rss-mb 512`) and at full scale by `.github/workflows/load.yml` | Smoke: green in `47615860046` (`7195279`), `46003549496` (`01b596f`) and `47261221880` (`6246027`). An earlier red smoke run (`47604467163`) was runner I/O jitter at 150 peak devices; no server code had changed. Full scale: no green run. All 9 `Load (Gate 1, full scale)` runs (2026-11-27 to `47646664942` on 2026-12-06, all on `main` @ `4e07879`) failed the same way. The job finishes in about 7 minutes of its 150-minute limit, with 0 request errors and server RSS at 127 MB of the 512 MB limit, so it is neither OOM nor a timeout. The p95 gate fails: 1,804 ms against 50 ms in `47646664942` (p50 1,298 ms). The tool offers 765 requests/s (1,530 devices every 2 s), but the server and Postgres on one 4-vCPU runner complete only 140 to 354 requests/s across runs, so requests queue. The box stays open until a full-scale run is green. |
+| The `load` binary (`crates/traction-server/src/bin/load.rs`), run at reduced scale (1,000 devices) by `load-smoke` in `ci.yml` and at full scale by `.github/workflows/load.yml` | Full scale passed in [48059104218](https://github.com/rubixnet/bounty/actions/runs/48059104218) on `2daf396`. The merged `main` commit `8b88307` contains that commit and passed `Load smoke` and the other 10 CI jobs in [48235823425](https://github.com/rubixnet/bounty/actions/runs/48235823425). Earlier full-scale run `47646664942` on `4e07879` recorded 1,804 ms overall p95. |
+
+The `gate1-load-report` artifact covers 15,488 enrolled devices, 6,688,496 stored Work Buckets, 1,530 peak concurrent devices and a 16-connection Postgres pool. Each stage sent 15,940 paced requests across realtime and offline backlog. Gate 1 uses the overall p95 of those requests and peak server RSS sampled throughout the stage. The report lists synchronized burst latency separately for information.
+
+| Offered req/s | Interval (ms) | Overall p95 (ms) | Realtime p95 (ms) | Backlog p95 (ms) | Pool acquire p95 (ms) | Transaction p95 (ms) | Peak server RSS (MiB) | Errors | Result |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---|
+| 100 | 15,300 | 6.51 | 5.44 | 12.54 | 0.18 | 5.06 | 129.36 | 0 | Pass |
+| 200 | 7,650 | 7.85 | 6.05 | 16.25 | 0.23 | 5.73 | 127.40 | 0 | Pass |
+| 400 | 3,825 | 8.83 | 7.40 | 15.94 | 0.31 | 6.70 | 125.62 | 0 | Pass |
+| **765** | **2,000** | **28.15** | **23.99** | **76.65** | **2.38** | **18.21** | **126.31** | **0** | **Pass** |
+
+At 765 req/s (60× the modeled real-world peak of 12.75 req/s), overall ingest p95 was **28.15 ms** against the **50 ms** limit and peak server RSS was **126.31 MiB** against the **512 MiB** limit. The benchmark labels RSS as `MB` and calculates it in MiB.
 
 ### Gate 2: itemized monthly cost model at most $300, at most $500 at peak
 
 | Proving tests | CI evidence |
 |---|---|
-| `docs/cost-model.md` (no test: $167.71 at 15,488 MAU and $449.97 at peak per `.scratch/step-4/spec.md`, with dated sources). It uses the smoke run's bytes per bucket and Jev's third-party price, to be refreshed from the full-scale report. | None applies. Per the spec it stays unticked until Gate 1's full-scale report exists. |
+| [Itemized monthly cost model](cost-model.md) | **$167.95/month** at 15,488 MAU and **$450.28/month** in the modeled peak scenario. Storage and backups use the [full-scale run](https://github.com/rubixnet/bounty/actions/runs/48059104218) measurement of 10,002,137,088 bytes across 6,688,496 Work Buckets (1,495.42 bytes per bucket with indexes and related rows). The server used 126.3 MiB peak RSS at 60× modeled real-world peak request rate. |
 
 ### Gate 3: recomputing a submitted Audit Bundle against anchored tips catches backdating, `frame_digest` tampering and clock skew
 
@@ -100,4 +113,4 @@ The 3-OS and Linux-only split is deviation 1 in `docs/steps.md` Step 4. The spec
 
 1. Ticked at human sign-off on 2026-12-06, citing run `47615860046`: Step 1 boxes 2, 3, 5 (both halves), 6 and 7; Step 2 box 6 (run link and macOS skip line now in `.scratch/step-2/issues/04-anti-spoof-suite-and-step-2-gate.md`); Step 4 Gates 3 and 4. Step 5 Gate 1 was ticked at the same time (evidence and dispositions in `docs/redteam-step-5.md`).
 2. Step 1 box 5's tray half rests on the bus, CLI and Tray Helper client tests; no CI test clicks the real tray icon or presses the real hotkey.
-3. Step 4 Gates 1 and 2 stay open: every full-scale `Load (Gate 1, full scale)` run has failed on ingest p95 (see Gate 1), and Gate 2's cost model waits for that report.
+3. Step 4 Gates 1 and 2 are ticked in `docs/steps.md`. The full-scale ladder passed on the load-fix commit, and all 11 CI jobs passed on the merge commit on `main`. [Full-scale load](https://github.com/rubixnet/bounty/actions/runs/48059104218) · [Merged `main` CI](https://github.com/rubixnet/bounty/actions/runs/48235823425)
