@@ -36,9 +36,9 @@ pub use chain::{
     RedactionReason, RowScope, RowSet, RowsError, SealError, Supersedes, TAG_DEVICE_ROWS,
     TAG_FRAME, TAG_FRAMES, TAG_KEY_ID, TAG_LINK, TAG_MANIFEST, TAG_PAYLOAD, TAG_ROWS, TAG_SIG_LINK,
     TAG_SIG_MANIFEST, VAULT_RETENTION_MS, VerifyPolicy, VerifyingKeyHex, build_bundle,
-    device_rows_digest, frame_digest, frame_hash, frame_hash_hex, frame_id, frames_digest,
-    manifest_digest, open_bundle, parse_frame_id, sign_manifest, verify_bundle, verify_chain,
-    verify_chains, verify_manifest, verify_opened, write_archive,
+    device_rows_digest, expired_claim_too_young, frame_digest, frame_hash, frame_hash_hex,
+    frame_id, frames_digest, manifest_digest, open_bundle, parse_frame_id, sign_manifest,
+    verify_bundle, verify_chain, verify_chains, verify_manifest, verify_opened, write_archive,
 };
 pub use event::{
     AttributionSource, EndReason, EventType, HarnessId, MetricsOnly, MutationKind, NetworkClass,

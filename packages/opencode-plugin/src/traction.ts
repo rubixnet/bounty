@@ -74,13 +74,8 @@ type Cleanup = () => Promise<void>;
 
 // ---- Core forwarder (shared by both entry points) ----
 
-const DEFAULT_TIMEOUT_MS = 15;
-
-// Internal override (tests only): positive integer, else the 15 ms production default.
-function timeoutMs(): number {
-  const raw = process.env.TRACTION_HOOK_TIMEOUT_MS;
-  return raw && /^\d{1,7}$/.test(raw) && Number(raw) > 0 ? Number(raw) : DEFAULT_TIMEOUT_MS;
-}
+const HTTP_TIMEOUT_MS = 15;
+const PAUSE_UNCONFIRMED = "Traction could not confirm the tracking change. Try again.";
 
 function portOf(): string {
   const raw = process.env.TRACTION_PORT;
@@ -113,7 +108,7 @@ function exitCodeOf(metadata: unknown): number | undefined {
   return undefined;
 }
 
-/** Posts one allowlisted payload. Resolves true on a 2xx answer, false otherwise. Never rejects. */
+/** Posts one allowlisted payload. Control requests require an explicit confirmation. Never rejects. */
 async function forward(major: 1 | 2, fields: Fields): Promise<boolean> {
   try {
     const token = process.env.TRACTION_TOKEN;
@@ -124,10 +119,15 @@ async function forward(major: 1 | 2, fields: Fields): Promise<boolean> {
     for (const k of Object.keys(body) as (keyof Payload)[]) if (body[k] === undefined) delete body[k];
     const res = await fetch(`http://127.0.0.1:${port}/v1/hooks/opencode`, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs()),
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     });
+    if (res.ok && (fields.kind === "pause" || fields.kind === "resume")) {
+      const answer = obj(await res.json());
+      return answer[fields.kind === "pause" ? "paused" : "resumed"] === true;
+    }
     await res.body?.cancel().catch(() => {});
     return res.ok;
   } catch {
@@ -159,18 +159,18 @@ async function server(input?: V1Input): Promise<V1Hooks> {
     };
 
   const pause = async (kind: "pause" | "resume", sid: string | undefined) => {
-    const ok = await forward(1, { kind, session_id: sid, cwd: cwdOf(sid) });
+    const ok = sid !== undefined && await forward(1, { kind, session_id: sid, cwd: cwdOf(sid) });
     try {
       const message = ok
         ? kind === "pause"
           ? "Traction tracking paused for this session."
           : "Traction tracking resumed for this session."
-        : "Traction is busy or not running and did not change tracking.";
+        : PAUSE_UNCONFIRMED;
       await input?.client?.tui?.showToast?.({ body: { message, variant: ok ? "success" : "warning" } });
     } catch {
       /* headless run: no TUI */
     }
-    throw new Error(kind === "pause" ? "Traction: tracking paused" : "Traction: tracking resumed");
+    throw new Error(ok ? (kind === "pause" ? "Traction: tracking paused" : "Traction: tracking resumed") : PAUSE_UNCONFIRMED);
   };
 
   return {
@@ -405,7 +405,9 @@ async function setup(ctx: V2Ctx): Promise<Cleanup> {
           // `.then` on the returned value and answers HTTP 500 for a command that returns undefined.
           execute: async (inv: Obj) => {
             const sid = str(obj(inv).sessionID);
-            fire(2, { kind, session_id: sid, cwd: cwdOf(sid) });
+            if (!sid || !await forward(2, { kind, session_id: sid, cwd: cwdOf(sid) })) {
+              throw new Error(PAUSE_UNCONFIRMED);
+            }
           },
         });
       }

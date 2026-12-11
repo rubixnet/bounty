@@ -22,8 +22,8 @@ use traction_core::sync::{
 };
 use traction_core::{
     ActivityRollup, AuditBundle, BundleChain, BundleInput, ChainLink, DeviceSigningKey, FrameEntry,
-    FrameRecord, FrameTrigger, LinkPayload, ProjectWindowRows, RedactionReason, WorkBucket,
-    build_bundle, first_slot_after, frame_hash_hex, frame_id, next_slot, write_archive,
+    FrameRecord, FrameTrigger, LinkPayload, ProjectWindowRows, RedactionReason, VAULT_RETENTION_MS,
+    WorkBucket, build_bundle, first_slot_after, frame_hash_hex, frame_id, next_slot, write_archive,
 };
 use traction_server::config::Config;
 use traction_server::decision::{
@@ -958,6 +958,10 @@ async fn framed_device(rig: &Rig, shots: &[Shot]) -> (Chain, String) {
 
 /// The signed bundle of `chain` listing `entries`.
 fn framed_bundle(chain: &Chain, entries: Vec<FrameEntry>) -> AuditBundle {
+    framed_bundle_at(chain, entries, T0 + WINDOWS * WINDOW)
+}
+
+fn framed_bundle_at(chain: &Chain, entries: Vec<FrameEntry>, exported_at_ms: u64) -> AuditBundle {
     build_bundle(
         &chain.key,
         BundleInput {
@@ -970,7 +974,7 @@ fn framed_bundle(chain: &Chain, entries: Vec<FrameEntry>) -> AuditBundle {
             commits: vec![],
             rollups: chain.rollups.clone(),
             frames: entries,
-            exported_at_ms: T0 + WINDOWS * WINDOW,
+            exported_at_ms,
         },
     )
     .unwrap()
@@ -2166,25 +2170,55 @@ async fn a_frame_is_served_only_after_its_hash_is_rechecked() {
 }
 
 #[tokio::test]
-async fn an_expired_frame_is_a_badge_not_pixels() {
+async fn expiry_badges_match_the_verification_report() {
     let Some(url) = database_url() else { return };
     let rig = rig(&url).await;
-    let (id, shots) = framed_submission(&rig, &[]).await;
-    sqlx::query("UPDATE submission_frames SET state = 'expired' WHERE frame_id = $1")
-        .bind(&shots[0].record.frame_id)
-        .execute(&rig.server.pool)
-        .await
-        .unwrap();
+    let mut shots = scheduled_shots();
+    shots.truncate(2);
+    let (chain, token) = framed_device(&rig, &shots).await;
+    let mut frames = entries(&shots, &[0, 1]);
+    for frame in &mut frames {
+        frame.reason = Some(RedactionReason::Expired);
+    }
+    // The first Frame reaches retention at export. The second reaches it
+    // only at verification, so the signed export time keeps it too young.
+    let exported_at_ms = shots[0].record.captured_at_ms + VAULT_RETENTION_MS;
+    rig.now.store(
+        shots[1].record.captured_at_ms + VAULT_RETENTION_MS,
+        Ordering::SeqCst,
+    );
+    let bundle = framed_bundle_at(&chain, frames, exported_at_ms);
+    let id = submit(&rig, &token, &archive_of(&bundle, &[])).await;
     let cookie = reviewer_cookie(&rig).await;
-    let r = review_get(
-        &rig,
-        &format!("/submissions/{id}/frames/{}", shots[0].record.frame_id),
-        &cookie,
-    )
-    .await;
-    assert_eq!(r.status, 200);
-    let v: Value = serde_json::from_str(&r.body).unwrap();
-    assert_eq!(v["state"], "EXPIRED");
+
+    let report = review_get(&rig, &format!("/submissions/{id}"), &cookie).await;
+    assert_eq!(report.status, 200, "{}", report.body);
+    let report: Value = serde_json::from_str(&report.body).unwrap();
+    let verification = &report["verification"];
+    assert!(verification["failure"].is_null());
+    assert_eq!(verification["frame_count"], 2);
+    assert_eq!(verification["redacted_owner_pct"], 50.0);
+    assert_eq!(verification["expired_pct"], 50.0);
+    assert_eq!(verification["expired_claims_too_young"], 1);
+
+    let index = review_get(&rig, &format!("/submissions/{id}/frames"), &cookie).await;
+    assert_eq!(index.status, 200, "{}", index.body);
+    let index: Value = serde_json::from_str(&index.body).unwrap();
+    let frames = index["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    for ((frame, shot), badge) in frames
+        .iter()
+        .zip(&shots)
+        .zip(["EXPIRED", "REDACTED_BY_USER"])
+    {
+        assert_eq!(frame["frame_id"], shot.record.frame_id.as_str());
+        assert_eq!(frame["badge"], badge);
+        let path = format!("/submissions/{id}/frames/{}", shot.record.frame_id);
+        let reply = review_get(&rig, &path, &cookie).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["state"], badge);
+    }
 }
 
 // ---- Step 5b, ticket 10: the review page's first paint and view data -----

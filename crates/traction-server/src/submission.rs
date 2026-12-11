@@ -48,8 +48,9 @@ use traction_core::sync::{
     validate_rollup, validate_work_bucket,
 };
 use traction_core::{
-    ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameEntry, FrameRecord,
-    RedactionReason, TRACTION_RULES_1, VerifyingKeyHex, WorkBucket, open_bundle, verify_opened,
+    ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameRecord, RedactionReason,
+    TRACTION_RULES_1, VerifyingKeyHex, WorkBucket, expired_claim_too_young, open_bundle,
+    verify_opened,
 };
 
 use crate::app::{AppState, Device, authenticate};
@@ -260,24 +261,18 @@ pub async fn complete(
         .execute(&mut *tx)
         .await?;
         // The Frame index of a verified bundle (a failed one lists none).
-        for entry in &evidence.frames {
-            let state = match entry.reason {
-                Some(RedactionReason::OutOfScope) => continue,
-                Some(RedactionReason::User) => "redacted",
-                Some(RedactionReason::Expired) => "expired",
-                None => "available",
-            };
+        for (record, frame_state) in evidence.frames {
             sqlx::query(
                 "INSERT INTO submission_frames
                     (bundle_id, frame_id, frame_hash, captured_at_ms, trigger, state)
                  VALUES ($1,$2,$3,$4,$5,$6)",
             )
             .bind(&bundle_id)
-            .bind(&entry.record.frame_id)
-            .bind(&entry.record.frame_hash)
-            .bind(to_i64(entry.record.captured_at_ms))
-            .bind(entry.record.trigger.as_str())
-            .bind(state)
+            .bind(&record.frame_id)
+            .bind(&record.frame_hash)
+            .bind(to_i64(record.captured_at_ms))
+            .bind(record.trigger.as_str())
+            .bind(frame_state)
             .execute(&mut *tx)
             .await?;
         }
@@ -332,7 +327,7 @@ fn sat32(v: u64) -> u32 {
 #[derive(Default)]
 struct ReviewEvidence {
     minutes: Vec<Value>,
-    frames: Vec<FrameEntry>,
+    frames: Vec<(FrameRecord, &'static str)>,
 }
 
 async fn evaluate(
@@ -748,7 +743,25 @@ async fn evaluate(
     evidence
         .minutes
         .sort_by_key(|m| m["minute_start_ms"].as_i64());
-    evidence.frames.extend(project_frames().cloned());
+    let exported_at_ms = bundle.manifest.body.exported_at_ms;
+    evidence.frames.extend(project_frames().filter_map(|entry| {
+        let frame_state = match entry.reason {
+            Some(RedactionReason::OutOfScope) => return None,
+            Some(RedactionReason::User) => "redacted",
+            Some(RedactionReason::Expired)
+                if expired_claim_too_young(
+                    entry.record.captured_at_ms,
+                    exported_at_ms,
+                    policy.verified_at_ms,
+                ) =>
+            {
+                "redacted"
+            }
+            Some(RedactionReason::Expired) => "expired",
+            None => "available",
+        };
+        Some((entry.record.clone(), frame_state))
+    }));
     let chain = &report.chain;
     Ok(TriageInput {
         submission_ref,

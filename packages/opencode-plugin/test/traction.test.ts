@@ -16,6 +16,7 @@ let srv: http.Server;
 let seen: Seen[];
 let status = 200;
 let hang = false;
+let confirmControl = true;
 let port = 0;
 
 async function start(listenPort = 0) {
@@ -26,7 +27,9 @@ async function start(listenPort = 0) {
       seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, raw, body: JSON.parse(raw || "{}") });
       if (hang) return;
       res.statusCode = status;
-      res.end("{}");
+      const kind = seen.at(-1)?.body.kind;
+      res.end(JSON.stringify(confirmControl && kind === "pause" ? { paused: true }
+        : confirmControl && kind === "resume" ? { resumed: true } : {}));
     });
   });
   await new Promise<void>((r) => srv.listen(listenPort, "127.0.0.1", r));
@@ -44,8 +47,7 @@ const settle = () => new Promise((r) => setTimeout(r, 150));
 
 const SECRET = "SECRET-TOOL-TEXT";
 
-// The production abort is 15 ms; real requests in tests get a generous budget so slow CI cannot flake them.
-process.env.TRACTION_HOOK_TIMEOUT_MS = "2000";
+const withTimeout = AbortSignal.timeout;
 
 before(async () => {
   // Untimed warm-up so the first real request does not pay connection/DNS/JIT setup.
@@ -55,10 +57,16 @@ before(async () => {
   await stop();
 });
 
-beforeEach(async () => {
+beforeEach(async (t) => {
+  assert.ok("mock" in t);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 15);
+    return withTimeout(2000);
+  });
   seen = [];
   status = 200;
   hang = false;
+  confirmControl = true;
   process.env.TRACTION_TOKEN = "tok";
   await start();
 });
@@ -126,7 +134,7 @@ describe("V2 setup", () => {
     const hooks = new Map<string, (a: Record<string, unknown>) => unknown>();
     const disposed: string[] = [];
     let promptCalls = 0;
-    const commands: Record<string, { execute: (i: Record<string, unknown>) => unknown }> = {};
+    const commands: Record<string, { execute: (i: Record<string, unknown>) => Promise<void> }> = {};
     const queue: Record<string, unknown>[] = [];
     let wake: (() => void) | undefined;
     let closed = false;
@@ -157,7 +165,7 @@ describe("V2 setup", () => {
           }),
         }),
       },
-      command: { transform: (fn: (e: { add: (c: { name: string; description: string; execute: (i: Record<string, unknown>) => unknown }) => void }) => void) => fn({ add: (c) => void (commands[c.name] = c) }) },
+      command: { transform: (fn: (e: { add: (c: { name: string; description: string; execute: (i: Record<string, unknown>) => Promise<void> }) => void }) => void) => fn({ add: (c) => void (commands[c.name] = c) }) },
     };
     return {
       ctx,
@@ -237,6 +245,21 @@ describe("V2 setup", () => {
     assert.equal(t.promptCalls(), 0);
     await cleanup();
   });
+  it("rejects the command when the daemon cannot confirm the change", async () => {
+    const t = makeCtx();
+    const cleanup = await plugin.setup(t.ctx);
+    status = 503;
+    await assert.rejects(t.commands["stop-track"].execute({ sessionID: "s" }), /could not confirm/);
+    status = 200;
+    confirmControl = false;
+    await assert.rejects(t.commands["resume-track"].execute({ sessionID: "s" }), /could not confirm/);
+    delete process.env.TRACTION_TOKEN;
+    await assert.rejects(t.commands["stop-track"].execute({ sessionID: "s" }), /could not confirm/);
+    assert.equal(seen.length, 2);
+    assert.equal(t.promptCalls(), 0);
+    await cleanup();
+  });
+
 });
 
 describe("V1 pause", () => {
@@ -261,7 +284,7 @@ describe("V1 pause", () => {
     status = 503;
     const h = await plugin.server(withToast());
     await assert.rejects(h["command.execute.before"]({ command: "stop-track", sessionID: "s" }, {}));
-    assert.deepEqual(toastTexts, ["Traction is busy or not running and did not change tracking."]);
+    assert.deepEqual(toastTexts, ["Traction could not confirm the tracking change. Try again."]);
   });
 
   it("server down still throws", async () => {
@@ -272,7 +295,7 @@ describe("V1 pause", () => {
     await new Promise<void>((r) => tmp.close(() => r()));
     const h = await plugin.server(withToast());
     await assert.rejects(h["command.execute.before"]({ command: "stop-track", sessionID: "s" }, {}));
-    assert.match(toastTexts[0], /busy or not running/);
+    assert.match(toastTexts[0], /could not confirm/);
   });
 
   it("throws when showToast is absent or throws", async () => {
@@ -322,21 +345,20 @@ describe("failure budget", () => {
 });
 
 describe("transport", () => {
-  it("the 15 ms default aborts a never-answering server", async () => {
-    delete process.env.TRACTION_HOOK_TIMEOUT_MS;
+  it("uses the fixed production timeout even with the old environment override", async (t) => {
+    process.env.TRACTION_HOOK_TIMEOUT_MS = "9999999";
     try {
       hang = true;
-      let closedAt = 0;
-      srv.on("connection", (sock) => sock.on("close", () => (closedAt ||= Date.now())));
-      const h = await plugin.server({ directory: "/p" });
-      await h["tool.execute.before"]({ tool: "t", sessionID: "s", callID: "c" }, {});
-      await waitFor(1);
-      const start0 = Date.now();
-      for (let i = 0; i < 100 && !closedAt; i++) await new Promise((r) => setTimeout(r, 10));
-      assert.ok(closedAt > 0, "client never closed the connection");
-      assert.ok(closedAt - start0 <= 1000);
+      const timeouts: number[] = [];
+      t.mock.method(AbortSignal, "timeout", (ms: number) => {
+        timeouts.push(ms);
+        return withTimeout(ms);
+      });
+      const hooks = await plugin.server();
+      await assert.rejects(hooks["command.execute.before"]({ command: "stop-track", sessionID: "s" }, {}), /could not confirm/);
+      assert.deepEqual(timeouts, [15]);
     } finally {
-      process.env.TRACTION_HOOK_TIMEOUT_MS = "2000";
+      delete process.env.TRACTION_HOOK_TIMEOUT_MS;
     }
   });
 

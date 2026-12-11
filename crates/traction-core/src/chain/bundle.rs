@@ -27,8 +27,19 @@ pub const BUNDLE_SCHEMA_V1: u32 = 1;
 /// Vault retention (S2, Q11): Frames' pixels expire 45 days after capture.
 /// The daemon's `VAULT_RETENTION` is this value; the verifier believes a
 /// `reason: "expired"` claim only for Frames captured at least this long
-/// before `exported_at_ms` (a younger claim counts as a user redaction).
+/// before the earlier of export and trusted verification.
 pub const VAULT_RETENTION_MS: u64 = 45 * 24 * 60 * 60 * 1000;
+
+/// Whether a Frame claiming expiry is too young to have reached Vault retention.
+/// Without a trusted verification time, the claim earns no age allowance.
+pub fn expired_claim_too_young(
+    captured_at_ms: u64,
+    exported_at_ms: u64,
+    verified_at_ms: Option<u64>,
+) -> bool {
+    let age_at_ms = exported_at_ms.min(verified_at_ms.unwrap_or(0));
+    age_at_ms.saturating_sub(captured_at_ms) < VAULT_RETENTION_MS
+}
 
 /// Why an exported Frame carries no pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -762,18 +773,19 @@ pub fn verify_opened(
                 .frames
                 .iter()
                 .filter(|f| disclosed.contains(&f.record.window_start_ms())),
-            body.exported_at_ms.min(policy.verified_at_ms.unwrap_or(0)),
+            body.exported_at_ms,
+            policy.verified_at_ms,
         ),
         frame_files_checked,
     })
 }
 
 /// Frame figures from the entries (spec S3): an `"expired"` claim on a
-/// Frame captured less than [`VAULT_RETENTION_MS`] before the export
-/// counts as a user redaction.
+/// Frame younger than [`VAULT_RETENTION_MS`] counts as a user redaction.
 fn summarize_frames<'a>(
     frames: impl Iterator<Item = &'a FrameEntry>,
-    age_at_ms: u64,
+    exported_at_ms: u64,
+    verified_at_ms: Option<u64>,
 ) -> FrameSummary {
     let mut summary = FrameSummary::default();
     for entry in frames {
@@ -781,8 +793,11 @@ fn summarize_frames<'a>(
         match entry.reason {
             Some(RedactionReason::User) => summary.redacted_user += 1,
             Some(RedactionReason::Expired) => {
-                let age = age_at_ms.saturating_sub(entry.record.captured_at_ms);
-                if age < VAULT_RETENTION_MS {
+                if expired_claim_too_young(
+                    entry.record.captured_at_ms,
+                    exported_at_ms,
+                    verified_at_ms,
+                ) {
                     summary.redacted_user += 1;
                     summary.expired_claims_too_young += 1;
                 } else {

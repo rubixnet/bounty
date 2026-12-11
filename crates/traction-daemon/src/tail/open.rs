@@ -135,7 +135,7 @@ mod platform {
             }
             for unit in part.encode_wide() {
                 // Each component must remain one ordinary name in NT paths.
-                if unit == 0 || [b':', b'/', b'\\'].map(u16::from).contains(&unit) {
+                if u8::try_from(unit).is_ok_and(|byte| b"\0:/\\".contains(&byte)) {
                     return Err(invalid_path());
                 }
                 name.push(unit);

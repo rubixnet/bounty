@@ -50,7 +50,7 @@
      }
      ```
 2. **Daemon Core & Crash-Safe Storage (`traction-daemon`):**
-   - Single-instance OS lock (`flock` on Unix, named mutex on Windows) so two daemon processes never corrupt state.
+   - Single-instance OS file lock in the data directory so two daemon processes cannot use it concurrently.
    - SQLite in WAL mode behind a dedicated single-writer channel/thread (batched 5s commits + graceful flush on `SIGINT`/`SIGTERM`).
    - Local Ingestion Bus: Unix Domain Socket (macOS/Linux) + loopback HTTP `127.0.0.1:41937` protected by a local per-user bearer token stored with `0600` permissions.
 3. **Project Router (every folder, Git or not — see `docs/adr/0001`):**

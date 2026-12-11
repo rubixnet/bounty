@@ -26,8 +26,8 @@ pub use bundle::{
     AuditBundle, BUNDLE_SCHEMA, BUNDLE_SCHEMA_V1, BundleBuildError, BundleChain, BundleContainer,
     BundleError, BundleInput, BundlePolicy, BundleReport, DeviceRowsSection, FrameEntry,
     FrameSummary, Manifest, ManifestBody, ManifestTip, OpenedBundle, ProjectRowsSection,
-    RedactionReason, VAULT_RETENTION_MS, build_bundle, frames_digest, open_bundle, verify_bundle,
-    verify_opened,
+    RedactionReason, VAULT_RETENTION_MS, build_bundle, expired_claim_too_young, frames_digest,
+    open_bundle, verify_bundle, verify_opened,
 };
 pub use error::{ChainError, PayloadPart, SealError};
 pub use frames::{

@@ -42,8 +42,8 @@ needs CI on Windows, macOS and Linux and human sign-off.
 - OpenCode's first start with a plugin folder fetches its plugin SDK from the
   npm registry. The test is therefore not offline-hermetic: 300 s cold-start
   bound, 60 s later, hung runs killed and retried up to 3 times.
-- The plugin runs with its test-only `TRACTION_HOOK_TIMEOUT_MS=2000`
-  (production 15 ms is flaky on loaded runners).
+- The fixture extends the deadline to 2 s in its temporary installed plugin copy.
+  The shipped plugin uses 15 ms.
 - The optional Project B' walkthrough repeat with the live loop was skipped.
 - Without `opencode` the test prints `SKIPPED (attack 1 scripted opencode
   loop): reason=<code>`. Linux CI sets `TRACTION_REQUIRE_OPENCODE=1`, so there

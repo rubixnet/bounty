@@ -259,13 +259,18 @@ impl OpencodeSandbox {
             .expect("the OpenCode installer writes the plugin");
         let plugin_path = config_dir.join("plugins/traction.ts");
         let plugin = std::fs::read_to_string(&plugin_path).unwrap();
-        let timeout = "const HTTP_TIMEOUT_MS = 15;";
-        assert!(plugin.contains(timeout));
-        // A loaded test runner can exceed the shipped deadline. Adapt
-        // only this copy under the fixture's isolated config directory.
+        // Keep the production plugin's fixed deadline. A loaded runner may
+        // take longer to deliver the events this test needs, so patch the
+        // transport signal in the installed fixture copy.
+        let timeout_call = "AbortSignal.timeout(HTTP_TIMEOUT_MS)";
+        assert_eq!(
+            plugin.matches(timeout_call).count(),
+            1,
+            "expected one fixed transport deadline in the installed plugin"
+        );
         std::fs::write(
             &plugin_path,
-            plugin.replacen(timeout, "const HTTP_TIMEOUT_MS = 2000;", 1),
+            plugin.replacen(timeout_call, "AbortSignal.timeout(2_000)", 1),
         )
         .unwrap();
         std::fs::write(
