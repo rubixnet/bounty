@@ -12,7 +12,10 @@ mod common;
 use std::time::Duration;
 
 use common::fixtures::{self, git};
-use common::{TestDaemon, fast_watcher, path_str, poll_until, stored_mutations};
+use common::{
+    DataFolderPhase, TestDaemon, assert_no_canaries_in_data_folder, fast_watcher, path_str,
+    poll_until, stored_mutations,
+};
 use serde_json::json;
 
 const PROMPT: &str = "CANARY-PROMPT-b81e";
@@ -23,20 +26,6 @@ const COMMIT_MSG: &str = "CANARY-COMMIT-MSG-a23f";
 fn count(db: &rusqlite::Connection, table: &str) -> i64 {
     db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap()
-}
-
-fn data_folder_bytes(dir: &std::path::Path) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            bytes.extend(
-                std::fs::read(&path)
-                    .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display())),
-            );
-        }
-    }
-    bytes
 }
 
 fn has(haystack: &[u8], needle: &str) -> bool {
@@ -97,13 +86,10 @@ fn canary_text_never_reaches_the_derived_tables() {
     )
     .expect("the live database WAL must be readable after the canaries commit");
     assert!(wal.len() > 32, "the live WAL must contain frames");
-    let live_bytes = data_folder_bytes(daemon.data_dir());
-    for canary in [PROMPT, FILE_STEM, FILE_BODY, COMMIT_MSG] {
+    let canaries = [PROMPT, FILE_STEM, FILE_BODY, COMMIT_MSG];
+    assert_no_canaries_in_data_folder(daemon.data_dir(), &canaries, DataFolderPhase::Running);
+    for canary in canaries {
         assert!(!has(&wal, canary), "{canary} reached the live WAL");
-        assert!(
-            !has(&live_bytes, canary),
-            "{canary} reached the live data folder"
-        );
     }
     drop(live);
     daemon.shutdown();
@@ -159,9 +145,8 @@ fn canary_text_never_reaches_the_derived_tables() {
     let public_key_file =
         std::fs::read(daemon.data_dir().join(traction_daemon::SIGNING_PUB_FILE)).unwrap();
 
-    let bytes = data_folder_bytes(daemon.data_dir());
-    for canary in [PROMPT, FILE_STEM, FILE_BODY, COMMIT_MSG] {
-        assert!(!has(&bytes, canary), "{canary} reached the data folder");
+    assert_no_canaries_in_data_folder(daemon.data_dir(), &canaries, DataFolderPhase::Stopped);
+    for canary in canaries {
         assert!(
             !chain_text.contains(canary),
             "{canary} reached chain_link or chain_key"

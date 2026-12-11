@@ -832,20 +832,50 @@ pub fn sentinel_hits_in_tables(db: &Connection, needle: &str) -> usize {
 /// holds `needle` as raw bytes. Call after shutdown. Returns the names
 /// scanned.
 pub fn assert_no_file_contains(data_dir: &Path, needle: &str) -> Vec<String> {
+    assert_no_canaries_in_data_folder(data_dir, &[needle], DataFolderPhase::Stopped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DataFolderPhase {
+    Running,
+    Stopped,
+}
+
+/// Scans each regular file for the canaries and returns the names scanned.
+/// During a live Windows scan, the daemon lock must be empty and the SQLite
+/// shared-memory index is omitted because Windows can lock its byte ranges.
+pub fn assert_no_canaries_in_data_folder(
+    data_dir: &Path,
+    canaries: &[&str],
+    phase: DataFolderPhase,
+) -> Vec<String> {
+    let shm_name = format!("{DB_FILE}-shm");
     let mut scanned = Vec::new();
     for entry in std::fs::read_dir(data_dir).expect("data folder") {
         let path = entry.expect("entry").path();
         if !path.is_file() {
             continue;
         }
-        let bytes = std::fs::read(&path).expect("read file");
-        assert!(
-            !bytes
-                .windows(needle.len())
-                .any(|window| window == needle.as_bytes()),
-            "sentinel found in {}",
-            path.display()
-        );
+        if cfg!(windows) && phase == DataFolderPhase::Running {
+            if path.ends_with(traction_daemon::LOCK_FILE) {
+                assert_eq!(path.metadata().expect("lock metadata").len(), 0);
+                continue;
+            }
+            if path.ends_with(&shm_name) {
+                continue;
+            }
+        }
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        for needle in canaries {
+            assert!(
+                !bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes()),
+                "canary {needle} found in {}",
+                path.display()
+            );
+        }
         scanned.push(
             path.file_name()
                 .expect("name")

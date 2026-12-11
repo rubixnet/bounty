@@ -8,11 +8,13 @@
 
 mod common;
 
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{TestDaemon, event_id, stored_event_count, valid_event, valid_event_value};
+use common::{
+    DataFolderPhase, TestDaemon, assert_no_canaries_in_data_folder, assert_no_file_contains,
+    event_id, sentinel_hits_in_tables, stored_event_count, valid_event, valid_event_value,
+};
 use rusqlite::{Connection, OpenFlags};
 use traction_daemon::DB_FILE;
 
@@ -247,75 +249,14 @@ fn raw_text_sent_through_unknown_fields_never_reaches_disk() {
         assert_eq!(caller.post_event(&valid_event(n)).status, 202);
     }
     wait_for_stored_events(&daemon, 20);
-    let scanned_live = assert_no_file_contains_sentinel(daemon.data_dir(), SkipShm::Yes);
-    assert!(scanned_live.iter().any(|name| name == "traction.db-wal"));
+    let scanned_live =
+        assert_no_canaries_in_data_folder(daemon.data_dir(), &[SENTINEL], DataFolderPhase::Running);
+    assert!(scanned_live.contains(&format!("{DB_FILE}-wal")));
 
     let db = daemon.shutdown_and_open_db();
     assert_eq!(stored_event_count(&db), 20);
-    assert_eq!(sentinel_hits_in_tables(&db), 0);
+    assert_eq!(sentinel_hits_in_tables(&db, SENTINEL), 0);
     drop(db);
-    let scanned = assert_no_file_contains_sentinel(daemon.data_dir(), SkipShm::No);
+    let scanned = assert_no_file_contains(daemon.data_dir(), SENTINEL);
     assert!(scanned.iter().any(|name| name == DB_FILE));
-}
-
-#[derive(PartialEq)]
-enum SkipShm {
-    /// While the daemon runs: Windows may refuse reads of the `-shm` file's
-    /// locked byte ranges. It holds only the WAL index, never row data.
-    Yes,
-    No,
-}
-
-/// Counts sentinel copies in every column of every table, read as text.
-fn sentinel_hits_in_tables(db: &Connection) -> usize {
-    let tables: Vec<String> = db
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
-        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
-        .expect("list tables");
-    assert!(tables.iter().any(|t| t == "traction_event"));
-
-    let mut hits = 0;
-    for table in tables {
-        let columns: Vec<String> = db
-            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
-            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
-            .expect("list columns");
-        for column in columns {
-            let sql = format!(
-                "SELECT COUNT(*) FROM \"{table}\" WHERE instr(CAST(\"{column}\" AS TEXT), ?1) > 0"
-            );
-            let count: i64 = db
-                .query_row(&sql, [SENTINEL], |row| row.get(0))
-                .expect("scan column");
-            hits += usize::try_from(count).expect("non-negative");
-        }
-    }
-    hits
-}
-
-/// Scans the raw bytes of every file in the data folder: the database, any
-/// `-wal`/`-shm` file and the token. Returns the names scanned.
-fn assert_no_file_contains_sentinel(data_dir: &Path, skip_shm: SkipShm) -> Vec<String> {
-    let mut scanned = Vec::new();
-    for entry in std::fs::read_dir(data_dir).expect("data folder") {
-        let path = entry.expect("entry").path();
-        let name = path
-            .file_name()
-            .expect("name")
-            .to_string_lossy()
-            .into_owned();
-        if !path.is_file() || (skip_shm == SkipShm::Yes && name.ends_with("-shm")) {
-            continue;
-        }
-        let bytes = std::fs::read(&path).expect("read file");
-        assert!(
-            !bytes
-                .windows(SENTINEL.len())
-                .any(|window| window == SENTINEL.as_bytes()),
-            "sentinel found in {}",
-            path.display()
-        );
-        scanned.push(name);
-    }
-    scanned
 }
