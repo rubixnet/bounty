@@ -1,6 +1,6 @@
 # 23 — Publish a reproducible tracker comparison
 
-**What to build:** Publish a server-rendered comparison that readers can evaluate and reproduce.
+**What to build:** Publish a server-rendered App Router comparison page in `apps/web/` that readers can evaluate and reproduce.
 
 **Blocked by:** 22 — [Share a profile card and README badge](22-embeds.md)
 

@@ -10,6 +10,6 @@
 
 ## Acceptance criteria
 
-- [ ] Provide an explicitly enabled loopback test/local issuer with authorization, code exchange and signing keys. Drive real redirect, callback, token verification and account/session creation with a browser.
+- [ ] Provide an explicitly enabled loopback test/local issuer with authorization, code exchange and signing keys. Drive real redirect, callback, token verification and account/session creation with a browser starting on the Next.js sign-in page through the same-origin proxy. Axum owns the local issuer integration and callback.
 - [ ] Exercise valid login, wrong issuer or signature, and logout. The only simulated participant is the external identity provider.
 - [ ] Exclude mock auth capability from production artifacts. Verify production config refuses test/mock selection and local test issuer settings, even if supplied explicitly. Document separate local-demo and production startup.

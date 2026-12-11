@@ -1,6 +1,6 @@
 # 21 — Show deep-flow streaks and comfort-zone growth
 
-**What to build:** Show deep-flow streaks and comfort-zone growth on the lightweight dashboard.
+**What to build:** Show deep-flow streaks and comfort-zone growth on the Next.js dashboard in `apps/web/`.
 
 **Blocked by:** 20 — [Explain Build Stories and Craft Breakdown](20-stories-craft.md)
 

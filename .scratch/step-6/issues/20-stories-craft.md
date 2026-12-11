@@ -12,4 +12,4 @@
 
 - [ ] Display a tough-bug milestone only as specifically as the available evidence supports. Exercise a fail-to-pass fixture, a no-evidence control and an older Ruleset. Render human-readable evidence for the milestone.
 - [ ] Display Human Active, AI Leverage and debugging/verification with their units and derivation. Explain overlaps such as debugging during Agent Compute Time. Use existing aggregate signals and label unsigned context.
-- [ ] Render the features server-side for a personal Project with no submission. Test repeatability, reduced telemetry, absent fields and the public projection with a hidden Project containing the only milestone.
+- [ ] Render Build Stories and Craft Breakdown in the Next.js dashboard from Axum data for a personal Project with no submission. Test repeatability, reduced telemetry, absent fields and the public projection with a hidden Project containing the only milestone.

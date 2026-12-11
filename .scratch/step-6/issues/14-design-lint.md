@@ -10,6 +10,6 @@
 
 ## Acceptance criteria
 
-- [ ] Check first-party shipped UI markup, styles, templates and scripts for out-of-seam Hack Club imports, raw hex colors, custom spacing scales and unauthorized icon libraries. Validate rules with passing and failing examples, including inline styles.
-- [ ] Replace existing violations in the reviewer and daemon Review & Redact surfaces using seam-owned assets. Exercise both pages, their existing controls and first-paint pin list. Verify the local page still works offline.
-- [ ] Keep the frontend toolchain lightweight. Run the lint as a required check and demonstrate a clean result against actual shipped sources.
+- [ ] Check all first-party Step 6 web and shared UI sources, including App Router TS/TSX, CSS, Tailwind configuration and utilities, SVG and scripts for out-of-seam Hack Club imports, raw hex colors, custom spacing scales and unauthorized icon libraries. Validate rules with passing and failing examples, including inline styles.
+- [ ] Only `packages/ui/src/design-seam/` may import `@hackclub/*`. Exercise the check with a direct import in an App Router component, an arbitrary Tailwind hex color or spacing override, and a passing seam-backed component. Preserve the Step 5 Axum Reviewer UI and its existing regression coverage.
+- [ ] Keep the frontend toolchain lightweight. Run the lint across `apps/web/` and `packages/ui/` as a required CI check and demonstrate a clean result against actual shipped sources.
