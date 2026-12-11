@@ -410,6 +410,7 @@ fn map_record(
                 }
             }
             Content::Blocks(blocks) => {
+                let single_block = blocks.len() == 1;
                 let blocks: Vec<Block> = blocks.into_iter().filter_map(|b| b.0).collect();
                 let denied = record.tool_denial.is_some();
                 let mut texts = Vec::new();
@@ -442,7 +443,9 @@ fn map_record(
                 // Text beside a tool result (such as an interrupt notice)
                 // is never a prompt.
                 if !has_result && !denied {
-                    pause = texts.iter().find_map(|t| t.pause);
+                    if single_block && let [text] = texts.as_slice() {
+                        pause = text.pause;
+                    }
                     let typed = texts.iter().any(|t| t.is_typed(has_origin));
                     if typed || (has_image && texts.is_empty()) {
                         planned.push((
@@ -879,6 +882,31 @@ mod tests {
             "<command-message>/stop-track</command-message>",
         ] {
             assert_eq!(pause_of(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_pause_wrapper_requires_the_entire_content() {
+        let wrapper = json!({"type": "text", "text": "<command-name>/resume-track</command-name>"});
+        let parsed = |content| {
+            let line = user_record(content, json!({}));
+            map_line(
+                line.as_bytes(),
+                &mut ToolNames::default(),
+                &SymbolIndexes::default(),
+            )
+            .unwrap()
+        };
+        assert!(matches!(parsed(json!([wrapper])), Some(Line::Pause(_))));
+        for other in [
+            json!({"type": "text", "text": "Review this file."}),
+            json!({"type": "image"}),
+            json!(false),
+        ] {
+            assert!(!matches!(
+                parsed(json!([wrapper, other])),
+                Some(Line::Pause(_))
+            ));
         }
     }
 

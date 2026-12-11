@@ -22,12 +22,12 @@
     return match ? match[1] : "";
   }
 
-  function stamp(ms) {
-    return new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  function stamp(ms, seconds) {
+    return new Date(ms).toISOString().slice(0, seconds ? 19 : 16).replace("T", " ") + " UTC";
   }
 
   function pct(n) {
-    return (Math.round(n * 1000) / 10) + "%";
+    return new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 3 }).format(n);
   }
 
   function milli(n) {
@@ -41,8 +41,14 @@
     var signin = document.getElementById("signin");
     var signout = document.getElementById("signout");
     var list = document.getElementById("submissions");
+    var more = document.getElementById("load-more");
+    var nextOffset = 0;
+    var listRequest = 0;
 
     function signedOut(text) {
+      ++listRequest;
+      clear(list);
+      more.hidden = true;
       status.textContent = text;
       signin.hidden = false;
       signout.hidden = true;
@@ -50,10 +56,15 @@
     }
 
     function showList() {
-      return fetch("/v1/review/submissions", { credentials: "same-origin" })
-        .then(function (r) { return r.json(); })
+      var request = ++listRequest;
+      more.disabled = true;
+      return fetch("/v1/review/submissions?offset=" + nextOffset, { credentials: "same-origin" })
+        .then(function (r) {
+          if (!r.ok) throw new Error("submissions");
+          return r.json();
+        })
         .then(function (body) {
-          clear(list);
+          if (request !== listRequest) return;
           body.submissions.forEach(function (s) {
             var item = el("li");
             var link = el("a", "", (s.project_name || s.project_id) + " ");
@@ -64,14 +75,28 @@
               (s.submitted_sec / 3600).toFixed(1) + " h, " + s.verdict_state));
             list.appendChild(item);
           });
-          if (!body.submissions.length) list.appendChild(el("li", "", "No submissions yet."));
+          if (!list.firstChild) list.appendChild(el("li", "", "No submissions yet."));
+          nextOffset = body.next_offset;
+          more.hidden = nextOffset === null;
+          status.textContent = "Signed in.";
+        })
+        .catch(function () {
+          if (request !== listRequest) return;
+          status.textContent = "Submissions could not be loaded.";
+          more.hidden = false;
+        })
+        .finally(function () {
+          if (request === listRequest) more.disabled = false;
         });
     }
+
+    more.addEventListener("click", showList);
 
     fetch("/v1/review/me", { credentials: "same-origin" })
       .then(function (response) {
         if (response.status === 401) return signedOut("You are not signed in.");
         if (response.status === 403) return signedOut("This account is not a reviewer.");
+        if (!response.ok) throw new Error("session");
         return response.json().then(function (me) {
           who.textContent = me.display_name + " (" + me.role + ")";
           status.textContent = "Signed in.";
@@ -83,11 +108,19 @@
       .catch(function () { signedOut("The server could not be reached."); });
 
     signout.addEventListener("click", function () {
+      signout.disabled = true;
       fetch("/v1/review/logout", {
         method: "POST",
         credentials: "same-origin",
         headers: { "X-CSRF-Token": csrf() },
-      }).then(function () { clear(list); signedOut("Signed out."); });
+      }).then(function (response) {
+        if (!response.ok) throw new Error("logout");
+        signedOut("Signed out.");
+      }).catch(function () {
+        status.textContent = "Sign-out failed. Try again.";
+      }).finally(function () {
+        signout.disabled = false;
+      });
     });
   }
 
@@ -97,6 +130,10 @@
     var tracks = document.getElementById("tracks");
     var stripBox = document.getElementById("strip");
     var scrubber = document.getElementById("scrubber");
+    var previous = document.getElementById("previous-page");
+    var next = document.getElementById("next-page");
+    var facts = document.getElementById("report-facts");
+    var base = "/v1/review/submissions/" + encodeURIComponent(bundle);
     var pinButtons = Array.prototype.slice.call(document.querySelectorAll("#pin-list button"));
     var pins = pinButtons.map(function (b) {
       return {
@@ -110,7 +147,10 @@
     var view = { from: 0, to: 0 };
     var cursor = 0;
     var frameToken = 0;
-    var frames = {};
+    var frames = [];
+    var page = null;
+    var loading = null;
+    var requestId = 0;
 
     function rowAt(ms) {
       var start = Math.floor(ms / MINUTE) * MINUTE;
@@ -120,24 +160,39 @@
     function clampView(from, to) {
       var min = model.from;
       var max = model.to;
-      var span = Math.max(MINUTE * 5, Math.min(to - from, max - min));
+      var span = Math.min(max - min, model.pageSpan, Math.max(MINUTE, Math.ceil((to - from) / MINUTE) * MINUTE));
+      from = Math.floor(from / MINUTE) * MINUTE;
       from = Math.max(min, Math.min(from, max - span));
       view = { from: from, to: from + span };
     }
 
     function setCursor(ms) {
-      cursor = Math.max(model.from, Math.min(Math.floor(ms / MINUTE) * MINUTE, model.to - MINUTE));
+      cursor = Math.max(model.from, Math.min(Math.floor(ms), model.to - 1));
       if (cursor < view.from || cursor >= view.to) {
-        clampView(cursor - (view.to - view.from) / 2, cursor + (view.to - view.from) / 2);
+        var span = view.to - view.from;
+        clampView(cursor - span / 2, cursor + span / 2);
       }
       render();
     }
 
-    function zoomTo(from, to) {
+    function zoomTo(from, to, at) {
       clampView(from, to);
-      cursor = Math.max(view.from, Math.min(from, view.to - MINUTE));
+      if (at < view.from || at >= view.to) {
+        var span = view.to - view.from;
+        clampView(at - span / 2, at + span / 2);
+      }
+      cursor = Math.max(view.from, Math.min(at, view.to - 1));
       render();
     }
+
+    function movePage(direction) {
+      var span = view.to - view.from;
+      var from = direction > 0 ? view.to : view.from - span;
+      zoomTo(from, from + span, direction > 0 ? view.to : view.from - MINUTE);
+    }
+
+    previous.addEventListener("click", function () { movePage(-1); });
+    next.addEventListener("click", function () { movePage(1); });
 
     // Aggregate the visible minutes into at most MAX_COLUMNS columns.
     function columns() {
@@ -149,7 +204,7 @@
       var count = Math.ceil(minutes / per);
       var out = [];
       for (var i = 0; i < count; i++) {
-        out.push({ index: i, per: per, rows: [] });
+        out.push({ offset: i * per, per: Math.min(per, minutes - i * per), rows: [] });
       }
       visible.forEach(function (r) {
         var i = Math.floor((r.minute_start_ms - view.from) / MINUTE / per);
@@ -166,9 +221,9 @@
       return list.reduce(function (n, r) { return n + (r.unsigned[key] || 0); }, 0);
     }
 
-    function place(node, index, count) {
-      node.style.left = (index / count * 100) + "%";
-      node.style.width = (100 / count) + "%";
+    function place(node, column, span) {
+      node.style.left = (column.offset * MINUTE / span * 100) + "%";
+      node.style.width = (column.per * MINUTE / span * 100) + "%";
     }
 
     function lane(name, caption) {
@@ -191,11 +246,10 @@
     function renderTracks() {
       clear(tracks);
       var cols = columns();
-      var count = cols.length || 1;
       var span = view.to - view.from;
 
       // Track 1: Human / Agent / Unverified Autonomous (signed, merged under 60 s).
-      var t1 = lane("Human, Agent, Unverified Autonomous", "signed; each minute capped at 60 s");
+      var t1 = lane("Human, Verified Agent, Unverified Autonomous", "Each minute capped at 60 s");
       // Track 2: Change Velocity.
       var t2 = lane("Change Velocity",
         "signed file mutations and commits; dashed bars are unsigned Timeline Marks (unsigned)");
@@ -215,17 +269,17 @@
         if (!c.rows.length) return;
         var n = c.per;
         var cell1 = el("div", "cell");
-        place(cell1, c.index, count);
+        place(cell1, c, span);
         var stack = el("div", "stack");
         cell1.appendChild(stack);
         bar(stack, "seg unverified", sum(c.rows, "unverified_sec") / (60 * n),
           "Unverified Autonomous Time (signed)");
-        bar(stack, "seg agent", sum(c.rows, "agent_sec") / (60 * n), "Agent Compute Time (signed)");
+        bar(stack, "seg agent", sum(c.rows, "agent_sec") / (60 * n), "Verified Agent time (capped)");
         bar(stack, "seg human", sum(c.rows, "human_sec") / (60 * n), "Human Active Time (signed)");
         t1.body.appendChild(cell1);
 
         var cell2 = el("div", "cell");
-        place(cell2, c.index, count);
+        place(cell2, c, span);
         var changes = (sum(c.rows, "file_mutations") + sum(c.rows, "commits_human") +
           sum(c.rows, "commits_agent")) / n;
         var evidence = c.rows.some(function (r) { return r.file_mutations !== null; });
@@ -240,7 +294,7 @@
         t2.body.appendChild(cell2);
 
         var cell3 = el("div", "cell");
-        place(cell3, c.index, count);
+        place(cell3, c, span);
         var friction = Math.max.apply(null, c.rows.map(function (r) { return r.friction; }));
         bar(cell3, "fric", friction / 1000, "friction (signed)");
         bar(cell3, "fric unsigned", sumUnsigned(c.rows, "tool_failures") / n / maxFail,
@@ -282,14 +336,14 @@
       tracks.appendChild(stackWrap);
       var axis = el("div", "axis");
       axis.appendChild(el("span", "", stamp(view.from)));
-      axis.appendChild(el("span", "", "cursor " + stamp(cursor)));
+      axis.appendChild(el("span", "", "cursor " + stamp(cursor, true)));
       axis.appendChild(el("span", "", stamp(view.to)));
       tracks.appendChild(axis);
     }
 
     function renderStrip() {
       clear(stripBox);
-      var s = model.strip;
+      var s = page.strip;
       var share = s.category_share_milli;
       var items = [
         ["Window-switch rate", s.window_switch_rate_milli === null ? "n/a" :
@@ -321,7 +375,7 @@
     function renderScrubber() {
       clear(scrubber);
       var row = rowAt(cursor);
-      scrubber.appendChild(el("p", "", "Minute " + stamp(cursor)));
+      scrubber.appendChild(el("p", "", stamp(cursor, true)));
       var frameBox = el("div", "frame");
       scrubber.appendChild(frameBox);
       var table = el("table");
@@ -330,8 +384,8 @@
         fact(table, "Signed bucket", "no work bucket in this minute", false);
       } else {
         fact(table, "Human Active", row.human_sec + " s", false);
-        fact(table, "Agent Compute", row.agent_sec + " s", false);
-        fact(table, "Unverified Autonomous", row.unverified_sec + " s", false);
+        fact(table, "Agent Compute", row.agent_compute_sec + " s", false);
+        fact(table, "Unverified Autonomous", row.idle_autonomous_sec + " s", false);
         fact(table, "File mutations", row.file_mutations === null ? "no evidence" : row.file_mutations, false);
         fact(table, "Commits (human, agent)", row.commits_human + ", " + row.commits_agent, false);
         fact(table, "GitHub commits", row.github_commits, false);
@@ -342,30 +396,33 @@
         fact(table, "Mutations (manual, harness)",
           row.unsigned.mutations_manual + ", " + row.unsigned.mutations_harness, true);
       }
-      showFrame(frameBox, row);
+      showFrame(frameBox);
     }
 
-    function showFrame(box, row) {
+    function showFrame(box) {
       var token = ++frameToken;
-      if (!row || !row.frame_id) {
-        box.textContent = "No Frame was captured for this submission.";
+      var meta = frames.reduce(function (closest, frame) {
+        return !closest ||
+          Math.abs(frame.captured_at_ms - cursor) < Math.abs(closest.captured_at_ms - cursor)
+          ? frame : closest;
+      }, null);
+      if (!meta) {
+        box.textContent = "No verified Frames are available for this submission.";
         return;
       }
-      var meta = frames[row.frame_id];
-      var near = Math.round((row.frame_distance_ms || 0) / 1000);
-      var note = el("p", "frame-note", "Nearest Frame, " + near + " s from the middle of the minute.");
+      var near = Math.round(Math.abs(meta.captured_at_ms - cursor) / 1000);
+      var note = el("p", "frame-note", "Nearest Frame, " + near + " s from the cursor.");
       box.textContent = "Loading the Frame.";
-      if (meta && meta.badge) {
+      if (meta.badge) {
         box.textContent = "";
         box.appendChild(el("p", "badge badge-" + meta.badge.toLowerCase(), meta.badge));
         box.appendChild(note);
         return;
       }
-      fetch("/v1/review/submissions/" + encodeURIComponent(bundle) + "/frames/" +
-        encodeURIComponent(row.frame_id), { credentials: "same-origin" })
+      fetch(base + "/frames/" + encodeURIComponent(meta.frame_id), { credentials: "same-origin" })
         .then(function (response) {
           var type = response.headers.get("content-type") || "";
-          if (type.indexOf("image/") === 0) {
+          if (response.ok && type.split(";")[0] === "image/webp") {
             return response.arrayBuffer().then(function (buffer) {
               // A data: image (img-src allows 'self' and data:).
               var bytes = new Uint8Array(buffer);
@@ -384,6 +441,9 @@
           if (body.image) {
             var img = el("img", "frame-img");
             img.alt = "Verified screen Frame";
+            img.addEventListener("error", function () {
+              img.replaceWith(el("p", "badge badge-frame_unverified", "frame_unverified"));
+            });
             img.src = body.image;
             box.appendChild(img);
           } else {
@@ -398,17 +458,61 @@
     }
 
     function render() {
-      renderTracks();
-      renderScrubber();
+      previous.disabled = view.from === model.from;
+      next.disabled = view.to === model.to;
+      if (page && view.from >= page.from_ms && view.to <= page.to_ms) {
+        ++requestId;
+        loading = null;
+        rows = page.minutes;
+        status.textContent = "Click a pin to zoom to its stretch.";
+        renderStrip();
+        renderTracks();
+        renderScrubber();
+        return;
+      }
+      if (loading && loading.from === view.from && loading.to === view.to) return;
+      var request = ++requestId;
+      loading = { from: view.from, to: view.to };
+      status.textContent = "Loading this part of the timeline.";
+      clear(tracks);
+      clear(stripBox);
+      clear(scrubber);
+      ++frameToken;
+      fetch(base + "/view?from_ms=" + loading.from + "&to_ms=" + loading.to, { credentials: "same-origin" })
+        .then(readView)
+        .then(function (body) {
+          if (request !== requestId) return;
+          page = body.series;
+          render();
+        })
+        .catch(function () {
+          if (request !== requestId) return;
+          loading = null;
+          status.textContent = "This part of the timeline could not be loaded.";
+        });
+    }
+
+    function readView(response) {
+      if (!response.ok) throw new Error("status " + response.status);
+      return response.json();
+    }
+
+    function renderReport(report) {
+      var verification = report.verification;
+      facts.appendChild(el("li", "", "User-redacted Frames: " + pct(verification.redacted_owner_pct / 100)));
+      facts.appendChild(el("li", "", "Expired Frames: " + pct(verification.expired_pct / 100)));
+      if (report.flags.repo_visibility_changed) {
+        facts.appendChild(el("li", "", "The submitted repository’s visibility changed."));
+      }
     }
 
     pinButtons.forEach(function (button, i) {
       button.addEventListener("click", function () {
-        if (!model) return;
         var p = pins[i];
-        var end = p.end > p.start ? p.end : p.start + MINUTE;
+        if (!model || p.end <= p.start) return;
+        var end = p.end;
         var pad = Math.max(MINUTE, (end - p.start) / 10);
-        zoomTo(p.start - pad, end + pad);
+        zoomTo(p.start - pad, end + pad, p.start);
         tracks.focus();
       });
     });
@@ -422,6 +526,8 @@
         case "ArrowRight": setCursor(cursor + step); break;
         case "Home": setCursor(model.from); break;
         case "End": setCursor(model.to - MINUTE); break;
+        case "PageUp": movePage(-1); break;
+        case "PageDown": movePage(1); break;
         case "+":
         case "=":
           clampView(cursor - span / 4, cursor + span / 4);
@@ -433,34 +539,30 @@
           break;
         case "Escape":
         case "0":
-          clampView(model.from, model.to);
-          render();
+          zoomTo(model.from, model.from + model.pageSpan, model.from);
           break;
         default: return;
       }
       event.preventDefault();
     });
 
-    fetch("/v1/review/submissions/" + encodeURIComponent(bundle) + "/view", { credentials: "same-origin" })
-      .then(function (response) {
-        if (!response.ok) throw new Error("status " + response.status);
-        return response.json();
-      })
+    fetch(base + "/view", { credentials: "same-origin" })
+      .then(readView)
       .then(function (body) {
-        model = body.series;
-        rows = model.minutes;
-        body.frames.forEach(function (f) { frames[f.frame_id] = f; });
-        if (!rows.length) {
-          status.textContent = "This submission has no minutes to draw.";
+        renderReport(body.report);
+        frames = body.frames;
+        if (!body.extent) {
+          status.textContent = body.timeline_available ? "This submission has no minutes to draw." :
+            "Verified timeline evidence is unavailable for this submission.";
           return;
         }
-        model.from = Math.min.apply(null, rows.map(function (r) { return r.minute_start_ms; }));
-        model.to = Math.max.apply(null, rows.map(function (r) { return r.minute_start_ms; })) + MINUTE;
-        status.textContent = "Tracks share one time axis and one cursor. Click a pin to zoom to it.";
-        clampView(model.from, model.to);
-        cursor = pins.length ? Math.max(model.from, Math.min(pins[0].start, model.to - MINUTE)) : model.from;
-        renderStrip();
-        render();
+        page = body.series;
+        model = { from: body.extent.from_ms, to: body.extent.to_ms, pageSpan: page.to_ms - page.from_ms };
+        previous.hidden = false;
+        next.hidden = false;
+        var pin = pins.find(function (p) { return p.end > p.start; });
+        var at = pin ? pin.start : model.from;
+        zoomTo(page.from_ms, page.to_ms, at);
       })
       .catch(function () {
         status.textContent = "The tracks could not be loaded. The pins above are still valid.";

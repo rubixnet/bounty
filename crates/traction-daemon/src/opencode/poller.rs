@@ -2,13 +2,10 @@
 //! did not report (plugin not installed, failed to load, OpenCode started
 //! before the daemon, daemon restarted).
 //!
-//! - **Idle means idle.** The thread blocks with no timeout on a file
-//!   watcher's notifications; it checks and queries only after one, and a
-//!   notification is only about `opencode.db`, `opencode.db-wal` or
-//!   `opencode.db-shm`. No notification: no process scan, no query, no timer.
-//! - **Only while OpenCode runs.** A wake first scans the process table once
-//!   (see [`liveness`]); without a live OpenCode process nothing is queried.
-//!   The answer holds for one [`MIN_QUERY_GAP`].
+//! - **Idle means idle.** After startup catch-up, the thread waits for
+//!   notifications on the configured database and its WAL and SHM sidecars.
+//! - **Only while OpenCode runs.** A fresh process scan gates every event
+//!   query (see [`liveness`]), including a deferred query.
 //! - **Rate.** Queries are at least [`MIN_QUERY_GAP`] apart: a wake during the
 //!   cooldown schedules one trailing query (not a timer that repeats), so a
 //!   burst of writes costs one query and the last write is always read.
@@ -55,8 +52,6 @@ pub const MIN_QUERY_GAP: Duration = Duration::from_secs(2);
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// Events handed to the Router per message.
 const MAX_BATCH_EVENTS: usize = 256;
-/// The files whose change wakes the poller.
-const WATCHED_NAMES: [&str; 3] = ["opencode.db", "opencode.db-wal", "opencode.db-shm"];
 
 enum Message {
     Wake,
@@ -87,14 +82,19 @@ pub fn start(
     let (tx, rx) = mpsc::channel();
     let woke = Arc::new(AtomicBool::new(false));
     let ancestor_mode = Arc::new(AtomicBool::new(false));
-    let backend = start_backend(tx.clone(), Arc::clone(&woke), Arc::clone(&ancestor_mode));
     let db = lexical_db_path(db_path);
+    let backend = start_backend(
+        tx.clone(),
+        Arc::clone(&woke),
+        Arc::clone(&ancestor_mode),
+        &db,
+    );
     // macOS: FSEvents does not report in-place writes to the open WAL, so
     // the two files are also watched through kqueue (see `vnode_watch`).
     #[cfg(target_os = "macos")]
     let vnodes = {
         let (wake_tx, wake_flag) = (tx.clone(), Arc::clone(&woke));
-        let files = vec![db.clone(), wal_path(&db)];
+        let files = vec![db.clone(), sidecar(&db, "-wal")];
         match vnode_watch::VnodeWatch::start(&files, move || {
             if !wake_flag.swap(true, Ordering::AcqRel) {
                 let _ = wake_tx.send(Message::Wake);
@@ -125,17 +125,16 @@ pub fn start(
             .filter_map(|c| {
                 Some((
                     Set::from_key(&c.table_set)?,
-                    // A stored cursor reads back to its lookback.
                     Plan {
                         cursor: c.cursor_ms,
-                        floor: i64::MIN,
+                        floor: c.floor_ms,
                     },
                 ))
             })
             .collect(),
         seen: HashMap::new(),
         last_query: None,
-        last_scan: None,
+        inactive_until: None,
         trailing: None,
         skipped: 0,
         router_gone: false,
@@ -162,7 +161,10 @@ fn start_backend(
     tx: Sender<Message>,
     woke: Arc<AtomicBool>,
     ancestor_mode: Arc<AtomicBool>,
+    db: &Path,
 ) -> Option<RecommendedWatcher> {
+    let names = [db.to_path_buf(), sidecar(db, "-wal"), sidecar(db, "-shm")];
+    let names = names.map(|path| path.file_name().map(std::ffi::OsStr::to_owned));
     let handler = move |result: notify::Result<notify::Event>| {
         // Backend errors carry paths; they are never logged. An error
         // might hide a change, so it wakes like one.
@@ -170,7 +172,7 @@ fn start_backend(
             Ok(event) => {
                 !matches!(event.kind, EventKind::Access(_))
                     && (ancestor_mode.load(Ordering::Acquire)
-                        || event.paths.iter().any(|p| is_watched_name(p)))
+                        || event.paths.iter().any(|p| watches_name(&names, p)))
             }
             Err(_) => true,
         };
@@ -194,18 +196,22 @@ fn start_backend(
     }
 }
 
-/// `<db>-wal`.
-#[cfg(target_os = "macos")]
-fn wal_path(db: &Path) -> PathBuf {
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
-    name.push("-wal");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
-fn is_watched_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| WATCHED_NAMES.contains(&name))
+fn watches_name(names: &[Option<std::ffi::OsString>], path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        names.iter().flatten().any(|watched| {
+            name == watched
+                || (cfg!(windows)
+                    && name
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&watched.to_string_lossy()))
+        })
+    })
 }
 
 struct Worker {
@@ -229,11 +235,10 @@ struct Worker {
     /// cursor (which the next query reads again), with their row time.
     seen: HashMap<Set, HashMap<String, i64>>,
     last_query: Option<Instant>,
-    /// The last process scan and its answer.
-    last_scan: Option<(Instant, bool)>,
-    /// When the one trailing run happens, and whether it first scans for an
-    /// OpenCode process again (a wake answered from a fresh "not running").
-    trailing: Option<(Instant, bool)>,
+    /// When an inactive process scan expires.
+    inactive_until: Option<Instant>,
+    /// When the one trailing read or liveness recheck is due.
+    trailing: Option<Instant>,
     skipped: u64,
     router_gone: bool,
 }
@@ -244,26 +249,25 @@ impl Worker {
         // what OpenCode writes from here on is never mistaken for history,
         // however late the first query comes. One read, nothing mapped.
         self.seed();
+        if !self.plans.is_empty() && !self.router_gone {
+            self.query_after_gap();
+        }
         loop {
+            if self.trailing.is_some_and(|due| Instant::now() >= due) {
+                self.trailing = None;
+                self.query_after_gap();
+                if self.router_gone {
+                    break;
+                }
+            }
             let message = match self.trailing {
                 // Blocks with no timeout unless a trailing run is due.
                 None => rx.recv().ok(),
-                Some((at, rescan)) => {
-                    match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                        Ok(message) => Some(message),
-                        Err(RecvTimeoutError::Timeout) => {
-                            self.trailing = None;
-                            if !rescan || self.opencode_alive() {
-                                self.query_after_gap();
-                            }
-                            if self.router_gone {
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => None,
-                    }
-                }
+                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => None,
+                },
             };
             match message {
                 Some(Message::Wake) => {
@@ -334,41 +338,32 @@ impl Worker {
             // A trailing run is already due.
             return;
         }
-        if !self.opencode_alive() {
-            return;
-        }
         self.query_after_gap();
     }
 
     /// Queries now, or (inside the gap since the last query) schedules the
     /// one trailing query.
     fn query_after_gap(&mut self) {
-        let now = Instant::now();
-        match self.last_query {
-            Some(last) if now < last + MIN_QUERY_GAP => {
-                self.trailing = Some((last + MIN_QUERY_GAP, false));
-            }
-            _ => self.query_guarded(),
+        if !self.db.is_file() {
+            return;
         }
-    }
-
-    /// One process scan per [`MIN_QUERY_GAP`] at most. A wake answered from a
-    /// still-fresh "not running" schedules one rescan when the answer
-    /// expires, so an OpenCode that started just after the scan is found
-    /// without waiting for another write.
-    fn opencode_alive(&mut self) -> bool {
         let now = Instant::now();
-        if let Some((at, alive)) = self.last_scan
-            && now < at + MIN_QUERY_GAP
-        {
-            if !alive && self.trailing.is_none() {
-                self.trailing = Some((at + MIN_QUERY_GAP, true));
-            }
-            return alive;
+        let due = self
+            .last_query
+            .map(|last| last + MIN_QUERY_GAP)
+            .max(self.inactive_until);
+        if let Some(due) = due.filter(|&due| now < due) {
+            self.trailing = Some(due);
+            return;
         }
-        let alive = liveness::opencode_running();
-        self.last_scan = Some((now, alive));
-        alive
+        // Check immediately before every read, including a delayed wake and
+        // the startup catch-up. A cached positive answer can outlive a process.
+        if !liveness::opencode_running() {
+            self.inactive_until = Some(now + MIN_QUERY_GAP);
+            return;
+        }
+        self.inactive_until = None;
+        self.query_guarded();
     }
 
     /// The start-up seed (see [`db::Pass::Seed`]).
@@ -381,9 +376,6 @@ impl Worker {
 
     fn query_guarded(&mut self) {
         self.last_query = Some(Instant::now());
-        if !self.db.is_file() {
-            return;
-        }
         if catch_unwind(AssertUnwindSafe(|| self.query())).is_err() {
             log::warn("the OpenCode poller failed (reason: panic)");
         }
@@ -473,20 +465,22 @@ impl Worker {
         let key = read.set.as_str().to_owned();
         let mut events = fresh
             .into_iter()
-            .map(|m| TailedItem::Event(Box::new(m.event)));
+            .map(|m| TailedItem::Event(Box::new(m.event)))
+            .peekable();
         loop {
             let chunk: Vec<TailedItem> = events.by_ref().take(MAX_BATCH_EVENTS).collect();
-            let last = chunk.len() < MAX_BATCH_EVENTS;
+            let last = events.peek().is_none();
             // Only the last chunk moves the cursor; an earlier one repeats
             // the stored value (a replay after a crash is absorbed by ids).
             let cursor_ms = if last {
                 read.cursor_ms
             } else {
-                previous.unwrap_or(read.cursor_ms)
+                previous.unwrap_or(read.floor_ms)
             };
             let cursor = PollCursor {
                 table_set: key.clone(),
                 cursor_ms,
+                floor_ms: read.floor_ms,
             };
             if self.router.send_polled(chunk, cursor).is_err() {
                 return false;
@@ -556,12 +550,15 @@ mod tests {
     }
 
     #[test]
-    fn only_the_database_files_wake_the_poller() {
-        for good in ["/d/opencode.db", "/d/opencode.db-wal", "/d/opencode.db-shm"] {
-            assert!(is_watched_name(Path::new(good)), "{good}");
+    fn only_the_configured_database_files_wake_the_poller() {
+        let db = Path::new("channel.db");
+        let names = [db.to_path_buf(), sidecar(db, "-wal"), sidecar(db, "-shm")];
+        let names = names.map(|path| path.file_name().map(std::ffi::OsStr::to_owned));
+        for name in ["channel.db", "channel.db-wal", "channel.db-shm"] {
+            assert!(watches_name(&names, &Path::new("data").join(name)));
         }
-        for bad in ["/d/auth.json", "/d/log/2026.log", "/d/opencode.db.bak"] {
-            assert!(!is_watched_name(Path::new(bad)), "{bad}");
+        for name in ["opencode.db", "channel.db-journal", "channel.db-wal.bak"] {
+            assert!(!watches_name(&names, Path::new(name)));
         }
     }
 }

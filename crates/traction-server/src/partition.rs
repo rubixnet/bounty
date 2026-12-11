@@ -25,9 +25,9 @@ pub enum Table {
 
 impl Table {
     pub const ALL: [Table; 4] = [
+        Table::Anchors,
         Table::WorkBuckets,
         Table::ActivityRollups,
-        Table::Anchors,
         Table::TimelineMarks,
     ];
 
@@ -133,6 +133,17 @@ pub async fn ensure_months(pool: &PgPool, months: &[Month]) -> Result<(), sqlx::
     sqlx::query("SELECT pg_advisory_xact_lock(7461)")
         .execute(&mut *tx)
         .await?;
+    // Creating a partition clones its device foreign key and locks devices.
+    // Acquire that lock and the parent locks in heartbeat write order.
+    sqlx::query("LOCK TABLE devices IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "LOCK TABLE ONLY anchors, ONLY work_buckets, ONLY activity_rollups, ONLY timeline_marks
+         IN ACCESS EXCLUSIVE MODE",
+    )
+    .execute(&mut *tx)
+    .await?;
     for month in months {
         for table in Table::ALL {
             sqlx::query(sqlx::AssertSqlSafe(create_statement(table, *month)))

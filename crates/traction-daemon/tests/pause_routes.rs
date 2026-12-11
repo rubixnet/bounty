@@ -44,6 +44,37 @@ fn assert_rejected(response: &BusResponse, status: u16, code: &str, what: &str) 
 }
 
 #[test]
+fn a_failed_device_pause_commit_reports_storage_failure_and_keeps_pause_active() {
+    let daemon = TestDaemon::start();
+    let caller = daemon.caller();
+    let db = rusqlite::Connection::open(daemon.data_dir().join(traction_daemon::DB_FILE)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_pause BEFORE INSERT ON device_pause
+         BEGIN SELECT RAISE(ABORT, 'test storage failure'); END;",
+    )
+    .unwrap();
+
+    assert_rejected(
+        &pause(&caller, r#"{"for":null}"#),
+        503,
+        "pause_storage_failed",
+        "pause",
+    );
+    assert_eq!(json_of(&status(&caller))["paused"], true);
+    let count = || {
+        db.query_row("SELECT count(*) FROM device_pause", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 0);
+    db.execute_batch("DROP TRIGGER reject_pause").unwrap();
+
+    assert_eq!(pause(&caller, r#"{"for":null}"#).status, 200);
+    assert_eq!(count(), 1);
+}
+
+#[test]
 fn pause_30m_replies_with_both_times_and_status_and_resume_agree() {
     let daemon = TestDaemon::start();
     for (name, caller) in transports(&daemon) {

@@ -4,6 +4,10 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+
 use crate::token::secure_eq;
 
 /// Who the provider says the browser user is. Users are keyed by `sub`.
@@ -19,7 +23,12 @@ pub enum AuthStep {
     /// Authenticated: show the approval page.
     Identified(Identity),
     /// Send the browser elsewhere first (OIDC, from S2).
-    Redirect(String),
+    Redirect {
+        url: String,
+        state: String,
+        binding: String,
+        max_age_sec: u64,
+    },
 }
 
 /// A boxed future, so the trait stays object-safe without a macro crate.
@@ -54,6 +63,7 @@ pub trait AuthProvider: Send + Sync {
         &'a self,
         _code: &'a str,
         _state: &'a str,
+        _binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<LoginDone, LoginError>> {
         Box::pin(async { Err(LoginError) })
     }
@@ -77,6 +87,65 @@ impl AuthProvider for DevAuth {
             display_name: self.display_name.clone(),
         })
     }
+}
+
+/// A separate cookie for each login transaction allows sign-ins in multiple tabs.
+pub fn binding_cookie_name(state: &str, secure: bool) -> Option<String> {
+    if state.len() != 32 || !state.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let prefix = if secure { "__Host-" } else { "" };
+    Some(format!("{prefix}traction_login_{state}"))
+}
+
+fn binding_cookie(name: &str, binding: &str, max_age_sec: u64, secure: bool) -> String {
+    let (path, secure) = if secure {
+        ("/", "; Secure")
+    } else {
+        ("/auth/callback", "")
+    };
+    format!("{name}={binding}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age_sec}{secure}")
+}
+
+pub fn clear_binding_cookie(state: &str, secure: bool) -> Option<String> {
+    Some(binding_cookie(
+        &binding_cookie_name(state, secure)?,
+        "",
+        0,
+        secure,
+    ))
+}
+
+pub fn provider_cookie(value: &str, max_age_sec: u64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE}={value}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age={max_age_sec}{secure}"
+    )
+}
+
+pub fn auth_redirect(step: AuthStep, secure: bool) -> Response {
+    let AuthStep::Redirect {
+        url,
+        state,
+        binding,
+        max_age_sec,
+    } = step
+    else {
+        unreachable!("only a redirect step has a destination");
+    };
+    let mut response = StatusCode::FOUND.into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(&url) {
+        headers.insert(LOCATION, value);
+    }
+    if let Some(name) = binding_cookie_name(&state, secure)
+        && let Ok(value) =
+            HeaderValue::from_str(&binding_cookie(&name, &binding, max_age_sec, secure))
+    {
+        headers.insert(SET_COOKIE, value);
+    }
+    response
 }
 
 pub const CSRF_COOKIE: &str = "traction_csrf";

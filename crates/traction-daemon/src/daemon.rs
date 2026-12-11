@@ -156,18 +156,14 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let symbols = SymbolIndexes::default();
     let (watches, notifications) = Watches::new(exclusions.clone());
     watches.set_symbol_index(symbols.clone());
-    let presence_writer = writer_sender.clone();
-    let commits_writer = writer_sender.clone();
-    let finalizer_writer = writer_sender.clone();
-    let sync_writer = writer_sender.clone();
-    let capture_writer = writer_sender.clone();
-    let review = Arc::new(crate::review::Review::new(
-        config.data_dir.clone(),
-        writer_sender.clone(),
-        config.review,
-    ));
     let in_flight = crate::capture::scheduler::InFlight::new();
-    let mut router = Router::new(git, exclusions, device_secret, writer_sender, registry);
+    let mut router = Router::new(
+        git,
+        exclusions,
+        device_secret,
+        writer_sender.clone(),
+        registry,
+    );
     router.set_attribution_timing(&config.watcher);
     let device_pause = router.device_pause_handle();
     let capture_sessions = router.capture_sessions();
@@ -183,8 +179,9 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         match commits::spawn(
             &traction_core::TRACTION_RULES_1,
             observer_git,
-            commits_writer,
+            writer_sender.clone(),
             config.commits,
+            device_pause.clone(),
         ) {
             Ok(observer) => Some(observer),
             Err(error) => {
@@ -221,7 +218,8 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         Ok(spawned) => spawned,
         Err(error) => {
             // The Router (and its writer sender) was dropped.
-            let _ = writer_thread.join();
+            writer_thread.request_stop();
+            stop_startup_writer(writer_sender, writer_thread, commit_observer);
             return Err(StartError::Runtime(error));
         }
     };
@@ -233,9 +231,10 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     ) {
         Ok(thread) => thread,
         Err(error) => {
+            writer_thread.request_stop();
             drop(router_sender);
             let _ = router_thread.join();
-            let _ = writer_thread.join();
+            stop_startup_writer(writer_sender, writer_thread, commit_observer);
             return Err(StartError::Runtime(error));
         }
     };
@@ -245,10 +244,11 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         {
             Ok(thread) => Some(thread),
             Err(error) => {
+                writer_thread.request_stop();
                 drop(router_sender);
                 let _ = watcher_thread.stop();
                 let _ = router_thread.join();
-                let _ = writer_thread.join();
+                stop_startup_writer(writer_sender, writer_thread, commit_observer);
                 return Err(StartError::Runtime(error));
             }
         },
@@ -259,13 +259,14 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         Some(dir) => match codex::start(dir, codex_state, router_sender.clone(), symbols.clone()) {
             Ok(thread) => Some(thread),
             Err(error) => {
+                writer_thread.request_stop();
                 drop(router_sender);
                 if let Some(tailer) = tailer_thread {
                     let _ = tailer.stop();
                 }
                 let _ = watcher_thread.stop();
                 let _ = router_thread.join();
-                let _ = writer_thread.join();
+                stop_startup_writer(writer_sender, writer_thread, commit_observer);
                 return Err(StartError::Runtime(error));
             }
         },
@@ -288,6 +289,11 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
 
     let hints = tailer_thread.as_ref().map(tailer::hints);
     let control = router_sender.clone();
+    let review = Arc::new(crate::review::Review::new(
+        config.data_dir.clone(),
+        writer_sender.clone(),
+        config.review,
+    ));
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
             .with_transcript_hints(hints)
@@ -317,6 +323,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         Err(error) => {
             // The closure (and its Router sender) was dropped; flush the
             // watcher, then let the Router, then the writer, exit.
+            writer_thread.request_stop();
             drop(control);
             if let Some(tailer) = tailer_thread {
                 let _ = tailer.stop();
@@ -329,7 +336,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             }
             let _ = watcher_thread.stop();
             let _ = router_thread.join();
-            let _ = writer_thread.join();
+            stop_startup_writer(writer_sender, writer_thread, commit_observer);
             return Err(StartError::Runtime(error));
         }
     };
@@ -340,7 +347,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         match presence::spawn(
             &traction_core::TRACTION_RULES_1,
             presence::detect(),
-            presence_writer,
+            writer_sender.clone(),
             config.presence.subslot,
             device_pause.clone(),
         ) {
@@ -357,7 +364,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let finalizer = if config.finalizer.enabled {
         match finalizer::spawn(
             &config.data_dir,
-            finalizer_writer,
+            writer_sender.clone(),
             config.finalizer,
             in_flight.clone(),
         ) {
@@ -374,10 +381,10 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let capture = if config.capture.enabled {
         match crate::capture::scheduler::spawn(
             &config.data_dir,
-            capture_writer,
+            writer_sender.clone(),
             in_flight,
             config.capture.clone(),
-            device_pause,
+            device_pause.clone(),
             capture_sessions,
         ) {
             Ok(thread) => Some(thread),
@@ -387,12 +394,16 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             }
         }
     } else {
-        drop(capture_writer);
         None
     };
 
     let sync_thread = if config.sync.enabled {
-        match sync::spawn(&config.data_dir, sync_writer, config.sync.clone()) {
+        match sync::spawn(
+            &config.data_dir,
+            writer_sender,
+            config.sync.clone(),
+            device_pause,
+        ) {
             Ok(thread) => Some(thread),
             Err(error) => {
                 log::error("failed to start the sync client", &error);
@@ -425,6 +436,20 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         _socket: socket_file,
         _lock: lock,
     })
+}
+
+/// Every other producer has stopped (or failed to start). Release the
+/// remaining senders before joining the writer on a startup error.
+fn stop_startup_writer(
+    sender: writer::WriterSender,
+    writer: WriterThread,
+    observer: Option<CommitObserver>,
+) {
+    drop(sender);
+    if let Some(observer) = observer {
+        let _ = observer.stop();
+    }
+    let _ = writer.join();
 }
 
 /// The [`StartError`] for a failed bind of the bus socket at `path`.
@@ -517,7 +542,7 @@ impl DaemonHandle {
 
     fn device_pause_command(&self, command: DevicePauseCommand) -> Option<DevicePauseStatus> {
         let answer = self.control.as_ref()?.try_device_pause(command).ok()?;
-        answer.blocking_recv().ok()
+        answer.blocking_recv().ok()?.ok()
     }
 
     /// Stops accepting requests, commits every accepted Traction Event and
@@ -530,6 +555,11 @@ impl DaemonHandle {
         self.control.take();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
+        }
+        // Wake a writer retrying a full failed batch before joining any of
+        // the producers that may be blocked behind it.
+        if let Some(writer) = &self.writer {
+            writer.request_stop();
         }
         let server = self.server.take().map(JoinHandle::join);
         // Every batch the tailer handed over is already queued to the Router.
@@ -561,12 +591,6 @@ impl DaemonHandle {
         if let Some(Err(_)) = self.commits.take().map(CommitObserver::stop) {
             log::warn("the commit observer thread panicked");
         }
-        // The bus is gone, so the Router drains its queue and exits. A writer
-        // stuck retrying a full failed batch is told to give up first, so a
-        // Router blocked on it is released.
-        if let Some(writer) = &self.writer {
-            writer.request_stop();
-        }
         let router = self.router.take().map(RouterThread::join);
         let writer = self.writer.take().map(WriterThread::join);
         if matches!(server, Some(Err(_))) {
@@ -584,8 +608,12 @@ impl DaemonHandle {
         if matches!(router, Some(Err(_))) {
             return Err(ShutdownError::RouterPanicked);
         }
-        if matches!(writer, Some(Err(_))) {
-            return Err(ShutdownError::WriterPanicked);
+        match writer {
+            Some(Err(writer::WriterError::Panicked)) => return Err(ShutdownError::WriterPanicked),
+            Some(Err(writer::WriterError::Flush(error))) => {
+                return Err(ShutdownError::WriterFlush(error));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -701,13 +729,14 @@ impl std::error::Error for StartError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ShutdownError {
     ServerPanicked,
     TailerPanicked,
     WatcherPanicked,
     RouterPanicked,
     WriterPanicked,
+    WriterFlush(rusqlite::Error),
 }
 
 impl fmt::Display for ShutdownError {
@@ -718,8 +747,19 @@ impl fmt::Display for ShutdownError {
             Self::WatcherPanicked => f.write_str("the file watcher thread panicked"),
             Self::RouterPanicked => f.write_str("the Project Router thread panicked"),
             Self::WriterPanicked => f.write_str("the SQLite writer thread panicked"),
+            Self::WriterFlush(error) => write!(
+                f,
+                "the SQLite writer could not flush accepted writes: {error}"
+            ),
         }
     }
 }
 
-impl std::error::Error for ShutdownError {}
+impl std::error::Error for ShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WriterFlush(error) => Some(error),
+            _ => None,
+        }
+    }
+}

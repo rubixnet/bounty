@@ -244,8 +244,7 @@ impl OpencodeSandbox {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(project_dir.join("TODO.txt"), "ship the next feature\n").unwrap();
-        // The plugin goes in exactly as `traction-daemon install opencode`
-        // writes it; `opencode.json` only names the test LLM.
+        // Install the real plugin before adapting its deadline for the fixture.
         let install = traction_daemon::OpenCodeInstall {
             config_dir: config_dir.clone(),
             opencode_program: program.clone(),
@@ -258,7 +257,17 @@ impl OpencodeSandbox {
         install
             .run()
             .expect("the OpenCode installer writes the plugin");
-        assert!(config_dir.join("plugins/traction.ts").is_file());
+        let plugin_path = config_dir.join("plugins/traction.ts");
+        let plugin = std::fs::read_to_string(&plugin_path).unwrap();
+        let timeout = "const HTTP_TIMEOUT_MS = 15;";
+        assert!(plugin.contains(timeout));
+        // A loaded test runner can exceed the shipped deadline. Adapt
+        // only this copy under the fixture's isolated config directory.
+        std::fs::write(
+            &plugin_path,
+            plugin.replacen(timeout, "const HTTP_TIMEOUT_MS = 2000;", 1),
+        )
+        .unwrap();
         std::fs::write(
             config_dir.join("opencode.json"),
             json!({
@@ -305,9 +314,6 @@ impl OpencodeSandbox {
             ("OPENCODE_DISABLE_MODELS_FETCH".into(), "true".into()),
             ("TRACTION_TOKEN".into(), token.trim().to_owned()),
             ("TRACTION_PORT".into(), daemon_port.to_string()),
-            // The plugin's test-only override of its 15 ms production
-            // timeout, for a loaded CI runner.
-            ("TRACTION_HOOK_TIMEOUT_MS".into(), "2000".into()),
             ("NO_COLOR".into(), "1".into()),
         ]);
         Self {

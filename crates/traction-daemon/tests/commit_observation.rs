@@ -86,6 +86,28 @@ fn a_git_commit_is_one_observation_and_the_message_never_reaches_sqlite() {
 }
 
 #[test]
+fn device_pause_discards_git_activity_and_resumes_with_a_new_baseline() {
+    let daemon = watching_daemon();
+    let repo = fixtures::repo(&daemon.home().join("code").join("alpha"), None);
+    let project = register(&daemon, &repo);
+
+    daemon.pause_device(None);
+    commit(&repo, "paused work");
+    std::thread::sleep(Duration::from_millis(150));
+    let db = daemon.live_db();
+    assert!(observed(&db).is_empty());
+    daemon.resume_device();
+    daemon.await_commit_baselines(1);
+
+    let after_resume = commit(&repo, "active work");
+    let rows = poll_until(Duration::from_secs(10), "the active commit", || {
+        let rows = observed(&db);
+        (!rows.is_empty()).then_some(rows)
+    });
+    assert_eq!(rows, [(project, after_resume)]);
+}
+
+#[test]
 fn branch_switches_pulls_resets_and_amends_are_not_commits() {
     let mut daemon = watching_daemon();
     let home = daemon.home();

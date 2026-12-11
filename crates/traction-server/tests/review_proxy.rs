@@ -46,13 +46,18 @@ async fn the_scripted_loops_top_pin_is_on_first_paint_and_real_struggle_has_no_r
     let top_kind = serde_json::to_value(ranked[0].kind).unwrap();
     let top_kind = top_kind.as_str().unwrap();
     assert_eq!(top_kind, "impossible_offline_cloud_session");
-    assert!(b.contains("<ol id=\"pin-list\">"), "{b}");
-    let first = b.find("<li class=\"pin ").expect("a pin");
-    let top = &b[first..b[first..].find("</li>").unwrap() + first];
-    assert!(top.contains("#1") && top.contains(top_kind), "{top}");
-    assert!(
-        b.contains("zero_change_stretch"),
-        "the long stretch is pinned too"
+    assert_rendered_pin(&b, 1, top_kind, top_kind, "yellow");
+    let stretch_rank = ranked
+        .iter()
+        .position(|pin| pin.kind == traction_core::PinKind::ZeroChangeStretch)
+        .expect("the long stretch is pinned too")
+        + 1;
+    assert_rendered_pin(
+        &b,
+        stretch_rank,
+        "zero_change_stretch",
+        "zero_change_stretch",
+        "yellow",
     );
 
     // A: no red pin and none of the scripted loop's pins.

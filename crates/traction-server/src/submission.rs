@@ -41,8 +41,11 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use traction_core::sync::{
     BundleCompleteResponse, BundleStartRequest, BundleStartResponse, validate_project_id,
+    validate_rollup, validate_work_bucket,
 };
 use traction_core::{
     ActivityRollup, ArchiveLimits, BundleContainer, BundlePolicy, FrameEntry, FrameRecord,
@@ -56,6 +59,7 @@ use crate::decision::{
     VerificationSummary, decide,
 };
 use crate::error::ApiError;
+use crate::github_api::SubmissionRepo;
 use crate::merge::{ShareRow, merge_rows};
 use crate::store;
 use crate::token::random_hex;
@@ -189,7 +193,8 @@ pub async fn complete(
     }
     // Submission Eligibility (ADR 0002): the repo may have gone private since
     // upload start. Always asked live; a refusal leaves the bundle `pending`.
-    crate::github_api::ensure_submittable_live(&state, &device.user_id, &project_id).await?;
+    let repo =
+        crate::github_api::ensure_submittable_live(&state, &device.user_id, &project_id).await?;
     let bytes = state
         .blobs
         .get(&key)
@@ -200,8 +205,13 @@ pub async fn complete(
         return Err(ApiError::new(StatusCode::CONFLICT, "size_mismatch"));
     }
 
-    let mut frame_index = Vec::new();
-    let input = evaluate(&state, &device, &project_id, &bytes, &mut frame_index).await?;
+    let mut evidence = ReviewEvidence::default();
+    let input = evaluate(&state, &device, &project_id, &repo, &bytes, &mut evidence).await?;
+    let digest = input
+        .verification
+        .failure
+        .is_none()
+        .then(|| Sha256::digest(&bytes).to_vec());
     let triage = decide(state.engine.as_ref(), &input).await;
     let pins = crate::audit::build_pins(&input, &triage, &state.config.heuristic);
     let pins_json = serde_json::to_value(&pins)
@@ -212,11 +222,14 @@ pub async fn complete(
 
     let mut tx = state.pool.begin().await?;
     let moved = sqlx::query(
-        "UPDATE bundles SET status = 'submitted', completed_at_ms = $2
+        "UPDATE bundles SET status = 'submitted', completed_at_ms = $2,
+                            accepted_blob_sha256 = $3, repo_identity = $4
          WHERE id = $1 AND status = 'pending'",
     )
     .bind(&bundle_id)
     .bind(now_ms)
+    .bind(digest)
+    .bind(sqlx::types::Json(&repo))
     .execute(&mut *tx)
     .await?;
     if moved.rows_affected() == 1 {
@@ -236,17 +249,18 @@ pub async fn complete(
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO submission_audits (bundle_id, pins, flags, created_at_ms)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO submission_audits (bundle_id, pins, flags, created_at_ms, timeline)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&bundle_id)
         .bind(pins_json)
-        .bind(serde_json::json!({ "repo_visibility_changed": false }))
+        .bind(json!({ "repo_visibility_changed": false }))
         .bind(now_ms)
+        .bind(sqlx::types::Json(evidence.minutes))
         .execute(&mut *tx)
         .await?;
         // The Frame index of a verified bundle (a failed one lists none).
-        for entry in &frame_index {
+        for entry in &evidence.frames {
             let state = match entry.reason {
                 Some(RedactionReason::OutOfScope) => continue,
                 Some(RedactionReason::User) => "redacted",
@@ -315,12 +329,19 @@ fn sat32(v: u64) -> u32 {
 /// Verifies the bundle against the stored Anchors and the live rows and
 /// builds the anonymized [`TriageInput`]. A deterministic failure is a
 /// `Some(failure)` in the input, never an `Err`.
-pub async fn evaluate(
+#[derive(Default)]
+struct ReviewEvidence {
+    minutes: Vec<Value>,
+    frames: Vec<FrameEntry>,
+}
+
+async fn evaluate(
     state: &AppState,
     device: &Device,
     project_id: &str,
+    repo: &SubmissionRepo,
     bytes: &[u8],
-    frame_index: &mut Vec<FrameEntry>,
+    evidence: &mut ReviewEvidence,
 ) -> Result<TriageInput, ApiError> {
     let submission_ref = random_hex(8);
     let width = TRACTION_RULES_1.activity_rollup_ms;
@@ -363,6 +384,17 @@ pub async fn evaluate(
         return Ok(failed("project_mismatch", submission_ref));
     }
 
+    let buckets = &bundle.project_rows.work_buckets;
+    let rollups = &bundle.device_rows.activity_rollups;
+    // These checks also apply to signed rows outside live sync's comparison range.
+    if buckets.iter().any(|b| {
+        b.minute_start_ms >= crate::review_api::MAX_REVIEW_TIMESTAMP_MS
+            || validate_work_bucket(b).is_err()
+    }) || rollups.iter().any(|r| validate_rollup(r).is_err())
+    {
+        return Ok(failed("invalid_bundle_rows", submission_ref));
+    }
+
     // 2. Every stored Anchor must be a link of the bundle.
     let anchors: Vec<(String, i64, String, i64)> = sqlx::query_as(
         "SELECT key_id, seq, entry_hash, window_start_ms FROM anchors WHERE device_id = $1",
@@ -398,7 +430,7 @@ pub async fn evaluate(
         .chains
         .iter()
         .flat_map(|c| &c.links)
-        .filter(|l| l.header.window_start_ms + width > boundary)
+        .filter(|l| l.header.window_start_ms >= boundary)
         .count();
 
     // 3. The bundle's rows equal the rows synced live (as structs).
@@ -447,28 +479,46 @@ pub async fn evaluate(
         return Ok(failed("rows_mismatch", submission_ref));
     }
 
-    // 4. Timing flags (set when each window was first anchored).
-    let timing: Vec<(i64, bool, bool)> = sqlx::query_as(
-        "SELECT minute_start_ms / $3 AS window, bool_or(late_anchor), bool_or(offline_buffered)
-         FROM work_buckets WHERE device_id = $1 AND project_id = $2 GROUP BY 1",
-    )
-    .bind(&device.id)
-    .bind(project_id)
-    .bind(to_i64(width))
-    .fetch_all(&state.pool)
-    .await?;
+    // Timing and overlap are evaluated only for signed minutes in this submission.
+    let minutes: Vec<i64> = buckets.iter().map(|b| to_i64(b.minute_start_ms)).collect();
+    let live_timing: HashMap<(i64, String), (bool, bool)> =
+        sqlx::query_as::<_, (i64, String, bool, bool)>(
+            "SELECT minute_start_ms, ruleset_id, late_anchor, offline_buffered
+         FROM work_buckets WHERE device_id = $1 AND project_id = $2 AND minute_start_ms = ANY($3)",
+        )
+        .bind(&device.id)
+        .bind(project_id)
+        .bind(&minutes)
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .map(|(minute, ruleset, late, offline)| ((minute, ruleset), (late, offline)))
+        .collect();
+    let timing: HashMap<u64, (bool, bool)> = buckets
+        .iter()
+        .filter_map(|bucket| {
+            let key = (to_i64(bucket.minute_start_ms), bucket.ruleset_id.clone());
+            live_timing
+                .get(&key)
+                .map(|&flags| (bucket.minute_start_ms, flags))
+        })
+        .collect();
+    let mut windows: BTreeMap<u64, (bool, bool)> = BTreeMap::new();
+    for (&minute, &(late, offline)) in &timing {
+        let window = windows.entry(minute / width).or_default();
+        window.0 |= late;
+        window.1 |= offline;
+    }
     let mut flags = AnchorFlags {
         unanchored_tail_links: sat32(unanchored_tail_links as u64),
         ..AnchorFlags::default()
     };
-    for (_, late, offline) in &timing {
-        if *offline {
+    for (late, offline) in windows.into_values() {
+        if offline {
             flags.offline_buffered_windows += 1;
         } else {
             flags.realtime_windows += 1;
-            if *late {
-                flags.late_anchor_windows += 1;
-            }
+            flags.late_anchor_windows += u32::from(late);
         }
     }
     flags.clock_skew = sqlx::query_scalar("SELECT clock_skew FROM devices WHERE id = $1")
@@ -478,55 +528,106 @@ pub async fn evaluate(
 
     flags.self_built = crate::provenance::is_self_built(&state.pool, &device.id).await?;
 
-    // 5. Other devices of the user in the Project's active minutes, merged
-    //    under the 60-second cap.
-    let shares: Vec<ShareRow> = sqlx::query_as(
+    let mut shares: Vec<ShareRow> = sqlx::query_as(
         "SELECT device_id, project_id, minute_start_ms, human_active_sec::bigint,
                 struggle_credit_sec::bigint
          FROM work_buckets
-         WHERE user_id = $1 AND minute_start_ms IN (
-             SELECT minute_start_ms FROM work_buckets
-             WHERE device_id = $2 AND project_id = $3 AND human_active_sec > 0)",
+         WHERE user_id = $1 AND minute_start_ms = ANY($2)
+               AND NOT (device_id = $3 AND project_id = $4)",
     )
     .bind(&device.user_id)
+    .bind(&minutes)
     .bind(&device.id)
     .bind(project_id)
     .fetch_all(&state.pool)
     .await?;
+    // Include submitted rows even before sync or after the live backlog cutoff.
+    shares.extend(buckets.iter().map(|b| {
+        (
+            device.id.clone(),
+            project_id.to_owned(),
+            to_i64(b.minute_start_ms),
+            i64::from(b.human_active_sec),
+            i64::from(b.struggle_credit_sec),
+        )
+    }));
     let merged = merge_rows(&shares);
-    let mut merged_minute: HashMap<u64, (u32, u32)> = HashMap::new();
-    for (device_id, project, minute, human, _) in &shares {
-        if *device_id == device.id && project == project_id && *human > 0 {
-            let minute = u64::try_from(*minute).unwrap_or(0);
-            flags.active_minutes += 1;
-            let m = merged[&(device_id.clone(), project.clone(), to_i64(minute))];
-            if m.multi_device_overlap {
-                flags.multi_device_overlap_minutes += 1;
-            }
-            merged_minute.insert(minute, (m.human_active_sec, m.struggle_credit_sec));
-        }
-    }
 
-    // 6. 15-minute slots: buckets (merged figures), unsigned marks, commits
-    //    and rollups.
-    let offline_minutes: std::collections::HashSet<u64> = sqlx::query_scalar::<_, i64>(
-        "SELECT minute_start_ms FROM work_buckets
-         WHERE device_id = $1 AND project_id = $2 AND offline_buffered",
+    let marks: HashMap<i64, Value> = sqlx::query_as::<_, (i64, Value)>(
+        "SELECT minute_start_ms, jsonb_build_object(
+             'integrity', 'unsigned', 'mutations_manual', mutations_manual,
+             'mutations_harness', mutations_harness, 'turns_started', turns_started,
+             'tool_failures', tool_failures, 'harnesses', harnesses)
+         FROM timeline_marks
+         WHERE device_id = $1 AND project_id = $2 AND minute_start_ms = ANY($3)",
     )
     .bind(&device.id)
     .bind(project_id)
+    .bind(&minutes)
     .fetch_all(&state.pool)
     .await?
     .into_iter()
-    .filter_map(|m| u64::try_from(m).ok())
     .collect();
+
+    let commits: HashMap<i64, Value> = sqlx::query_as::<_, (i64, Value)>(
+        "SELECT c.committed_at_ms / 60000 * 60000,
+                jsonb_agg(jsonb_build_object('oid', c.oid, 'authored_at_ms', c.authored_at_ms,
+                    'committed_at_ms', c.committed_at_ms, 'author_match', c.author_match)
+                    ORDER BY c.committed_at_ms, c.oid)
+         FROM project_commits c JOIN linked_repos r USING (user_id, project_id)
+         WHERE c.user_id = $1 AND c.project_id = $2 AND r.github_repo_id = $3
+           AND c.committed_at_ms / 60000 * 60000 = ANY($4)
+         GROUP BY 1",
+    )
+    .bind(&device.user_id)
+    .bind(&repo.project_id)
+    .bind(repo.id)
+    .bind(&minutes)
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .collect();
+    let rollups_by_window: HashMap<u64, &ActivityRollup> =
+        rollups.iter().map(|r| (r.window_start_ms, r)).collect();
+    let mut project_rollup_windows = std::collections::BTreeSet::new();
+
     let mut slots: BTreeMap<u64, Slot> = BTreeMap::new();
     let slot_of = |ms: u64| ms / SLOT_MS * SLOT_MS;
-    for b in &bundle.project_rows.work_buckets {
-        let (human, credit) = merged_minute
-            .get(&b.minute_start_ms)
-            .copied()
-            .unwrap_or((b.human_active_sec, b.struggle_credit_sec));
+    for b in buckets {
+        let minute = to_i64(b.minute_start_ms);
+        let share = merged.get(&(device.id.clone(), project_id.to_owned(), minute));
+        let human = share.map_or(b.human_active_sec, |m| m.human_active_sec);
+        let credit = share.map_or(b.struggle_credit_sec, |m| m.struggle_credit_sec);
+        let overlap = b.human_active_sec > 0 && share.is_some_and(|m| m.multi_device_overlap);
+        flags.active_minutes += u32::from(b.human_active_sec > 0);
+        flags.multi_device_overlap_minutes += u32::from(overlap);
+        let (late, offline) = timing.get(&b.minute_start_ms).copied().unwrap_or_default();
+        let window = b.minute_start_ms / width * width;
+        project_rollup_windows.insert(window);
+        let mut timeline_flags = Vec::new();
+        for (set, code) in [
+            (overlap, "multi_device_overlap"),
+            (late, "late_anchor"),
+            (offline, "offline_buffered"),
+        ] {
+            if set {
+                timeline_flags.push(code);
+            }
+        }
+        let mut bucket = json!(b);
+        bucket["human_active_sec_stored"] = json!(b.human_active_sec);
+        bucket["human_active_sec"] = json!(human);
+        bucket["struggle_credit_sec"] = json!(credit);
+        bucket["axis_friction"] = json!(b.struggle_axes.friction);
+        evidence.minutes.push(json!({
+            "minute_start_ms": minute,
+            "flags": timeline_flags,
+            "work_buckets": [bucket],
+            "activity_rollups": rollups_by_window.get(&window).into_iter().collect::<Vec<_>>(),
+            "timeline_marks": marks.get(&minute).into_iter().collect::<Vec<_>>(),
+            "commits": commits.get(&minute).cloned().unwrap_or_else(|| json!([])),
+        }));
+
         let start = slot_of(b.minute_start_ms);
         let slot = slots.entry(start).or_insert_with(|| Slot {
             slot_start_ms: start,
@@ -542,52 +643,26 @@ pub async fn evaluate(
         if b.tier_limited {
             slot.tier_limited_minutes += 1;
         }
-        slot.commits_human += b.commits_human;
-        slot.commits_agent += b.commits_agent;
+        slot.commits_human = slot.commits_human.saturating_add(b.commits_human);
+        slot.commits_agent = slot.commits_agent.saturating_add(b.commits_agent);
         // Signed evidence only: absent (`traction-rules/1`) stays absent.
         slot.minute_evidence.push(MinuteEvidence {
             minute_start_ms: b.minute_start_ms,
-            time_sec: b.human_active_sec.saturating_add(b.agent_compute_sec),
+            time_sec: b.human_active_sec + b.agent_compute_sec,
+            claimed_sec: Some((human + b.agent_compute_sec).min(60)),
             change_count: b.file_mutations.map(|f| {
                 f.saturating_add(b.commits_human)
                     .saturating_add(b.commits_agent)
             }),
             agent_cloud_sec: b.agent_cloud_sec,
-            offline_buffered: offline_minutes.contains(&b.minute_start_ms),
+            offline_buffered: offline,
             injected_hid: b.injected_hid_detected,
         });
     }
-    let marks: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT minute_start_ms, mutations_manual, mutations_harness, turns_started,
-                tool_failures
-         FROM timeline_marks WHERE device_id = $1 AND project_id = $2",
-    )
-    .bind(&device.id)
-    .bind(project_id)
-    .fetch_all(&state.pool)
-    .await?;
-    for (minute, manual, harness, turns, failures) in marks {
-        if let Some(slot) = slots.get_mut(&slot_of(u64::try_from(minute).unwrap_or(0))) {
-            slot.mutations_manual = slot.mutations_manual.saturating_add(sat32(manual as u64));
-            slot.mutations_harness = slot.mutations_harness.saturating_add(sat32(harness as u64));
-            slot.turns_started = slot.turns_started.saturating_add(sat32(turns as u64));
-            slot.tool_failures = slot.tool_failures.saturating_add(sat32(failures as u64));
-        }
-    }
-    let commits: Vec<i64> = sqlx::query_scalar(
-        "SELECT committed_at_ms FROM project_commits WHERE user_id = $1 AND project_id = $2",
-    )
-    .bind(&device.user_id)
-    .bind(project_id)
-    .fetch_all(&state.pool)
-    .await?;
-    for at in commits {
-        if let Some(slot) = slots.get_mut(&slot_of(u64::try_from(at).unwrap_or(0))) {
-            slot.commit_oids += 1;
-        }
-    }
-    for r in &bundle.device_rows.activity_rollups {
-        if let Some(slot) = slots.get_mut(&slot_of(r.window_start_ms)) {
+    for window in project_rollup_windows {
+        if let Some(r) = rollups_by_window.get(&window)
+            && let Some(slot) = slots.get_mut(&slot_of(r.window_start_ms))
+        {
             slot.rollup_windows += 1;
             slot.switch_rate_milli_sum += u64::from(r.switch_rate_milli);
         }
@@ -608,7 +683,7 @@ pub async fn evaluate(
             .iter()
             .filter(|f| project_windows.contains(&f.record.window_start_ms()))
     };
-    let records: Vec<&FrameRecord> = bundle.frames.iter().map(|f| &f.record).collect();
+    let records: Vec<&FrameRecord> = project_frames().map(|f| &f.record).collect();
     let frame_timing = crate::frame_schedule::check_device(
         &state.pool,
         &device.id,
@@ -670,7 +745,10 @@ pub async fn evaluate(
         sampled,
     );
 
-    frame_index.extend(project_frames().cloned());
+    evidence
+        .minutes
+        .sort_by_key(|m| m["minute_start_ms"].as_i64());
+    evidence.frames.extend(project_frames().cloned());
     let chain = &report.chain;
     Ok(TriageInput {
         submission_ref,

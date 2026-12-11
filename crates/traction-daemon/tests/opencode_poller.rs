@@ -699,12 +699,9 @@ fn restarting_the_daemon_resumes_from_the_saved_cursor_with_nothing_lost_or_doub
         batch(&rig, true);
         rig.expect(&["SESSION_START", "PROMPT_SUBMIT", "TURN_END/completed"]);
 
-        // The daemon goes down and comes back; OpenCode carried on.
-        let path = rig.db_path.clone();
-        rig.daemon.restart_in_place(|config| {
-            fast(config);
-            config.opencode_db = Some(path);
-        });
+        // OpenCode finishes while Traction is stopped. It makes no more
+        // writes after the restart, so catch-up must occur at startup.
+        rig.daemon.shutdown();
         batch(&rig, false);
         rig.writer
             .execute(
@@ -712,6 +709,11 @@ fn restarting_the_daemon_resumes_from_the_saved_cursor_with_nothing_lost_or_doub
                 [final_updated],
             )
             .unwrap();
+        let path = rig.db_path.clone();
+        rig.daemon.restart_in_place(|config| {
+            fast(config);
+            config.opencode_db = Some(path);
+        });
         let expected = if major == "v1" {
             TWO_TURNS_V1
         } else {
@@ -941,6 +943,48 @@ fn a_backlog_larger_than_one_page_is_read_whole_with_no_row_lost_at_a_page_edge(
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn restarting_preserves_the_install_floor_for_a_quiet_custom_database() {
+    let old = Fixture::load("v2", "normal-multi-tool");
+    let mut rig = Rig::start(&v2_ddl(), true, |db, repo| {
+        insert_all(db, &old, &V2_SET, now_ms() - 3_600_000, repo);
+    });
+    rig.prime(1);
+    let floor = rig.cursors()["v2"];
+    assert!(rig.events().is_empty());
+    rig.daemon.shutdown();
+
+    let custom_path = rig.db_path.with_file_name("opencode-preview.db");
+    let custom = Connection::open(&custom_path).unwrap();
+    custom.pragma_update(None, "journal_mode", "WAL").unwrap();
+    custom.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    for sql in v2_ddl() {
+        custom.execute_batch(&sql).unwrap();
+    }
+    insert_all(&custom, &old, &V2_SET, floor - 500, &rig.repo);
+    // Copy only history at or below the original seed boundary.
+    for table in V2_SET {
+        custom
+            .execute(
+                &format!("UPDATE {table} SET time_updated = ?1"),
+                [floor - 1],
+            )
+            .unwrap();
+    }
+    rig.daemon.restart_in_place(|config| {
+        fast(config);
+        config.opencode_db = Some(custom_path);
+    });
+    let active = Fixture::load("v2", "tool-failure");
+    insert_all(&custom, &active, &V2_SET, floor + 1, &rig.repo);
+    let expected = SCENARIOS
+        .iter()
+        .find(|s| s.0 == "v2" && s.1 == "tool-failure")
+        .unwrap()
+        .2;
+    rig.expect(expected);
 }
 
 #[test]

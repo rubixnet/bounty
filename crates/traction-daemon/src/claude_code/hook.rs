@@ -113,7 +113,7 @@ pub enum HookAction {
     /// Route and store this event.
     Event(Box<TractionEvent>),
     /// `DirectoryAdded`: register this folder as a Project.
-    AddDirectory(PathBuf),
+    AddDirectory { path: PathBuf, received_ms: u64 },
     /// `UserPromptSubmit` with exactly `/stop-track` or `/resume-track`:
     /// flip this session's pause state, store nothing and answer with a
     /// block decision so the command never reaches the model.
@@ -213,9 +213,12 @@ fn map_payload(payload: Payload, received_ms: u64, symbols: &SymbolIndexes) -> H
     };
     let (event_type, end_reason) = match hook {
         Hook::DirectoryAdded => {
-            return payload.directory.map_or(HookAction::Nothing, |dir| {
-                HookAction::AddDirectory(PathBuf::from(dir))
-            });
+            return payload
+                .directory
+                .map_or(HookAction::Nothing, |dir| HookAction::AddDirectory {
+                    path: PathBuf::from(dir),
+                    received_ms,
+                });
         }
         Hook::SessionStart => (EventType::SessionStart, None),
         Hook::UserPromptSubmit => (EventType::PromptSubmit, None),

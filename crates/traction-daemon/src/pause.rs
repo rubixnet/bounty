@@ -159,6 +159,11 @@ impl Pauses {
         };
         match (action, open) {
             (PauseAction::Stop, None) => {
+                let at_ms = spans.last().map_or(at_ms, |span| {
+                    at_ms
+                        .max(span.from_ms.saturating_add(1))
+                        .max(span.to_ms.unwrap_or(at_ms))
+                });
                 let mut state = self.capture.0.write().unwrap_or_else(|e| e.into_inner());
                 state.0 += 1;
                 state.1 = state.1.wrapping_add(1);
@@ -203,6 +208,15 @@ mod tests {
         assert_eq!(stop(&mut pauses, 10), None);
         assert_eq!(resume(&mut pauses, 20), None);
         assert!(paused(&pauses, 15) && !paused(&pauses, 30) && paused(&pauses, 60));
+    }
+
+    #[test]
+    fn stopping_again_in_the_same_millisecond_uses_a_fresh_span_key() {
+        let mut pauses = Pauses::default();
+        assert!(pauses.apply(PauseAction::Stop, CLAUDE, "s", 50).is_some());
+        assert!(pauses.apply(PauseAction::Resume, CLAUDE, "s", 50).is_some());
+        let write = pauses.apply(PauseAction::Stop, CLAUDE, "s", 50);
+        assert!(matches!(write, Some(WriteOp::PauseStart(row)) if row.from_ms == 51));
     }
 
     #[test]

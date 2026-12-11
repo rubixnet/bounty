@@ -10,6 +10,7 @@ use axum::http::header::{COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
+use sqlx::{Acquire, PgConnection};
 use traction_core::VerifyingKeyHex;
 use traction_core::sync::{
     PairingPollRequest, PairingPollResponse, PairingStartRequest, PairingStartResponse,
@@ -131,24 +132,35 @@ pub async fn poll(
         return Ok(respond(PairingStatus::Approved, None, Some(device_id)));
     }
     // Deliver the token exactly once: the flag flips atomically.
-    let mut tx = state.pool.begin().await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    // Account deletion cascades through the device before deleting Pairings.
+    // Keep that order, and roll back the rotation if another poll already won.
+    let token = new_device_token();
+    let rotated =
+        sqlx::query("UPDATE devices SET token_hash = $1, revoked_at = NULL WHERE id = $2")
+            .bind(hash_secret(&token).to_vec())
+            .bind(&device_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if rotated == 0 {
+        return Err(ApiError::unauthorized());
+    }
     let claimed = sqlx::query(
         "UPDATE pairings SET token_delivered = TRUE
-         WHERE pair_code = $1 AND token_delivered = FALSE",
+         WHERE pair_code = $1 AND approved_device_id = $2 AND token_delivered = FALSE",
     )
     .bind(&request.pair_code)
+    .bind(&device_id)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if claimed == 0 {
         return Ok(respond(PairingStatus::Approved, None, Some(device_id)));
     }
-    let token = new_device_token();
-    sqlx::query("UPDATE devices SET token_hash = $1, revoked_at = NULL WHERE id = $2")
-        .bind(hash_secret(&token).to_vec())
-        .bind(&device_id)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
     Ok(respond(
         PairingStatus::Approved,
@@ -198,12 +210,11 @@ pub async fn login_page(
     };
     let session = cookie_value(header(&headers, COOKIE), SESSION_COOKIE);
     let identity = match state.auth.begin(&query.pair, session) {
-        AuthStep::Redirect(url) => {
-            let mut response = StatusCode::FOUND.into_response();
-            if let Ok(value) = HeaderValue::from_str(&url) {
-                response.headers_mut().insert(LOCATION, value);
-            }
-            return Ok(response);
+        step @ AuthStep::Redirect { .. } => {
+            return Ok(crate::auth::auth_redirect(
+                step,
+                state.config.server.public_url.starts_with("https://"),
+            ));
         }
         AuthStep::Identified(identity) => identity,
     };
@@ -238,6 +249,7 @@ pub struct CallbackQuery {
 /// Pairing page; anything else is one value-free refusal.
 pub async fn callback(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     let refused = || {
@@ -252,24 +264,32 @@ pub async fn callback(
     if query.error.is_some() {
         return refused();
     }
-    let Ok(done) = state.auth.callback(code, returned_state).await else {
+    let secure = state.config.server.public_url.starts_with("https://");
+    let Some(name) = crate::auth::binding_cookie_name(returned_state, secure) else {
         return refused();
     };
-    let secure = if state.config.server.public_url.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
+    let binding = cookie_value(header(&headers, COOKIE), &name);
+    let Ok(done) = state.auth.callback(code, returned_state, binding).await else {
+        return refused();
     };
-    // `Lax`, not `Strict`: this response follows a cross-site redirect from
-    // the identity provider and the next request must carry the cookie. The
-    // Approve POST is still guarded by its own `Strict` CSRF cookie.
-    let cookie = format!(
-        "{SESSION_COOKIE}={}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=1800{secure}",
-        done.session
-    );
+    let lifetime = if done.pair == crate::review::SIGN_IN_MARKER {
+        600
+    } else {
+        1800
+    };
+    let cookie = crate::auth::provider_cookie(&done.session, lifetime, secure);
     let mut response = StatusCode::FOUND.into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(SET_COOKIE, value);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    for cookie in Some(cookie)
+        .into_iter()
+        .chain(crate::auth::clear_binding_cookie(returned_state, secure))
+    {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(SET_COOKIE, value);
+        }
     }
     // A reviewer sign-in rides the same provider callback; it returns to its
     // own entry point (which also receives this `Path=/auth` cookie).
@@ -303,6 +323,19 @@ fn header(headers: &HeaderMap, name: axum::http::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+async fn key_owner(
+    conn: &mut PgConnection,
+    public_key: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT k.device_id, d.user_id FROM device_keys k JOIN devices d ON d.id = k.device_id
+         WHERE k.public_key = $1",
+    )
+    .bind(public_key)
+    .fetch_optional(conn)
+    .await
+}
+
 /// `POST /auth/approve`: the only thing that approves a device.
 pub async fn approve(
     State(state): State<Arc<AppState>>,
@@ -320,9 +353,13 @@ pub async fn approve(
     let session = cookie_value(header(&headers, COOKIE), SESSION_COOKIE);
     let identity = match state.auth.begin(&form.pair, session) {
         AuthStep::Identified(identity) => identity,
-        AuthStep::Redirect(_) => return forbidden("Sign in first."),
+        AuthStep::Redirect { .. } => return forbidden("Sign in first."),
     };
-    let mut tx = state.pool.begin().await?;
+    // After a competing pin commits, the owner lookup needs a new snapshot.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     let pairing: Option<ApprovalRow> = sqlx::query_as(
         "SELECT public_key, previous_key_id, expires_at_ms, approved_device_id, device_label
          FROM pairings WHERE pair_code = $1 FOR UPDATE",
@@ -369,22 +406,19 @@ pub async fn approve(
     // Which device does this key belong to? The same key re-pairs its device;
     // a successor key joins the device that owned `previous_key_id`; anything
     // else is a new device. A key pinned for another account is refused.
-    let existing: Option<(String, String)> = sqlx::query_as(
-        "SELECT k.device_id, d.user_id FROM device_keys k JOIN devices d ON d.id = k.device_id
-         WHERE k.public_key = $1",
-    )
-    .bind(&public_key)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let device_id = match existing {
-        Some((_, owner)) if owner != user_id => {
-            return Ok(html(
-                StatusCode::CONFLICT,
-                message_page("This key is paired to another account."),
-            ));
-        }
+    let conflict = || {
+        html(
+            StatusCode::CONFLICT,
+            message_page("This key is paired to another account."),
+        )
+    };
+    let device_id = match key_owner(&mut tx, &public_key).await? {
+        Some((_, owner)) if owner != user_id => return Ok(conflict()),
         Some((device, _)) => device,
         None => {
+            // Roll back a newly allocated device if another approval pins
+            // the key while this approval is in progress.
+            let mut pin = tx.begin().await?;
             let predecessor: Option<String> =
                 match &previous {
                     Some(previous_key) => sqlx::query_scalar(
@@ -393,39 +427,48 @@ pub async fn approve(
                     )
                     .bind(previous_key)
                     .bind(&user_id)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut *pin)
                     .await?,
                     None => None,
                 };
-            match predecessor {
-                Some(device) => device,
-                None => {
-                    let device = random_hex(16);
-                    // The real token is minted when the device polls; until
-                    // then the stored hash is of a value nobody holds.
-                    sqlx::query(
-                        "INSERT INTO devices (id, user_id, label, token_hash) VALUES ($1,$2,$3,$4)",
-                    )
-                    .bind(&device)
-                    .bind(&user_id)
-                    .bind(&label)
-                    .bind(hash_secret(&random_hex(32)).to_vec())
-                    .execute(&mut *tx)
-                    .await?;
-                    device
+            let device = if let Some(device) = predecessor {
+                device
+            } else {
+                let device = random_hex(16);
+                // The real token is minted when the device polls.
+                sqlx::query(
+                    "INSERT INTO devices (id, user_id, label, token_hash) VALUES ($1,$2,$3,$4)",
+                )
+                .bind(&device)
+                .bind(&user_id)
+                .bind(&label)
+                .bind(hash_secret(&random_hex(32)).to_vec())
+                .execute(&mut *pin)
+                .await?;
+                device
+            };
+            let inserted = sqlx::query(
+                "INSERT INTO device_keys (device_id, key_id, public_key) VALUES ($1,$2,$3)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&device)
+            .bind(&key_id)
+            .bind(&public_key)
+            .execute(&mut *pin)
+            .await?
+            .rows_affected();
+            if inserted == 1 {
+                pin.commit().await?;
+                device
+            } else {
+                pin.rollback().await?;
+                match key_owner(&mut tx, &public_key).await? {
+                    Some((device, owner)) if owner == user_id => device,
+                    _ => return Ok(conflict()),
                 }
             }
         }
     };
-    sqlx::query(
-        "INSERT INTO device_keys (device_id, key_id, public_key) VALUES ($1,$2,$3)
-         ON CONFLICT (device_id, key_id) DO NOTHING",
-    )
-    .bind(&device_id)
-    .bind(&key_id)
-    .bind(&public_key)
-    .execute(&mut *tx)
-    .await?;
     // Soft provenance: the tag the pairing carried (checked when it started)
     // becomes the device's, also when this re-pairs an existing device.
     sqlx::query(

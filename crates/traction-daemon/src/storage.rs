@@ -72,6 +72,7 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE capture_slot (nonce_id TEXT PRIMARY KEY, last_ms INTEGER NOT NULL);
      INSERT INTO capture_slot SELECT nonce_id, max(scheduled_at_ms) FROM frame
      WHERE trigger = 'scheduled' AND nonce_id IS NOT NULL AND scheduled_at_ms IS NOT NULL GROUP BY nonce_id;",
+    MIGRATION_20,
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -599,6 +600,14 @@ const MIGRATION_18: &str = "
     CREATE UNIQUE INDEX device_pause_open ON device_pause ((1)) WHERE resumed_ms IS NULL;
 ";
 
+/// Preserve each OpenCode table set's original read floor on restart.
+/// Legacy cursors have no stored floor. Use their last checkpoint as the
+/// earliest safe time, so an upgrade cannot admit pre-install history.
+const MIGRATION_20: &str = "
+    ALTER TABLE opencode_poll_cursor ADD COLUMN floor_ms INTEGER NOT NULL DEFAULT 0;
+    UPDATE opencode_poll_cursor SET floor_ms = cursor_ms;
+";
+
 /// The alias-aware events view (see [`MIGRATION_3`]).
 pub const PROJECT_EVENT_VIEW: &str = "project_event";
 
@@ -969,6 +978,7 @@ pub struct PollCursor {
     /// `v1` or `v2`.
     pub table_set: String,
     pub cursor_ms: i64,
+    pub floor_ms: i64,
 }
 
 /// See [`WriteOp::Polled`].
@@ -980,11 +990,13 @@ pub struct PolledBatch {
 
 /// Loads every stored OpenCode poller cursor.
 pub fn load_poll_cursors(conn: &Connection) -> rusqlite::Result<Vec<PollCursor>> {
-    let mut stmt = conn.prepare("SELECT table_set, cursor_ms FROM opencode_poll_cursor")?;
+    let mut stmt =
+        conn.prepare("SELECT table_set, cursor_ms, floor_ms FROM opencode_poll_cursor")?;
     stmt.query_map([], |row| {
         Ok(PollCursor {
             table_set: row.get(0)?,
             cursor_ms: row.get(1)?,
+            floor_ms: row.get(2)?,
         })
     })?
     .collect()
@@ -1315,16 +1327,18 @@ pub fn apply_batch_with(
                     insert_event(&tx, row)?;
                 }
                 tx.prepare_cached(
-                    "INSERT INTO opencode_poll_cursor (table_set, cursor_ms, updated_ms)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO opencode_poll_cursor (table_set, cursor_ms, updated_ms, floor_ms)
+                     VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (table_set) DO UPDATE SET
                         cursor_ms = excluded.cursor_ms,
-                        updated_ms = excluded.updated_ms",
+                        updated_ms = excluded.updated_ms,
+                        floor_ms = excluded.floor_ms",
                 )?
                 .execute(params![
                     batch.cursor.table_set,
                     batch.cursor.cursor_ms,
-                    crate::clock::now_ms_i64()
+                    crate::clock::now_ms_i64(),
+                    batch.cursor.floor_ms,
                 ])?;
             }
             WriteOp::TailerStart(start) => {

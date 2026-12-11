@@ -155,14 +155,9 @@ pub async fn login(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let provider_session = cookie_value(header(&headers, COOKIE), SESSION_COOKIE);
+    let secure = state.config.server.public_url.starts_with("https://");
     let identity = match state.auth.begin(SIGN_IN_MARKER, provider_session) {
-        AuthStep::Redirect(url) => {
-            let mut response = StatusCode::FOUND.into_response();
-            if let Ok(value) = HeaderValue::from_str(&url) {
-                response.headers_mut().insert(LOCATION, value);
-            }
-            return Ok(response);
-        }
+        step @ AuthStep::Redirect { .. } => return Ok(crate::auth::auth_redirect(step, secure)),
         AuthStep::Identified(identity) => identity,
     };
     let roles = &state.config.roles;
@@ -212,6 +207,9 @@ pub async fn login(
         false,
         lifetime_sec,
     ));
+    if provider_session.is_some() {
+        list.push(crate::auth::provider_cookie("", 0, secure));
+    }
     Ok(with_cookies(redirect("/review/"), list))
 }
 
@@ -239,6 +237,11 @@ pub async fn logout(
         .await?;
     let mut list = cookies(&state, REVIEW_COOKIE, "", true, 0);
     list.extend(cookies(&state, REVIEW_CSRF_COOKIE, "", false, 0));
+    list.push(crate::auth::provider_cookie(
+        "",
+        0,
+        state.config.server.public_url.starts_with("https://"),
+    ));
     Ok(with_cookies(StatusCode::NO_CONTENT.into_response(), list))
 }
 

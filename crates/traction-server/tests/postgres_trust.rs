@@ -497,7 +497,21 @@ async fn pairing_signs_in_through_oidc_before_the_csrf_checked_approval() {
     assert!(authorize.starts_with(&idp.base), "{authorize}");
     let back = http("GET", authorize, None, vec![], None).await;
     assert_eq!(back.status, 302);
-    let callback = http("GET", back.location.unwrap(), None, vec![], None).await;
+    let binding = login
+        .set_cookie
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let callback = http(
+        "GET",
+        back.location.unwrap(),
+        None,
+        vec![("cookie", binding)],
+        None,
+    )
+    .await;
     assert_eq!(callback.status, 302, "{}", callback.body);
     let cookie = callback.set_cookie.unwrap();
     assert!(

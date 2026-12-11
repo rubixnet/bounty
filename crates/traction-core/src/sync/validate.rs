@@ -18,6 +18,10 @@ pub enum IngestError {
     FileMutationsOverMinute,
     EvidenceMissing,
     EvidenceNotCarried,
+    StruggleOutOfRange,
+    MinutesObservedOverWindow,
+    CategoryShareOutOfRange,
+    InjectedRatioOutOfRange,
     MisalignedMinute,
     MisalignedWindow,
     WindowAfterTip,
@@ -38,6 +42,10 @@ impl IngestError {
             Self::FileMutationsOverMinute => "file_mutations_over_minute",
             Self::EvidenceMissing => "evidence_missing",
             Self::EvidenceNotCarried => "evidence_not_carried",
+            Self::StruggleOutOfRange => "struggle_out_of_range",
+            Self::MinutesObservedOverWindow => "minutes_observed_over_window",
+            Self::CategoryShareOutOfRange => "category_share_out_of_range",
+            Self::InjectedRatioOutOfRange => "injected_ratio_out_of_range",
             Self::MisalignedMinute => "misaligned_minute",
             Self::MisalignedWindow => "misaligned_window",
             Self::WindowAfterTip => "window_after_tip",
@@ -95,6 +103,19 @@ pub fn validate_work_bucket(bucket: &WorkBucket) -> Result<(), IngestError> {
     if bucket.idle_autonomous_sec > bucket.agent_compute_sec {
         return Err(IngestError::IdleOverAgentCompute);
     }
+    let axes = &bucket.struggle_axes;
+    if [
+        axes.steering,
+        axes.specificity,
+        axes.friction,
+        axes.comfort_delta,
+        bucket.verified_struggle,
+    ]
+    .into_iter()
+    .any(|value| value > 1_000)
+    {
+        return Err(IngestError::StruggleOutOfRange);
+    }
     match (
         rules.carries_change_evidence,
         bucket.file_mutations,
@@ -117,12 +138,36 @@ pub fn validate_work_bucket(bucket: &WorkBucket) -> Result<(), IngestError> {
 
 /// Every per-rollup ingest check.
 pub fn validate_rollup(rollup: &ActivityRollup) -> Result<(), IngestError> {
-    validate_ruleset(&rollup.ruleset_id)?;
+    let rules = ruleset_by_id(&rollup.ruleset_id).ok_or(IngestError::UnknownRuleset)?;
     if !rollup
         .window_start_ms
-        .is_multiple_of(TRACTION_RULES_1.activity_rollup_ms)
+        .is_multiple_of(rules.activity_rollup_ms)
     {
         return Err(IngestError::MisalignedWindow);
+    }
+    if u64::from(rollup.minutes_observed) > rules.activity_rollup_ms / MINUTE_MS {
+        return Err(IngestError::MinutesObservedOverWindow);
+    }
+    let shares = &rollup.category_share_milli;
+    if [
+        shares.ide,
+        shares.terminal,
+        shares.browser,
+        shares.ai_desktop,
+        shares.other,
+    ]
+    .into_iter()
+    .map(u64::from)
+    .sum::<u64>()
+        > 1_000
+    {
+        return Err(IngestError::CategoryShareOutOfRange);
+    }
+    if rollup
+        .injected_ratio_milli
+        .is_some_and(|ratio| ratio > 1_000)
+    {
+        return Err(IngestError::InjectedRatioOutOfRange);
     }
     Ok(())
 }

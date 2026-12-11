@@ -17,12 +17,12 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::app::{AppState, authenticate};
 use crate::error::ApiError;
-use crate::github::{CommitRecord, GithubClient, GithubError, valid_repo_name};
+use crate::github::{CommitRecord, GithubClient, GithubError, RepoAccess, valid_repo_name};
 
 /// A re-fetch asks for commits since the last fetch minus this overlap.
 const REFETCH_OVERLAP_MS: i64 = 24 * 60 * 60 * 1000;
@@ -91,11 +91,21 @@ async fn owns_project(
 async fn store_commits(
     state: &AppState,
     user_id: &str,
-    project_id: &str,
+    repo: &SubmissionRepo,
     github_login: &str,
     commits: &[CommitRecord],
 ) -> Result<usize, sqlx::Error> {
     let mut tx = state.pool.begin().await?;
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT github_repo_id FROM linked_repos WHERE user_id = $1 AND project_id = $2 FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(&repo.project_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current != Some(repo.id) {
+        return Ok(0);
+    }
     for c in commits {
         let matches = c
             .author_login
@@ -111,7 +121,7 @@ async fn store_commits(
                  author_match = EXCLUDED.author_match",
         )
         .bind(user_id)
-        .bind(project_id)
+        .bind(&repo.project_id)
         .bind(&c.oid)
         .bind(c.authored_at_ms)
         .bind(c.committed_at_ms)
@@ -123,7 +133,7 @@ async fn store_commits(
         "UPDATE linked_repos SET last_fetch_ms = $3 WHERE user_id = $1 AND project_id = $2",
     )
     .bind(user_id)
-    .bind(project_id)
+    .bind(&repo.project_id)
     .bind(i64::try_from(state.now_ms()).unwrap_or(i64::MAX))
     .execute(&mut *tx)
     .await?;
@@ -131,55 +141,78 @@ async fn store_commits(
     Ok(commits.len())
 }
 
-/// Stores what GitHub said about the repo's visibility, and when. A private
-/// answer also flags the user's already-submitted bundles of the Project (and
-/// its aliases) `repo_visibility_changed`: a reviewer flag only, the Triage
-/// colour, reasons and acceptance are never touched (ADR 0002).
+/// Identifies the exact repository admitted at completion, including alias links.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SubmissionRepo {
+    pub id: i64,
+    pub full_name: String,
+    pub installation_id: i64,
+    pub project_id: String,
+}
+
+impl SubmissionRepo {
+    async fn access(&self, state: &AppState) -> Result<RepoAccess, GithubError> {
+        let client = raw_client(state)?;
+        let repo = self.clone();
+        let now = state.now_ms() / 1000;
+        tokio::task::spawn_blocking(move || {
+            let token = client.installation_token(repo.installation_id, now)?;
+            let access = client.repo_access(&token, &repo.full_name, now)?;
+            if access.id != repo.id || !valid_repo_name(&access.full_name) {
+                return Err(GithubError::NotFound);
+            }
+            Ok(access)
+        })
+        .await
+        .map_err(|_| GithubError::Malformed)?
+    }
+
+    pub async fn public_url(&self, state: &AppState) -> Option<String> {
+        let access = self.access(state).await.ok()?;
+        (!access.private).then(|| format!("https://github.com/{}", access.full_name))
+    }
+}
+
+/// Refreshes the link only while it still names the checked repo, and flags
+/// submissions of that repo regardless of later relinks or alias changes.
 async fn store_visibility(
     state: &AppState,
     user_id: &str,
-    project_id: &str,
+    repo: &SubmissionRepo,
     private: bool,
 ) -> Result<(), sqlx::Error> {
     let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
+    let mut tx = state.pool.begin().await?;
     sqlx::query(
-        "UPDATE linked_repos SET repo_private = $3, checked_at_ms = $4
-         WHERE user_id = $1 AND project_id = $2",
+        "UPDATE linked_repos SET repo_private = $4, checked_at_ms = $5
+         WHERE user_id = $1 AND project_id = $2 AND github_repo_id = $3",
     )
     .bind(user_id)
-    .bind(project_id)
+    .bind(&repo.project_id)
+    .bind(repo.id)
     .bind(private)
     .bind(now_ms)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
     if private {
-        let aliases = crate::aliases::load(&state.pool, user_id).await?;
-        let target = aliases.resolve(project_id);
-        let mut group = aliases.members_of(&target);
-        group.push(target);
-        group.push(project_id.to_owned());
-        let stamped: Vec<String> = sqlx::query_scalar(
-            "UPDATE bundles SET repo_visibility_changed_at_ms = $3
-             WHERE user_id = $1 AND project_id = ANY($2) AND status = 'submitted'
-               AND repo_visibility_changed_at_ms IS NULL
-             RETURNING id",
+        sqlx::query(
+            "WITH stamped AS (
+                 UPDATE bundles SET repo_visibility_changed_at_ms = $3
+                 WHERE user_id = $1 AND repo_identity->>'id' = $2 AND status = 'submitted'
+                   AND repo_visibility_changed_at_ms IS NULL
+                 RETURNING id
+             )
+             UPDATE submission_audits
+             SET flags = jsonb_set(flags, '{repo_visibility_changed}', 'true')
+             WHERE bundle_id IN (SELECT id FROM stamped)",
         )
         .bind(user_id)
-        .bind(&group)
+        .bind(repo.id.to_string())
         .bind(now_ms)
-        .fetch_all(&state.pool)
-        .await?;
-        // The reviewer flag is embedded in the audit report.
-        sqlx::query(
-            "UPDATE submission_audits
-             SET flags = jsonb_set(flags, '{repo_visibility_changed}', 'true')
-             WHERE bundle_id = ANY($1)",
-        )
-        .bind(&stamped)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
 /// Submission Eligibility at upload start (ADR 0002): the Project (or the
@@ -193,18 +226,20 @@ pub async fn ensure_submittable(
     user_id: &str,
     project_id: &str,
 ) -> Result<(), ApiError> {
-    check_eligibility(state, user_id, project_id, false, map_error).await
+    check_eligibility(state, user_id, project_id, false, map_error)
+        .await
+        .map(|_| ())
 }
 
 /// Submission Eligibility at `complete`: always asks GitHub (the stored check
 /// is never trusted here), stores the answer, and refuses `repo_not_public`
 /// when private. A failed check is `github_unavailable` with `Retry-After`
 /// (never a silent pass, and the caller keeps the bundle `pending`).
-pub async fn ensure_submittable_live(
+pub(crate) async fn ensure_submittable_live(
     state: &AppState,
     user_id: &str,
     project_id: &str,
-) -> Result<(), ApiError> {
+) -> Result<SubmissionRepo, ApiError> {
     check_eligibility(state, user_id, project_id, true, retryable_unavailable).await
 }
 
@@ -230,14 +265,14 @@ async fn check_eligibility(
     project_id: &str,
     always_live: bool,
     on_error: fn(GithubError) -> ApiError,
-) -> Result<(), ApiError> {
+) -> Result<SubmissionRepo, ApiError> {
     let aliases = crate::aliases::load(&state.pool, user_id).await?;
     let target = aliases.resolve(project_id);
     let mut group = aliases.members_of(&target);
     group.push(target);
     group.push(project_id.to_owned());
-    let row: Option<(String, String, i64, bool, i64)> = sqlx::query_as(
-        "SELECT project_id, full_name, installation_id, repo_private, checked_at_ms
+    let row: Option<(String, i64, String, i64, bool, i64)> = sqlx::query_as(
+        "SELECT project_id, github_repo_id, full_name, installation_id, repo_private, checked_at_ms
          FROM linked_repos
          WHERE user_id = $1 AND project_id = ANY($2)
          ORDER BY (project_id = $3) DESC, linked_at_ms DESC LIMIT 1",
@@ -247,29 +282,29 @@ async fn check_eligibility(
     .bind(project_id)
     .fetch_optional(&state.pool)
     .await?;
-    let Some((linked_project, full_name, installation, mut private, checked_at)) = row else {
+    let Some((project_id, id, full_name, installation_id, mut private, checked_at)) = row else {
         return Err(ApiError::unprocessable("not_linked"));
+    };
+    let mut repo = SubmissionRepo {
+        id,
+        full_name,
+        installation_id,
+        project_id,
     };
     let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
     let bound_ms = i64::try_from(state.config.github.check_staleness_sec)
         .unwrap_or(i64::MAX)
         .saturating_mul(1000);
     if always_live || (!private && now_ms.saturating_sub(checked_at) > bound_ms) {
-        let client = raw_client(state).map_err(on_error)?;
-        let now_sec = state.now_ms() / 1000;
-        private = tokio::task::spawn_blocking(move || {
-            let token = client.installation_token(installation, now_sec)?;
-            Ok(client.repo_access(&token, &full_name, now_sec)?.private)
-        })
-        .await
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
-        .map_err(on_error)?;
-        store_visibility(state, user_id, &linked_project, private).await?;
+        let access = repo.access(state).await.map_err(on_error)?;
+        private = access.private;
+        repo.full_name = access.full_name;
+        store_visibility(state, user_id, &repo, private).await?;
     }
     if private {
         return Err(ApiError::unprocessable("repo_not_public"));
     }
-    Ok(())
+    Ok(repo)
 }
 
 /// Fetches and stores the commits of a linked Project.
@@ -279,15 +314,15 @@ async fn fetch_linked(
     user_id: &str,
     project_id: &str,
 ) -> Result<usize, ApiError> {
-    let row: Option<(String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT full_name, installation_id, last_fetch_ms FROM linked_repos
+    let row: Option<(i64, String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT github_repo_id, full_name, installation_id, last_fetch_ms FROM linked_repos
          WHERE user_id = $1 AND project_id = $2",
     )
     .bind(user_id)
     .bind(project_id)
     .fetch_optional(&state.pool)
     .await?;
-    let (full_name, installation, last_fetch) =
+    let (repo_id, full_name, installation, last_fetch) =
         row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_linked"))?;
     let login: Option<String> =
         sqlx::query_scalar("SELECT login FROM github_accounts WHERE user_id = $1")
@@ -302,15 +337,24 @@ async fn fetch_linked(
     let (private, commits) = blocking(move || {
         let token = client.installation_token(installation, now_sec)?;
         let access = client.repo_access(&token, &repo, now_sec)?;
+        if access.id != repo_id {
+            return Err(GithubError::NotFound);
+        }
         Ok((
             access.private,
             client.fetch_commits(&token, &repo, since, now_sec),
         ))
     })
     .await?;
-    store_visibility(state, user_id, project_id, private).await?;
+    let repo = SubmissionRepo {
+        id: repo_id,
+        full_name,
+        installation_id: installation,
+        project_id: project_id.to_owned(),
+    };
+    store_visibility(state, user_id, &repo, private).await?;
     let commits = commits.map_err(map_error)?;
-    Ok(store_commits(state, user_id, project_id, &login, &commits).await?)
+    Ok(store_commits(state, user_id, &repo, &login, &commits).await?)
 }
 
 /// `POST /v1/github/link`.
@@ -375,6 +419,20 @@ pub async fn link(
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
+    let previous: Option<i64> = sqlx::query_scalar(
+        "SELECT github_repo_id FROM linked_repos WHERE user_id = $1 AND project_id = $2 FOR UPDATE",
+    )
+    .bind(&caller.user_id)
+    .bind(&request.project_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if previous.is_some_and(|id| id != access.id) {
+        sqlx::query("DELETE FROM project_commits WHERE user_id = $1 AND project_id = $2")
+            .bind(&caller.user_id)
+            .bind(&request.project_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query(
         "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
                                    installation_id, linked_at_ms, repo_private, checked_at_ms)

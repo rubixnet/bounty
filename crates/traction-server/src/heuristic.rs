@@ -11,7 +11,7 @@
 //!   also returns Red for one, defensively.) **The injection rule can only
 //!   trigger today on Linux X11**, the one presence backend with an
 //!   injection signal (`docs/protocol.md` 2b).
-//! - **Yellow**: any `offline_buffered` window; `clock_skew`; a key
+//! - **Yellow**: `clock_skew`; a key
 //!   discontinuity; `self_built`; Project minutes shared with another device
 //!   at or above `multi_device_overlap_share`; a Zero-Change Stretch of at
 //!   least `zero_change_stretch_minutes` (see [`zero_change_stretches`]); an
@@ -42,7 +42,7 @@ use crate::decision::{
 };
 
 /// Version of the rule set; bump when a rule changes.
-pub const RUBRIC_VERSION: &str = "heuristic/2";
+pub const RUBRIC_VERSION: &str = "heuristic/3";
 pub const ENGINE_ID: &str = "heuristic";
 
 const MINUTE_MS: u64 = 60_000;
@@ -207,9 +207,13 @@ impl HeuristicEngine {
             red.push(failure.clone());
         }
 
-        let (injected, human) = injected_share(&input.slots);
-        if injected > 0 {
-            if at_least(injected, human, c.red_injected_share) {
+        let (injected, whole) = injected_share(&input.slots);
+        if injected > 0
+            || minutes_in_order(&input.slots)
+                .iter()
+                .any(|m| m.injected_hid)
+        {
+            if at_least(injected, whole, c.red_injected_share) {
                 red.push(reasons::INJECTED_HID_DETECTED.to_owned());
             } else {
                 yellow.push(reasons::INJECTED_HID_DETECTED.to_owned());
@@ -229,7 +233,7 @@ impl HeuristicEngine {
         }
 
         if flags.offline_buffered_windows > 0 {
-            yellow.push(reasons::OFFLINE_BUFFERED.to_owned());
+            info.push(reasons::OFFLINE_BUFFERED.to_owned());
         }
         if flags.clock_skew {
             yellow.push(reasons::CLOCK_SKEW.to_owned());
@@ -265,7 +269,7 @@ impl HeuristicEngine {
             .iter()
             .map(|s| u64::from(s.struggle_credit_sec))
             .sum();
-        if human > 0 && at_most(credit, human, c.yellow_credit_ratio) {
+        if at_most(credit, input.human_active_sec(), c.yellow_credit_ratio) {
             yellow.push(reasons::LOW_CREDIT_RATIO.to_owned());
         }
         if flags.unanchored_tail_links > 0 {
@@ -323,6 +327,7 @@ impl HeuristicEngine {
         Triage {
             colour,
             reasons: all,
+            jev_severities: Default::default(),
             engine_id: ENGINE_ID.into(),
             rubric_version: RUBRIC_VERSION.into(),
         }
@@ -366,8 +371,6 @@ mod tests {
             human_active_sec: 600,
             agent_compute_sec: 300,
             struggle_credit_sec: 400,
-            mutations_manual: 4,
-            turns_started: 2,
             commits_human: 1,
             ..Slot::default()
         }
@@ -470,8 +473,7 @@ mod tests {
     #[test]
     fn each_yellow_signal_alone_makes_yellow() {
         type Edit = fn(&mut TriageInput);
-        let cases: [(&str, Edit); 7] = [
-            ("offline_buffered", |i| i.flags.offline_buffered_windows = 3),
+        let cases: [(&str, Edit); 6] = [
             ("clock_skew", |i| i.flags.clock_skew = true),
             ("key_discontinuity", |i| {
                 i.verification.key_discontinuities = 1
@@ -510,11 +512,25 @@ mod tests {
         assert_eq!(verdict_of(&input).0, TriageColour::Green);
     }
 
+    #[test]
+    fn injected_agent_seconds_do_not_enter_the_credit_denominator() {
+        let mut input = green_input();
+        input.slots.truncate(1);
+        input.slots[0].struggle_credit_sec = 91;
+        let mut injected = minute(0, 60, Some(1));
+        injected.injected_hid = true;
+        input.slots[0].minute_evidence.push(injected);
+        let (_, codes) = verdict_of(&input);
+        assert!(codes.contains(&reasons::INJECTED_HID_DETECTED.to_owned()));
+        assert!(!codes.contains(&reasons::LOW_CREDIT_RATIO.to_owned()));
+    }
+
     /// One minute of evidence at index `i` (minutes since the epoch).
     fn minute(i: u64, time_sec: u32, change: Option<u32>) -> MinuteEvidence {
         MinuteEvidence {
             minute_start_ms: i * MINUTE_MS,
             time_sec,
+            claimed_sec: None,
             change_count: change,
             agent_cloud_sec: change.map(|_| 0),
             offline_buffered: false,
@@ -636,6 +652,7 @@ mod tests {
         MinuteEvidence {
             minute_start_ms: i * MINUTE_MS,
             time_sec: cloud,
+            claimed_sec: None,
             change_count: Some(1),
             agent_cloud_sec: Some(cloud),
             offline_buffered: offline,
@@ -719,6 +736,7 @@ mod tests {
                 .map(|i| MinuteEvidence {
                     minute_start_ms: i * MINUTE_MS,
                     time_sec: 55,
+                    claimed_sec: None,
                     change_count: Some(2),
                     agent_cloud_sec: Some(0),
                     offline_buffered: true,
@@ -735,6 +753,7 @@ mod tests {
         let slots = slots_of(vec![MinuteEvidence {
             minute_start_ms: 0,
             time_sec: 55,
+            claimed_sec: None,
             change_count: None,
             agent_cloud_sec: None,
             offline_buffered: true,

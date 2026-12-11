@@ -1,11 +1,9 @@
 //! The Struggle Flamegraph's data and first-paint markup (spec 5b-2), as pure
 //! functions so they run on all 3 OSes without a database.
 //!
-//! - [`build_series`] turns a submission's timeline (the existing per-minute
-//!   shape of `views::timeline_json`) into one row per minute for the four
-//!   synchronized tracks, the Session Audit Strip rollups and the nearest
-//!   Frame of each minute. Signed figures and `unsigned` Timeline Mark
-//!   figures are kept in separate fields so the page can label them.
+//! - [`build_series`] reads the submitted timeline for the synchronized tracks
+//!   and the Session Audit Strip. Separate fields let the page label unsigned
+//!   Timeline Marks alongside signed figures.
 //! - [`ranked_pins`] orders stored Anomaly Pins with the shared ranking.
 //! - [`render_pins`] and [`review_page`] render the first-paint markup, so the
 //!   top Anomaly Pin is on screen with no script and no interaction.
@@ -17,24 +15,6 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use traction_core::{AnomalyPin, rank_pins};
-
-/// A Frame index entry reduced to what nearest-Frame selection needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FrameStamp {
-    pub frame_id: String,
-    pub captured_at_ms: u64,
-}
-
-/// The index of the Frame closest in time to `at_ms`; the earlier one wins a
-/// tie, and the first index wins identical times (the index is ordered by
-/// `captured_at_ms, frame_id`).
-pub fn nearest_frame(frames: &[FrameStamp], at_ms: u64) -> Option<usize> {
-    frames
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, f)| (f.captured_at_ms.abs_diff(at_ms), f.captured_at_ms))
-        .map(|(i, _)| i)
-}
 
 /// Stored pins in the shared ranking order (severity, magnitude, start).
 /// A stored list that no longer parses yields no pins rather than an error.
@@ -80,9 +60,8 @@ fn arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[][..], Vec::as_slice)
 }
 
-/// The series for the four tracks, the strip and the scrubber, from a
-/// timeline response and the submission's Frame index.
-pub fn build_series(timeline: &Value, frames: &[FrameStamp]) -> Value {
+/// The series for the tracks, strip and scrubber from a submission timeline page.
+pub fn build_series(timeline: &Value) -> Value {
     let mut tiers: BTreeSet<String> = BTreeSet::new();
     let mut rollups: Vec<&Value> = Vec::new();
     let mut seen_windows: BTreeSet<(String, i64)> = BTreeSet::new();
@@ -132,19 +111,13 @@ pub fn build_series(timeline: &Value, frames: &[FrameStamp]) -> Value {
         for m in marks {
             harnesses.extend(arr(m, "harnesses").iter().filter_map(Value::as_str));
         }
-        let middle = u64::try_from(start).unwrap_or(0) + 30_000;
-        let (frame_id, frame_distance_ms) =
-            nearest_frame(frames, middle).map_or((None, None), |i| {
-                (
-                    Some(frames[i].frame_id.clone()),
-                    Some(frames[i].captured_at_ms.abs_diff(middle)),
-                )
-            });
         minutes.push(json!({
             "minute_start_ms": start,
             "human_sec": human,
             "agent_sec": agent,
+            "agent_compute_sec": sum_of(buckets, "agent_compute_sec"),
             "unverified_sec": unverified,
+            "idle_autonomous_sec": sum_of(buckets, "idle_autonomous_sec"),
             "file_mutations": file_mutations,
             "commits_human": sum_of(buckets, "commits_human"),
             "commits_agent": sum_of(buckets, "commits_agent"),
@@ -160,8 +133,6 @@ pub fn build_series(timeline: &Value, frames: &[FrameStamp]) -> Value {
                 "turns_started": sum_of(marks, "turns_started"),
                 "harnesses": harnesses,
             },
-            "frame_id": frame_id,
-            "frame_distance_ms": frame_distance_ms,
         }));
     }
 
@@ -289,12 +260,14 @@ pub fn review_page(
 <main>\n\
 <section aria-labelledby=\"pins-h\"><h2 id=\"pins-h\">Anomaly Pins</h2>\n\
 <p>Triage <strong class=\"colour colour-{colour}\">{colour}</strong> {reasons}</p>\n\
-{pins}\n</section>\n\
+{pins}\n<ul id=\"report-facts\"></ul>\n</section>\n\
 <section aria-labelledby=\"tracks-h\"><h2 id=\"tracks-h\">Struggle Flamegraph</h2>\n\
 <p id=\"status\">Loading the tracks.</p>\n\
+<button id=\"previous-page\" type=\"button\" hidden>Previous timeline page</button>\n\
+<button id=\"next-page\" type=\"button\" hidden>Next timeline page</button>\n\
 <div id=\"strip\" aria-label=\"Session Audit Strip\"></div>\n\
 <div id=\"tracks\" tabindex=\"0\" role=\"group\" \
-aria-label=\"Tracks. Left and right arrows move the cursor, plus and minus zoom, Escape resets.\"></div>\n\
+aria-label=\"Tracks. Arrow keys move the cursor, Page Up and Page Down change pages, plus and minus zoom, Escape resets.\"></div>\n\
 </section>\n\
 <section aria-labelledby=\"frame-h\"><h2 id=\"frame-h\">Frame Scrubber</h2>\n\
 <div id=\"scrubber\"></div>\n</section>\n\
@@ -322,13 +295,6 @@ mod tests {
             reason_code: "zero_change_stretch".into(),
             minutes: 1,
             magnitude: Some(magnitude),
-        }
-    }
-
-    fn frame(id: &str, at: u64) -> FrameStamp {
-        FrameStamp {
-            frame_id: id.into(),
-            captured_at_ms: at,
         }
     }
 
@@ -372,16 +338,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_nearest_frame_is_by_time_and_ties_go_to_the_earlier() {
-        assert_eq!(nearest_frame(&[], 5), None);
-        let frames = [frame("a", 1_000), frame("b", 5_000), frame("c", 9_000)];
-        assert_eq!(nearest_frame(&frames, 0), Some(0));
-        assert_eq!(nearest_frame(&frames, 4_000), Some(1));
-        assert_eq!(nearest_frame(&frames, 3_000), Some(0)); // tie 2000/2000
-        assert_eq!(nearest_frame(&frames, 100_000), Some(2));
     }
 
     fn timeline() -> Value {
@@ -438,8 +394,7 @@ mod tests {
 
     #[test]
     fn series_rows_keep_signed_and_unsigned_figures_apart() {
-        let frames = [frame("f1", 20_000), frame("f2", 100_000)];
-        let series = build_series(&timeline(), &frames);
+        let series = build_series(&timeline());
         assert_eq!(series["unsigned_label"], "unsigned");
         let rows = series["minutes"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -448,6 +403,7 @@ mod tests {
         // 30 s human leaves 30 s: 10 s unverified, then verified agent 20 s.
         assert_eq!(m["unverified_sec"], 10);
         assert_eq!(m["agent_sec"], 20);
+        assert_eq!(m["agent_compute_sec"], 30);
         assert_eq!(m["file_mutations"], 3);
         assert_eq!(m["commits_human"], 1);
         assert_eq!(m["commits_agent"], 2);
@@ -459,25 +415,16 @@ mod tests {
         assert_eq!(m["unsigned"]["tool_failures"], 5);
         assert_eq!(m["unsigned"]["mutations_manual"], 2);
         assert_eq!(m["unsigned"]["harnesses"], json!(["claude_code", "codex"]));
-        assert_eq!(m["frame_id"], "f1");
         // A minute with no bucket reads as no signed time, never as an error.
         let empty = &rows[1];
         assert_eq!(empty["human_sec"], 0);
         assert!(empty["file_mutations"].is_null());
-        assert_eq!(empty["frame_id"], "f2");
         assert_eq!(empty["unsigned"]["tool_failures"], 0);
     }
 
     #[test]
-    fn no_frames_means_no_frame_ids() {
-        let series = build_series(&timeline(), &[]);
-        assert!(series["minutes"][0]["frame_id"].is_null());
-        assert!(series["minutes"][0]["frame_distance_ms"].is_null());
-    }
-
-    #[test]
     fn the_strip_weights_distinct_device_windows_once() {
-        let strip = &build_series(&timeline(), &[])["strip"];
+        let strip = &build_series(&timeline())["strip"];
         // Two distinct windows (the first appears in both minutes): weights 2 and 1.
         assert_eq!(strip["minutes_observed"], 3);
         assert_eq!(strip["window_switch_rate_milli"], 2000); // (1000*2 + 4000*1) / 3
@@ -491,7 +438,7 @@ mod tests {
 
     #[test]
     fn an_empty_timeline_has_an_empty_strip() {
-        let series = build_series(&json!({"minutes": []}), &[]);
+        let series = build_series(&json!({"minutes": []}));
         assert!(series["minutes"].as_array().unwrap().is_empty());
         assert!(series["strip"]["window_switch_rate_milli"].is_null());
         assert!(series["strip"]["telemetry_tier"].is_null());

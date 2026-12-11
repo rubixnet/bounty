@@ -68,13 +68,15 @@ async fn follow(url: String) -> (u16, Option<String>) {
 }
 
 async fn login(provider: &OidcProvider, pair: &str) -> Result<LoginDone, LoginError> {
-    let AuthStep::Redirect(url) = provider.begin(pair, None) else {
+    let AuthStep::Redirect { url, binding, .. } = provider.begin(pair, None) else {
         panic!("a browser without a session is sent to the identity provider");
     };
     let (status, location) = follow(url).await;
     assert_eq!(status, 302);
     let query = query_of(&location.unwrap());
-    provider.callback(&query["code"], &query["state"]).await
+    provider
+        .callback(&query["code"], &query["state"], Some(&binding))
+        .await
 }
 
 #[tokio::test]
@@ -82,7 +84,7 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
     let idp = idp::start(now_ms()).await;
     let provider = provider(&idp, system_clock());
 
-    let AuthStep::Redirect(url) = provider.begin("PAIR-1", None) else {
+    let AuthStep::Redirect { url, binding, .. } = provider.begin("PAIR-1", None) else {
         panic!("expected a redirect");
     };
     assert!(url.starts_with(&format!("{}/authorize?", idp.base)));
@@ -111,7 +113,7 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
     let (_, location) = follow(url).await;
     let callback = query_of(&location.unwrap());
     let done = provider
-        .callback(&callback["code"], &callback["state"])
+        .callback(&callback["code"], &callback["state"], Some(&binding))
         .await
         .unwrap();
     assert_eq!(done.pair, "PAIR-1");
@@ -125,11 +127,11 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
     // A different or forged session is just another trip to the provider.
     assert!(matches!(
         provider.begin("PAIR-1", Some("forged")),
-        AuthStep::Redirect(_)
+        AuthStep::Redirect { .. }
     ));
     assert!(matches!(
         provider.begin("PAIR-1", None),
-        AuthStep::Redirect(_)
+        AuthStep::Redirect { .. }
     ));
     // The helper agrees with the library's PKCE (RFC 7636 sample).
     assert_eq!(
@@ -142,21 +144,30 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
 async fn a_state_works_once_and_an_unknown_state_never() {
     let idp = idp::start(now_ms()).await;
     let provider = provider(&idp, system_clock());
-    let AuthStep::Redirect(url) = provider.begin("P", None) else {
+    let AuthStep::Redirect { url, binding, .. } = provider.begin("P", None) else {
         panic!()
     };
     let (_, location) = follow(url).await;
     let q = query_of(&location.unwrap());
-    assert!(provider.callback(&q["code"], &q["state"]).await.is_ok());
+    assert!(
+        provider
+            .callback(&q["code"], &q["state"], Some(&binding))
+            .await
+            .is_ok()
+    );
     // Replaying the same redirect fails, before any request to the provider.
     let requests = *idp.state.token_requests.lock().unwrap();
     assert_eq!(
-        provider.callback(&q["code"], &q["state"]).await,
+        provider
+            .callback(&q["code"], &q["state"], Some(&binding))
+            .await,
         Err(LoginError)
     );
     assert_eq!(*idp.state.token_requests.lock().unwrap(), requests);
     assert_eq!(
-        provider.callback("code-1", "made-up-state").await,
+        provider
+            .callback("code-1", "made-up-state", Some(&binding))
+            .await,
         Err(LoginError)
     );
 }
@@ -206,7 +217,7 @@ async fn a_session_expires() {
     now.fetch_add((SESSION_TTL_MS + 1) * 1000, Ordering::SeqCst);
     assert!(matches!(
         provider.begin("P", Some(&done.session)),
-        AuthStep::Redirect(_)
+        AuthStep::Redirect { .. }
     ));
 }
 

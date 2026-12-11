@@ -182,6 +182,31 @@ fn a_backlog_is_sent_in_ordered_chunks_and_the_cursor_survives_a_restart() {
 }
 
 #[test]
+fn a_device_pause_defers_a_queued_upload_until_resume() {
+    let server = HttpServer::start(|req, _| ok(&req.json()));
+    let device = Device::sealed(1);
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = common::test_config(device.dir());
+    syncing(&server, scratch.path())(&mut config);
+    let token_file = config.sync.token_path.clone().unwrap();
+    std::fs::remove_file(&token_file).unwrap();
+    let daemon = traction_daemon::start(config).unwrap();
+
+    assert!(daemon.device_pause(common::wall_ms(), None).unwrap().paused);
+    std::fs::write(token_file, TOKEN).unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(heartbeats(&server).is_empty());
+    assert_eq!(cursor(device.dir()), None);
+
+    assert!(!daemon.device_resume(common::wall_ms()).unwrap().paused);
+    wait("the queued upload after Resume", || {
+        heartbeats(&server).len() == 1
+    });
+    daemon.shutdown().unwrap();
+    assert_eq!(cursor(device.dir()), Some((Device::window(0) as i64, 0)));
+}
+
+#[test]
 fn a_429_with_retry_after_and_server_errors_are_retried_with_backoff() {
     let server = HttpServer::start(|req, n| match n {
         0 => Response::json(

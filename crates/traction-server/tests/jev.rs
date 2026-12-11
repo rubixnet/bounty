@@ -78,10 +78,6 @@ fn honest_slot(i: u64) -> Slot {
         human_active_sec: 600,
         agent_compute_sec: 120,
         struggle_credit_sec: 400,
-        mutations_manual: 4,
-        mutations_harness: 2,
-        turns_started: 2,
-        tool_failures: 1,
         commits_human: 1,
         rollup_windows: 3,
         switch_rate_milli_sum: 4_500,
@@ -130,7 +126,7 @@ async fn the_request_has_the_schema_shape_the_pinned_model_and_the_bearer_key() 
         (t.colour, t.engine_id.as_str()),
         (TriageColour::Green, "jev")
     );
-    assert!(t.rubric_version.contains("jev-rubric/1"), "{t:?}");
+    assert!(t.rubric_version.contains("jev-rubric/2"), "{t:?}");
     assert!(
         t.rubric_version.contains("jev-1.14.0"),
         "the answering model is logged"
@@ -359,16 +355,16 @@ async fn two_score_distributions_with_the_same_mean_route_differently() {
 
 #[tokio::test]
 async fn jev_escalates_heuristic_but_never_downgrades_it() {
-    // Heuristic Yellow (an offline-buffered window), Jev all calm.
+    // Heuristic Yellow (clock skew), Jev all calm.
     let rig = Rig::new().await;
     let mut input = green_input();
-    input.flags.offline_buffered_windows = 1;
+    input.flags.clock_skew = true;
     let t = triage(&rig.engine(), &input).await;
     assert_eq!(
         (t.colour, t.engine_id.as_str()),
         (TriageColour::Yellow, "jev")
     );
-    assert!(has(&t, "offline_buffered"), "Heuristic reasons are kept");
+    assert!(has(&t, "clock_skew"), "Heuristic reasons are kept");
     assert_eq!(rig.fake.seen().len(), 1, "Jev was asked");
 
     // Heuristic Green, Jev Yellow.
@@ -509,13 +505,38 @@ async fn frame_answers_are_reviewer_hints_that_never_change_the_colour() {
             calm_answer(name, q)
         }
     });
-    let t = triage(
-        &rig.engine(),
-        &with_frames(ReviewContext::Submitted, &[NORMAL]),
-    )
-    .await;
+    let input = with_frames(ReviewContext::Submitted, &[NORMAL]);
+    let t = triage(&rig.engine(), &input).await;
     assert_eq!(t.colour, TriageColour::Green);
-    assert!(has(&t, "jev_frame_hint_no_software_work"), "{t:?}");
+    let assert_hint = |t: &Triage| {
+        let pins = traction_server::audit::build_pins(&input, t, &Heuristic::default());
+        let hint = pins
+            .iter()
+            .find(|p| p.reason_code == "jev_frame_hint_no_software_work")
+            .unwrap();
+        assert_eq!(hint.severity, traction_core::PinSeverity::Info);
+        pins
+    };
+    assert_hint(&t);
+
+    rig.fake.respond_with(|name, q| {
+        if name.starts_with("frame_shows_software_work__") || name.starts_with("scripted_input__") {
+            Some(noul(if name.starts_with("frame_") {
+                0.05
+            } else {
+                0.95
+            }))
+        } else {
+            calm_answer(name, q)
+        }
+    });
+    let mut config = rig.config();
+    config.nouls[0].colour_yes = TriageColour::Red;
+    let t = triage(&engine_with(config), &input).await;
+    assert_eq!(t.colour, TriageColour::Red);
+    let pins = assert_hint(&t);
+    assert_eq!(pins[0].severity, traction_core::PinSeverity::Red);
+    assert_eq!(pins[0].reason_code, "jev_scripted_input");
 }
 
 #[tokio::test]

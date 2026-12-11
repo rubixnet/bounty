@@ -36,11 +36,13 @@
 //! deleting them while they are read. Log text never reaches a log line,
 //! and paths only reach SQLite as `transcript_offset.path`.
 
+mod open;
+
 use crate::clock::now_ms_i64 as now_ms;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -230,7 +232,7 @@ pub fn start<S: Source>(
     let backend = start_backend::<S>(tx.clone(), Arc::clone(&queued), Arc::clone(&overflowed));
     let mut worker = Worker {
         source,
-        root: paths::canonical_or_lexical(root),
+        root: std::path::absolute(root)?,
         backend,
         root_watched: false,
         ancestor_watched: None,
@@ -282,12 +284,14 @@ fn start_backend<S: Source>(
             queued.fetch_sub(1, Ordering::AcqRel);
         }
     };
-    let config = Config::default().with_event_kinds(
-        EventKindMask::CREATE
-            | EventKindMask::REMOVE
-            | EventKindMask::MODIFY_DATA
-            | EventKindMask::MODIFY_NAME,
-    );
+    let config = Config::default()
+        .with_follow_symlinks(false)
+        .with_event_kinds(
+            EventKindMask::CREATE
+                | EventKindMask::REMOVE
+                | EventKindMask::MODIFY_DATA
+                | EventKindMask::MODIFY_NAME,
+        );
     match RecommendedWatcher::new(handler, config) {
         Ok(backend) => Some(backend),
         Err(_) => {
@@ -365,7 +369,7 @@ impl<S: Source> Worker<S> {
             return;
         };
         loop {
-            if self.root.is_dir() {
+            if open::directory(&self.root, Path::new("")).is_ok() {
                 if let Some(ancestor) = self.ancestor_watched.take() {
                     let _ = backend.unwatch(&ancestor);
                 }
@@ -376,7 +380,12 @@ impl<S: Source> Worker<S> {
                 }
                 return;
             }
-            let Some(ancestor) = self.root.ancestors().find(|dir| dir.is_dir()) else {
+            let Some(ancestor) = self
+                .root
+                .ancestors()
+                .skip(1)
+                .find(|dir| open::directory(dir, Path::new("")).is_ok())
+            else {
                 return;
             };
             if self.ancestor_watched.as_deref() == Some(ancestor) {
@@ -407,6 +416,12 @@ impl<S: Source> Worker<S> {
     /// and, down to [`Source::MAX_DEPTH`], its subfolders. A subfolder is
     /// listed only once it is watched (see [`watched_logs`]).
     fn scan_folder(&mut self, folder: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        let Ok(relative) = folder.strip_prefix(&self.root) else {
+            return;
+        };
+        if open::directory(&self.root, relative).is_err() {
+            return;
+        }
         let entries = if depth == 0 {
             list(folder)
         } else {
@@ -437,7 +452,7 @@ impl<S: Source> Worker<S> {
             if self.files.contains_key(&key) {
                 continue;
             }
-            let Ok((_, meta, identity)) = open(&path) else {
+            let Ok((_, meta, identity)) = open(&self.root, &path) else {
                 continue;
             };
             offsets.push(offset_row(S::HARNESS, &key, &identity, meta.len()));
@@ -502,55 +517,44 @@ impl<S: Source> Worker<S> {
             }
             return;
         }
-        let Some(depth) = self.depth_below_root(path) else {
-            return;
-        };
-        if depth == 0 {
-            return;
-        }
-        if path.is_dir() {
-            // A new folder: its logs may predate its watch.
-            if depth < S::MAX_DEPTH {
-                let mut found = Vec::new();
-                self.scan_folder(path, depth, &mut found);
-                for log in found {
-                    self.read(&log);
-                }
-            }
-            return;
-        }
         let Some(spelled) = self.under_root(path) else {
             return;
         };
-        if !self.is_log(&spelled) {
+        let Ok(relative) = spelled.strip_prefix(&self.root) else {
+            return;
+        };
+        let depth = relative.components().count();
+        if depth == 0 || depth > S::MAX_DEPTH {
             return;
         }
-        if spelled.exists() {
-            self.read(&spelled);
-        } else if let Some(key) = path_key(&spelled) {
-            self.forget(&key);
+        if depth < S::MAX_DEPTH && open::directory(&self.root, relative).is_ok() {
+            // A new folder: its logs may predate its watch.
+            let mut found = Vec::new();
+            self.scan_folder(&spelled, depth, &mut found);
+            for log in found {
+                self.read(&log);
+            }
+        } else if self.is_log(&spelled) {
+            match fs::symlink_metadata(&spelled) {
+                Ok(meta) if meta.is_file() => self.read(&spelled),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(key) = path_key(&spelled) {
+                        self.forget(&key);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
-    /// `path` spelled below the canonical root (the backend may report
-    /// another spelling, such as a symlinked temp folder).
+    /// Normalize an alternate spelling of the configured root only.
     fn under_root(&self, path: &Path) -> Option<PathBuf> {
-        if path.starts_with(&self.root) {
-            return Some(path.to_path_buf());
+        for prefix in path.ancestors() {
+            if prefix == self.root || paths::same(prefix, &self.root) {
+                return Some(self.root.join(path.strip_prefix(prefix).ok()?));
+            }
         }
-        let parent = paths::canonicalize(path.parent()?)?;
-        let name = path.file_name()?;
-        parent.starts_with(&self.root).then(|| parent.join(name))
-    }
-
-    /// How many components `path` lies below the root.
-    fn depth_below_root(&self, path: &Path) -> Option<usize> {
-        if let Ok(rest) = path.strip_prefix(&self.root) {
-            return Some(rest.components().count());
-        }
-        let parent = paths::canonicalize(path.parent()?)?;
-        let rest = parent.strip_prefix(&self.root).ok()?;
-        Some(rest.components().count() + 1)
+        None
     }
 
     fn hint_target(&self, path: &Path) -> Option<PathBuf> {
@@ -561,7 +565,7 @@ impl<S: Source> Worker<S> {
     /// the mapped items to the Router in batches, each with its offset.
     fn read(&mut self, path: &Path) {
         let Some(key) = path_key(path) else { return };
-        let Ok((file, meta, identity)) = open(path) else {
+        let Ok((file, meta, identity)) = open(&self.root, path) else {
             return;
         };
         let len = meta.len();
@@ -586,7 +590,7 @@ impl<S: Source> Worker<S> {
     /// Hands the Source the file's first line (read through a second
     /// handle, so the reading position is untouched).
     fn prime(&mut self, path: &Path, state: &mut FileState<S::File>) {
-        let Ok((file, _, identity)) = open(path) else {
+        let Ok((file, _, identity)) = open(&self.root, path) else {
             return;
         };
         if identity != state.identity {
@@ -692,15 +696,30 @@ impl<S: Source> Worker<S> {
     }
 }
 
-/// The canonical log a reported `path` names: one that canonicalizes to a
-/// file under `root` that `is_log` accepts. `None` for anything else, a
-/// path that does not exist or one that escapes `root` through `..` or a
-/// symlink; nothing is opened here.
+/// A reported path is a hint only if it names a regular log under the
+/// configured root without passing through a symbolic link.
 pub fn hint_target(root: &Path, path: &Path, is_log: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let canonical = paths::canonicalize(path)?;
-    let root = paths::canonicalize(root)?;
-    let rest = canonical.strip_prefix(&root).ok()?;
-    (is_log(rest) && canonical.is_file()).then_some(canonical)
+    let root = std::path::absolute(root).ok()?;
+    let path = std::path::absolute(path).ok()?;
+    let mut relative = PathBuf::new();
+    for part in path.strip_prefix(&root).ok()?.components() {
+        match part {
+            Component::Normal(name) => relative.push(name),
+            Component::ParentDir if !relative.as_os_str().is_empty() => {
+                // Resolve only real directories: a link followed by ".."
+                // need not point at its lexical parent.
+                open::directory(&root, &relative).ok()?;
+                relative.pop();
+            }
+            _ => return None,
+        }
+    }
+    if !is_log(&relative) {
+        return None;
+    }
+    let path = root.join(relative);
+    open(&root, &path).ok()?;
+    Some(path)
 }
 
 /// The entries of one folder, listed only once the folder is watched, so
@@ -762,33 +781,17 @@ fn offset_row(harness: HarnessId, key: &str, identity: &str, offset: u64) -> Tra
 
 /// Opens a log for reading without blocking its writer, with its metadata
 /// and identity. Fails for anything that is not a regular file.
-fn open(path: &Path) -> io::Result<(File, Metadata, String)> {
-    let file = open_shared(path)?;
+fn open(root: &Path, path: &Path) -> io::Result<(File, Metadata, String)> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "log outside Harness root"))?;
+    let file = open::log(root, relative)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
     }
     let identity = file_identity(&file, &meta)?;
     Ok((file, meta, identity))
-}
-
-#[cfg(not(windows))]
-fn open_shared(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
-/// Read access that never blocks the Harness: it may keep writing, rename
-/// or delete the file while it is open.
-#[cfg(windows)]
-fn open_shared(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .open(path)
 }
 
 /// Inode + device.

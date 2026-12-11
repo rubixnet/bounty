@@ -31,7 +31,7 @@ use traction_core::{
     AppCategory, PresenceMinute, Ruleset, SUBSLOT_SEC, SUBSLOTS_PER_MINUTE, TelemetryTier,
 };
 
-use crate::clock::now_ms;
+use crate::clock::{now_ms, now_ms_i64};
 use crate::device_pause::DevicePauseHandle;
 use crate::storage::WriteOp;
 use crate::writer::WriterSender;
@@ -120,6 +120,7 @@ struct Tracker {
     next_slot: usize,
     /// The daemon joined this minute late: it never writes a row.
     partial: bool,
+    epoch: Option<usize>,
     agg: Aggregator,
 }
 
@@ -142,6 +143,7 @@ impl Tracker {
             next_slot: usize::try_from(into / slot_ms).unwrap_or(0),
             // Joined more than a sub-slot late: a partial minute.
             partial: into > slot_ms,
+            epoch: Some(0),
             agg: Aggregator::new(rules, minute_start, slot_ms, backend.tier(), previous),
         }
     }
@@ -155,6 +157,24 @@ impl Tracker {
     fn input(&mut self, t_ms: u64, kind: InputKind, injected: bool) {
         if t_ms >= self.minute_start {
             self.agg.input(t_ms, kind, injected);
+        }
+    }
+
+    fn tick_live(
+        &mut self,
+        now: u64,
+        backend: &mut dyn Backend,
+        device_pause: &DevicePauseHandle,
+        out: &mut Vec<PresenceMinute>,
+    ) {
+        let epoch = device_pause.tracking_epoch(now_ms_i64());
+        if epoch.is_none() || epoch != self.epoch {
+            *self = Self::new(self.rules, self.slot_ms, now, None, backend);
+            self.partial = true;
+            self.epoch = epoch;
+        }
+        if epoch.is_some() {
+            self.tick(now, backend, out);
         }
     }
 
@@ -217,7 +237,7 @@ fn send_ready(
     for minute in ready.drain(..) {
         let start = i64::try_from(minute.minute_start_ms).unwrap_or(i64::MAX);
         let end = start.saturating_add(i64::try_from(minute_ms).unwrap_or(i64::MAX));
-        if device_pause.overlaps(start, end) {
+        if device_pause.is_active(now_ms_i64()) || device_pause.overlaps(start, end) {
             continue;
         }
         if writer.send(WriteOp::Presence(minute)).is_err() {
@@ -249,7 +269,7 @@ pub fn spawn(
             let mut ready = Vec::new();
             loop {
                 let now = now_ms();
-                tracker.tick(now, backend.as_mut(), &mut ready);
+                tracker.tick_live(now, backend.as_mut(), &device_pause, &mut ready);
                 if !send_ready(&mut ready, &writer, &device_pause, minute_ms) {
                     return;
                 }
@@ -262,14 +282,23 @@ pub fn spawn(
                         injected,
                     }) => {
                         counter.fetch_add(1, Ordering::Relaxed);
-                        tracker.input(t_ms, kind, injected);
+                        if !device_pause.is_active(now_ms_i64())
+                            && !device_pause.is_paused_at(i64::try_from(t_ms).unwrap_or(i64::MAX))
+                        {
+                            tracker.input(t_ms, kind, injected);
+                        }
                     }
                     Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {
                         counter.fetch_add(1, Ordering::Relaxed);
                         // The timer fired for `deadline`: count it as reached
                         // even if the wall clock reads a hair early.
-                        tracker.tick(now_ms().max(deadline), backend.as_mut(), &mut ready);
+                        tracker.tick_live(
+                            now_ms().max(deadline),
+                            backend.as_mut(),
+                            &device_pause,
+                            &mut ready,
+                        );
                         if !send_ready(&mut ready, &writer, &device_pause, minute_ms) {
                             return;
                         }

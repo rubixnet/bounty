@@ -721,7 +721,7 @@ impl Router {
     /// does not apply to the daemon's own events.
     fn handle_mutation(&mut self, mut mutation: TractionEvent) {
         // Device Pause: a hand edit, or a Harness edit, is never recorded.
-        if self.device_paused(&mutation) {
+        if self.live_device_paused(mutation.timestamp_ms) {
             return;
         }
         // Held across a migration: store it under the final (`git:`) ID.
@@ -745,7 +745,7 @@ impl Router {
     fn handle_event(&mut self, event: TractionEvent) {
         // Device Pause drops the event before anything learns from it: no
         // window, session or hook coverage (see `Self::device_paused`).
-        if self.device_paused(&event) {
+        if self.live_device_paused(event.timestamp_ms) {
             return;
         }
         // OpenCode's V2 plugin synthesises a `session_start` on every first
@@ -896,16 +896,25 @@ impl Router {
         self.device_pause.handle().is_paused_at(ts)
     }
 
+    fn live_device_paused(&self, timestamp_ms: u64) -> bool {
+        let pause = self.device_pause.handle();
+        pause.is_active(now_ms())
+            || pause.is_paused_at(i64::try_from(timestamp_ms).unwrap_or(i64::MAX))
+    }
+
     /// Applies a Device Pause command and queues its writes; the last one
     /// is committed before the answer, so a pause survives a crash.
-    fn handle_device_pause(&mut self, command: DevicePauseCommand) -> DevicePauseStatus {
+    fn handle_device_pause(
+        &mut self,
+        command: DevicePauseCommand,
+    ) -> Result<DevicePauseStatus, PauseStorageError> {
         let applied = match command {
             DevicePauseCommand::Pause { from_ms, length_ms } => {
                 self.device_pause.pause(from_ms, length_ms)
             }
             DevicePauseCommand::Resume { at_ms } => self.device_pause.resume(at_ms),
             DevicePauseCommand::Status { now_ms } => {
-                return self.device_pause.status(now_ms);
+                return Ok(self.device_pause.status(now_ms));
             }
         };
         if applied.entered
@@ -913,16 +922,17 @@ impl Router {
         {
             self.close_for_device_pause(from_ms);
         }
-        let last = applied.writes.len().saturating_sub(1);
-        for (n, row) in applied.writes.into_iter().enumerate() {
-            let op = WriteOp::DevicePause(row);
-            if n < last {
-                self.write(op);
-            } else if !matches!(self.writer.send_committed(op), Ok(true)) {
-                log::warn("a Device Pause change could not be committed at once");
-            }
+        if applied.status.paused {
+            self.device_pause.handle().await_quiescence();
         }
-        applied.status
+        self.commit_pause(
+            applied
+                .writes
+                .into_iter()
+                .map(WriteOp::DevicePause)
+                .collect(),
+        )?;
+        Ok(applied.status)
     }
 
     /// On Device Pause entry, ends every open Attribution Window and Agent
@@ -970,16 +980,24 @@ impl Router {
         self.pauses.is_paused_at(harness, session_id, ts)
     }
 
-    /// `/stop-track` / `/resume-track`: pauses or resumes the session,
-    /// queueing the span write when its state changed (a repeat is a
-    /// no-op).
-    fn handle_pause(&mut self, pause: Pause) {
+    /// Publishes the new Session Pause immediately, then confirms durability.
+    fn handle_pause(&mut self, pause: Pause) -> Result<(), PauseStorageError> {
         let at_ms = i64::try_from(pause.at_ms).unwrap_or(i64::MAX);
-        if let Some(op) = self
+        let write = self
             .pauses
-            .apply(pause.action, pause.harness, &pause.session_id, at_ms)
-        {
-            self.write(op);
+            .apply(pause.action, pause.harness, &pause.session_id, at_ms);
+        if pause.action == PauseAction::Stop {
+            drop(self.device_pause.handle().capture_guard());
+        }
+        self.commit_pause(write.into_iter().collect())
+    }
+
+    fn commit_pause(&self, writes: Vec<WriteOp>) -> Result<(), PauseStorageError> {
+        if matches!(self.writer.commit_ops(writes), Ok(true)) {
+            Ok(())
+        } else {
+            log::warn("a Pause command could not be committed at once");
+            Err(PauseStorageError)
         }
     }
 }
@@ -1037,15 +1055,19 @@ enum RouterMessage {
     Event(Box<TractionEvent>),
     /// A held watcher `FILE_MUTATION` whose hold just ended.
     Mutation(Box<TractionEvent>),
-    Pause(Pause),
+    Pause(Pause, oneshot::Sender<Result<(), PauseStorageError>>),
     /// A Device Pause command and where to send the resulting status.
     DevicePause {
         command: DevicePauseCommand,
-        reply: oneshot::Sender<DevicePauseStatus>,
+        reply: oneshot::Sender<Result<DevicePauseStatus, PauseStorageError>>,
     },
     Register {
         path: PathBuf,
         reply: oneshot::Sender<RegisterReply>,
+    },
+    RegisterHook {
+        path: PathBuf,
+        received_ms: u64,
     },
     /// What the transcript tailer read from one file, with the offset
     /// just past it.
@@ -1088,6 +1110,10 @@ pub struct RouterSender(SyncSender<RouterMessage>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterBusy;
 
+/// The Router applied the command in memory but could not confirm its commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseStorageError;
+
 impl RouterSender {
     /// Queues an accepted event for routing and storage.
     pub fn try_route(&self, event: TractionEvent) -> Result<(), RouterBusy> {
@@ -1095,8 +1121,13 @@ impl RouterSender {
     }
 
     /// Queues a Session Pause command, in order with the session's events.
-    pub fn try_pause(&self, pause: Pause) -> Result<(), RouterBusy> {
-        self.try_send(RouterMessage::Pause(pause))
+    pub fn try_pause(
+        &self,
+        pause: Pause,
+    ) -> Result<oneshot::Receiver<Result<(), PauseStorageError>>, RouterBusy> {
+        let (reply, answer) = oneshot::channel();
+        self.try_send(RouterMessage::Pause(pause, reply))?;
+        Ok(answer)
     }
 
     /// Queues a Device Pause command, in order with every event; the
@@ -1104,7 +1135,7 @@ impl RouterSender {
     pub fn try_device_pause(
         &self,
         command: DevicePauseCommand,
-    ) -> Result<oneshot::Receiver<DevicePauseStatus>, RouterBusy> {
+    ) -> Result<oneshot::Receiver<Result<DevicePauseStatus, PauseStorageError>>, RouterBusy> {
         let (reply, answer) = oneshot::channel();
         self.try_send(RouterMessage::DevicePause { command, reply })?;
         Ok(answer)
@@ -1118,6 +1149,14 @@ impl RouterSender {
         let (reply, answer) = oneshot::channel();
         self.try_send(RouterMessage::Register { path, reply })?;
         Ok(answer)
+    }
+
+    pub(crate) fn try_register_hook(
+        &self,
+        path: PathBuf,
+        received_ms: u64,
+    ) -> Result<(), RouterBusy> {
+        self.try_send(RouterMessage::RegisterHook { path, received_ms })
     }
 
     /// Queues a watcher `FILE_MUTATION` for attribution and storage,
@@ -1199,13 +1238,20 @@ fn run(mut router: Router, receiver: &Receiver<RouterMessage>) {
         match message {
             RouterMessage::Event(event) => router.handle_event(*event),
             RouterMessage::Mutation(mutation) => router.handle_mutation(*mutation),
-            RouterMessage::Pause(pause) => router.handle_pause(pause),
+            RouterMessage::Pause(pause, reply) => {
+                let _ = reply.send(router.handle_pause(pause));
+            }
             RouterMessage::DevicePause { command, reply } => {
                 let _ = reply.send(router.handle_device_pause(command));
             }
             RouterMessage::Register { path, reply } => {
                 // The caller may have given up waiting; nothing to do then.
                 let _ = reply.send(router.register_path(&path));
+            }
+            RouterMessage::RegisterHook { path, received_ms } => {
+                if !router.live_device_paused(received_ms) {
+                    let _ = router.register_path(&path);
+                }
             }
             RouterMessage::Tailed { items, offset } => router.handle_tailed(items, offset),
             RouterMessage::Polled { items, cursor } => router.handle_polled(items, cursor),

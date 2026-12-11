@@ -109,7 +109,12 @@ mod tests {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "lock::tests::hold_child", "--nocapture"])
+            .args([
+                "--exact",
+                "lock::tests::hold_child",
+                "--nocapture",
+                "--quiet",
+            ])
             .env(CHILD_ENV, dir.path())
             .stdout(Stdio::piped())
             .spawn()

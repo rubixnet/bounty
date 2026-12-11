@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use traction_core::{CommitObservation, Ruleset};
 
-use crate::clock::now_ms;
+use crate::clock::{now_ms, now_ms_i64};
+use crate::device_pause::DevicePauseHandle;
 use crate::git::Git;
 use crate::storage::WriteOp;
 use crate::writer::WriterSender;
@@ -99,6 +100,7 @@ struct Tracked {
     folder: PathBuf,
     git_dir: PathBuf,
     baseline: Option<Baseline>,
+    tracking_epoch: Option<usize>,
 }
 
 struct Baseline {
@@ -121,6 +123,7 @@ pub fn spawn(
     git: Arc<Git>,
     writer: WriterSender,
     settings: CommitSettings,
+    device_pause: DevicePauseHandle,
 ) -> io::Result<CommitObserver> {
     let (tx, rx) = mpsc::channel();
     let baselined = Arc::new(AtomicUsize::new(0));
@@ -134,7 +137,13 @@ pub fn spawn(
             loop {
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(Msg::Watch { project_id, folder }) => {
-                        track(&git, &mut tracked, project_id, folder);
+                        track(
+                            &git,
+                            &mut tracked,
+                            project_id,
+                            folder,
+                            device_pause.tracking_epoch(now_ms_i64()),
+                        );
                         published.store(
                             tracked.values().filter(|t| t.baseline.is_some()).count(),
                             Ordering::Release,
@@ -149,9 +158,24 @@ pub fn spawn(
                         let previous = head_updates
                             .as_ref()
                             .and_then(|_| t.baseline.as_ref()?.head.clone());
-                        for commit in poll(rules, &git, t, now_ms()).unwrap_or_default() {
-                            if writer.send(WriteOp::Commit(commit)).is_err() {
-                                return;
+                        let epoch = device_pause.tracking_epoch(now_ms_i64());
+                        if t.tracking_epoch != epoch {
+                            t.baseline = None;
+                            t.tracking_epoch = epoch;
+                        }
+                        if let Some(epoch) = epoch {
+                            for commit in poll(rules, &git, t, now_ms()).unwrap_or_default() {
+                                loop {
+                                    match device_pause.with_tracking_epoch(
+                                        epoch,
+                                        now_ms_i64(),
+                                        || writer.try_send(WriteOp::Commit(commit.clone())),
+                                    ) {
+                                        Some(Ok(true)) | None => break,
+                                        Some(Ok(false)) => thread::sleep(Duration::from_millis(20)),
+                                        Some(Err(_)) => return,
+                                    }
+                                }
                             }
                         }
                         if let (Some(tx), Some(head)) = (
@@ -180,14 +204,20 @@ pub fn spawn(
 
 /// Starts tracking `folder`'s worktree, with its current state as the
 /// baseline (a commit that already exists is never observed).
-fn track(git: &Git, tracked: &mut HashMap<PathBuf, Tracked>, project_id: String, folder: PathBuf) {
+fn track(
+    git: &Git,
+    tracked: &mut HashMap<PathBuf, Tracked>,
+    project_id: String,
+    folder: PathBuf,
+    tracking_epoch: Option<usize>,
+) {
     let Ok((folder, git_dir)) = git.worktree(&folder) else {
         return;
     };
     if tracked.contains_key(&git_dir) {
         return;
     }
-    let baseline = read_baseline(git, &folder, &git_dir);
+    let baseline = tracking_epoch.and_then(|_| read_baseline(git, &folder, &git_dir));
     tracked.insert(
         git_dir.clone(),
         Tracked {
@@ -195,6 +225,7 @@ fn track(git: &Git, tracked: &mut HashMap<PathBuf, Tracked>, project_id: String,
             folder,
             git_dir,
             baseline,
+            tracking_epoch,
         },
     );
 }

@@ -107,6 +107,9 @@ fn legitimate(dir: &Path, t0: u64) {
     seed_frames(dir, t0, &FRAME_WINDOWS);
 }
 
+const UNDECODABLE_WEBP: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 not a decodable bitstream";
+const UNDECODABLE_SALT: [u8; traction_core::FRAME_SALT_LEN] = [0x5a; traction_core::FRAME_SALT_LEN];
+
 /// A fork that ships legitimate Frames plus one whose bytes are not a WebP at
 /// all but whose salted `frame_hash` is correct, so the bundle verifies and
 /// only the server-side decode can notice. Without a pin for it, a Frame that
@@ -116,8 +119,8 @@ fn undecodable(dir: &Path, t0: u64) {
     seed_frames(dir, t0, &FRAME_WINDOWS);
     let key = traction_daemon::VaultKey::load(dir).unwrap().unwrap();
     let at = t0 + FRAME_WINDOWS[0] * WINDOW + 50_000;
-    let webp: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 not a decodable bitstream";
-    let salt = [0x5au8; traction_core::FRAME_SALT_LEN];
+    let webp = UNDECODABLE_WEBP;
+    let salt = UNDECODABLE_SALT;
     let hash = traction_core::frame_hash(webp, &salt);
     let frame_id = traction_core::frame_id(at, 0).unwrap();
     traction_daemon::write_frame(dir, &key, &frame_id, &hash, &salt, webp).unwrap();
@@ -206,7 +209,7 @@ fn pin_with<'a>(page: &'a str, code: &str) -> Option<&'a str> {
 
 /// A forked daemon's submission: valid chain, Yellow, and the three soft
 /// signals on the first paint.
-async fn assert_forgery_caught(s: &Submitted) {
+async fn assert_forgery_caught(s: &Submitted, static_rank: usize) {
     let (colour, failure, reasons) = s.triage().await;
     assert_eq!(failure, None, "the forged chain verifies: {reasons:?}");
     assert_eq!(colour, "yellow", "{reasons:?}");
@@ -214,10 +217,25 @@ async fn assert_forgery_caught(s: &Submitted) {
         assert!(reasons.contains(&code.to_owned()), "{code} in {reasons:?}");
     }
     let page = s.page().await;
-    for code in ["self_built", "frame_timing_mismatch", "static_frames"] {
-        let pin = pin_with(&page, code).unwrap_or_else(|| panic!("a {code} pin in {page}"));
-        assert!(pin.starts_with("pin-yellow\">"), "{pin}");
-    }
+    assert_rendered_pin(
+        &page,
+        static_rank,
+        "static_frames",
+        "static_frames",
+        "yellow",
+    );
+    assert_rendered_pin(
+        &page,
+        3 - static_rank,
+        "engine_reason",
+        "frame_timing_mismatch",
+        "yellow",
+    );
+    let pin = pin_with(&page, "self_built").expect("self-built pin");
+    assert!(
+        pin.contains("<span class=\"kind\">engine_reason</span>"),
+        "{pin}"
+    );
     assert!(!page.contains("pin-red"), "{page}");
 }
 
@@ -226,7 +244,7 @@ async fn attack3_blank_frames_from_a_forked_daemon_are_a_static_frames_pin() {
     let Some(s) = submit_forged(blank).await else {
         return;
     };
-    assert_forgery_caught(&s).await;
+    assert_forgery_caught(&s, 1).await;
 }
 
 #[tokio::test]
@@ -234,7 +252,7 @@ async fn attack3_one_frozen_screen_repeated_is_a_static_frames_pin() {
     let Some(s) = submit_forged(frozen).await else {
         return;
     };
-    assert_forgery_caught(&s).await;
+    assert_forgery_caught(&s, 2).await;
 }
 
 #[tokio::test]
@@ -269,4 +287,41 @@ async fn attack3_a_hash_verified_but_undecodable_frame_is_a_yellow_frame_check_f
         .unwrap_or_else(|| panic!("a frame_check_failed pin in {page}"));
     assert!(pin.starts_with("pin-yellow\">"), "{pin}");
     assert!(!page.contains("pin-red"), "{page}");
+    assert!(
+        pin.contains("<span class=\"kind\">frame_check_failed</span>"),
+        "{pin}"
+    );
+    let frames_url = format!(
+        "{}/v1/review/submissions/{}/frames",
+        s.stack.server.base, s.bundle
+    );
+    let reply = http(
+        "GET",
+        frames_url.clone(),
+        None,
+        vec![("cookie", s.cookie.clone())],
+        None,
+    )
+    .await;
+    let index: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    let hash = traction_core::frame_hash_hex(UNDECODABLE_WEBP, &UNDECODABLE_SALT);
+    let invalid = index["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["frame_hash"] == hash)
+        .unwrap();
+    let response = http(
+        "GET",
+        format!("{frames_url}/{}", invalid["frame_id"].as_str().unwrap()),
+        None,
+        vec![("cookie", s.cookie.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.body).unwrap()["state"],
+        "frame_unverified"
+    );
 }

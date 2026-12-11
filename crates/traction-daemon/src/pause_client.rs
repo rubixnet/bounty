@@ -219,7 +219,7 @@ struct Reply {
 /// Socket first where there is one; loopback HTTP when it cannot connect.
 fn send(invocation: &Invocation, token: &str) -> Result<Reply, Failure> {
     #[cfg(unix)]
-    if let Ok(stream) = std::os::unix::net::UnixStream::connect(&invocation.socket_path) {
+    if let Ok(stream) = connect_unix(&invocation.socket_path) {
         stream
             .set_read_timeout(Some(IO_TIMEOUT))
             .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
@@ -233,6 +233,19 @@ fn send(invocation: &Invocation, token: &str) -> Result<Reply, Failure> {
         .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
         .map_err(|_| Failure::Unreachable)?;
     exchange(stream, invocation, token)
+}
+
+#[cfg(unix)]
+fn connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.connect_timeout(&SockAddr::unix(path)?, IO_TIMEOUT)?;
+    // A full Unix listen queue can report WouldBlock without a connection
+    // in progress. Confirm connection before deciding to use this socket.
+    socket.peer_addr()?;
+    let fd: std::os::fd::OwnedFd = socket.into();
+    Ok(fd.into())
 }
 
 /// One HTTP/1.1 request on `stream`, read to the daemon's close.

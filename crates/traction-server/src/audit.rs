@@ -12,7 +12,7 @@
 use traction_core::{AnomalyPin, PinKind, PinSeverity, rank_pins};
 
 use crate::config::Heuristic;
-use crate::decision::{Triage, TriageColour, TriageInput, reasons};
+use crate::decision::{Triage, TriageInput, reasons};
 use crate::heuristic::{
     MinuteRun, at_least, impossible_offline_runs, injected_runs, injected_share,
     zero_change_stretches,
@@ -22,7 +22,7 @@ const MINUTE_MS: u64 = 60_000;
 
 /// Engine reason codes that change the colour and have no stretch of their
 /// own; each gets one pin spanning the submission.
-const ENGINE_REASON_PINS: [&str; 9] = [
+const ENGINE_REASON_PINS: [&str; 8] = [
     reasons::CLOCK_SKEW,
     reasons::KEY_DISCONTINUITY,
     reasons::LATE_ANCHOR,
@@ -31,7 +31,6 @@ const ENGINE_REASON_PINS: [&str; 9] = [
     reasons::SELF_BUILT,
     reasons::LOW_CREDIT_RATIO,
     reasons::UNANCHORED_TAIL,
-    reasons::OFFLINE_BUFFERED,
 ];
 
 /// The submission's first minute and end, and its minute count.
@@ -222,30 +221,23 @@ pub fn build_pins(input: &TriageInput, triage: &Triage, c: &Heuristic) -> Vec<An
                 PinSeverity::Yellow,
                 Some(u64::from(flags.unanchored_tail_links)),
             ),
-            reasons::OFFLINE_BUFFERED => (
-                PinSeverity::Yellow,
-                Some(u64::from(flags.offline_buffered_windows)),
-            ),
             _ => (PinSeverity::Yellow, None),
         };
         pins.push(whole(PinKind::EngineReason, severity, code, magnitude));
     }
 
-    // Jev's own colour-changing codes (`jev_<rubric>_<reason>`, operator
-    // config, never content) and an engine failure. A Jev code is Red only
-    // when the decision is Red and nothing above already explains the Red.
-    let explained_red = pins.iter().any(|p| p.severity == PinSeverity::Red);
-    for code in &triage.reasons {
-        let jev = code.starts_with("jev_") && !code.starts_with("jev_fallback_");
-        if !(jev || code == reasons::ENGINE_ERROR || code == reasons::FRAME_SKIP_SHARE) {
-            continue;
-        }
-        let severity = if jev && triage.colour == TriageColour::Red && !explained_red {
-            PinSeverity::Red
-        } else {
-            PinSeverity::Yellow
-        };
+    for (code, &severity) in &triage.jev_severities {
         pins.push(whole(PinKind::EngineReason, severity, code, None));
+    }
+    for code in [reasons::ENGINE_ERROR, reasons::FRAME_SKIP_SHARE] {
+        if fired(code) {
+            pins.push(whole(
+                PinKind::EngineReason,
+                PinSeverity::Yellow,
+                code,
+                None,
+            ));
+        }
     }
 
     rank_pins(&mut pins);
@@ -255,13 +247,14 @@ pub fn build_pins(input: &TriageInput, triage: &Triage, c: &Heuristic) -> Vec<An
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decision::{AnchorFlags, MinuteEvidence, Slot, VerificationSummary};
+    use crate::decision::{AnchorFlags, MinuteEvidence, Slot, TriageColour, VerificationSummary};
     use crate::heuristic::HeuristicEngine;
 
     fn evidence(i: u64) -> MinuteEvidence {
         MinuteEvidence {
             minute_start_ms: 1_800_000_000_000 + i * MINUTE_MS,
             time_sec: 55,
+            claimed_sec: None,
             change_count: Some(2),
             agent_cloud_sec: Some(0),
             offline_buffered: false,
@@ -293,6 +286,29 @@ mod tests {
         let triage = HeuristicEngine::new(c.clone()).evaluate(input);
         let pins = build_pins(input, &triage, &c);
         (triage, pins)
+    }
+
+    #[test]
+    fn offline_local_compute_is_informational() {
+        let mut minute = evidence(0);
+        minute.offline_buffered = true;
+        let mut input = input_of(vec![minute]);
+        input.flags.offline_buffered_windows = 1;
+        let (triage, pins) = pins_of(&input);
+        assert_eq!(triage.colour, TriageColour::Green);
+        assert_eq!(triage.reasons, [reasons::OFFLINE_BUFFERED]);
+        assert!(pins.is_empty());
+    }
+
+    #[test]
+    fn signed_injection_without_time_still_sets_the_yellow_floor() {
+        let mut minute = evidence(0);
+        minute.injected_hid = true;
+        minute.time_sec = 0;
+        let (triage, pins) = pins_of(&input_of(vec![minute]));
+        assert_eq!(triage.colour, TriageColour::Yellow);
+        assert_eq!(pins[0].kind, PinKind::SyntheticHid);
+        assert_eq!(pins[0].severity, PinSeverity::Yellow);
     }
 
     #[test]
@@ -374,6 +390,7 @@ mod tests {
         let triage = crate::decision::Triage {
             colour: TriageColour::Red,
             reasons: vec!["deterministic_failure".into(), "anchor_mismatch".into()],
+            jev_severities: Default::default(),
             engine_id: "deterministic".into(),
             rubric_version: "verification/1".into(),
         };

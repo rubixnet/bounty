@@ -33,6 +33,7 @@ global-hotkey = { version = "0.11.0", default-features = false }
 tao = { version = "0.38.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+socket2 = { version = "0.6.5", default-features = false }
 # `localtime_r` for the local UTC offset of "Paused until HH:MM".
 libc = { version = "0.2.191", default-features = false }
 

@@ -50,9 +50,8 @@ pub const RESUME_TRACK: Command = Command {
     reason: "Traction tracking resumed for this session.",
 };
 
-/// The block `reason` when the command could not be queued (the Router is
-/// full): the prompt is still kept from the model, and nothing changed.
-pub const BUSY_REASON: &str = "Traction is busy and did not change tracking. Try again.";
+/// The command stays out of the model even if the daemon cannot confirm it.
+pub const BUSY_REASON: &str = "Traction could not confirm the tracking change. Try again.";
 
 impl Command {
     pub const ALL: [Command; 2] = [STOP_TRACK, RESUME_TRACK];

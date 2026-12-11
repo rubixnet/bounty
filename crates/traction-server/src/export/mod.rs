@@ -149,7 +149,10 @@ pub fn build_record(
             .collect();
         let approved = match kind {
             VerdictKind::Approve => Some(logged),
-            VerdictKind::Deflate => v.approved_sec.and_then(|a| u64::try_from(a).ok()),
+            VerdictKind::Deflate => v
+                .approved_sec
+                .and_then(|a| u64::try_from(a).ok())
+                .map(|a| a.min(logged)),
             VerdictKind::Flag => None,
         };
         Some((
@@ -198,6 +201,7 @@ mod tests {
                 .map(|m| MinuteEvidence {
                     minute_start_ms: m * 60_000,
                     time_sec: 60,
+                    claimed_sec: Some(60),
                     ..Default::default()
                 })
                 .collect(),

@@ -106,7 +106,7 @@ impl Client {
     /// Socket first where there is one; loopback HTTP when it cannot connect.
     fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, Offline> {
         #[cfg(unix)]
-        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&self.settings.socket_path) {
+        if let Ok(stream) = connect_unix(&self.settings.socket_path) {
             stream
                 .set_read_timeout(Some(IO_TIMEOUT))
                 .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
@@ -122,6 +122,19 @@ impl Client {
             .map_err(|_| Offline("unreachable"))?;
         roundtrip(stream, request)
     }
+}
+
+#[cfg(unix)]
+fn connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.connect_timeout(&SockAddr::unix(path)?, IO_TIMEOUT)?;
+    // A full Unix listen queue can report WouldBlock without a connection
+    // in progress. Confirm connection before deciding to use this socket.
+    socket.peer_addr()?;
+    let fd: std::os::fd::OwnedFd = socket.into();
+    Ok(fd.into())
 }
 
 /// One request, read to the daemon's close. The whole exchange is bounded by

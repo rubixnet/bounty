@@ -6,7 +6,10 @@
 mod common;
 
 use common::*;
-use traction_core::sync::{AnchorStatus, ErrorBody, HeartbeatResponse, SyncMode, TimelineMark};
+use traction_core::sync::{
+    AnchorStatus, ErrorBody, HeartbeatRequest, HeartbeatResponse, ItemKind, ItemRef, SyncMode,
+    TimelineMark,
+};
 use traction_core::{CaptureNonce, HarnessId};
 use traction_server::config::Config;
 use traction_server::fanout::{LiveEvent, Totals};
@@ -27,6 +30,60 @@ fn error_code(reply: &Reply) -> String {
     serde_json::from_str::<ErrorBody>(&reply.body)
         .unwrap()
         .error
+}
+
+fn expected_items(request: &HeartbeatRequest) -> Vec<ItemRef> {
+    request
+        .work_buckets
+        .iter()
+        .map(|row| {
+            (
+                ItemKind::WorkBucket,
+                row.minute_start_ms,
+                Some(&row.project_id),
+            )
+        })
+        .chain(
+            request
+                .activity_rollups
+                .iter()
+                .map(|row| (ItemKind::ActivityRollup, row.window_start_ms, None)),
+        )
+        .chain(request.timeline_marks.iter().map(|row| {
+            (
+                ItemKind::TimelineMark,
+                row.minute_start_ms,
+                Some(&row.project_id),
+            )
+        }))
+        .map(|(kind, start_ms, project_id)| ItemRef {
+            kind,
+            start_ms,
+            project_id: project_id.cloned(),
+        })
+        .collect()
+}
+
+async fn wait_for_locks(server: &TestServer, kind: &str, mode: &str, expected: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = $1 AND mode = $2 AND NOT granted
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .bind(kind)
+            .bind(mode)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+            if waiting >= expected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("concurrent requests reached their database lock");
 }
 
 #[tokio::test]
@@ -219,6 +276,80 @@ async fn a_heartbeat_stores_the_anchor_and_typed_rows_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn a_duplicate_keeps_its_anchor_and_dates_new_buckets_at_the_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use traction_core::MINUTE_MS;
+
+    let Some(url) = database_url() else { return };
+    let now = 1_795_694_400_000;
+    let window = now - 2 * MINUTE_MS;
+    let clock = Arc::new(AtomicU64::new(now * 1_000));
+    let read_clock = Arc::clone(&clock);
+    let server = start(
+        &url,
+        Config::default(),
+        Some(Arc::new(move || read_clock.load(Ordering::Relaxed))),
+    )
+    .await;
+    let key = device_key(18);
+    let (token, device) = pair(&server, &key, None).await;
+    let mut request = heartbeat(&key, 0, 'a', window, now);
+    let second = request.work_buckets.pop().unwrap();
+    let first = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first: HeartbeatResponse = serde_json::from_str(&first.body).unwrap();
+
+    let later = now + server.state.config.anchor_policy.capture_nonce_rotation_ms;
+    clock.store(later * 1_000, Ordering::Relaxed);
+    request.sent_at_ms = later;
+    request.work_buckets.push(second);
+    let retry = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(retry.status, 200, "{}", retry.body);
+    let retry: HeartbeatResponse = serde_json::from_str(&retry.body).unwrap();
+    assert_eq!(retry.anchor, AnchorStatus::Duplicate);
+    assert_eq!(retry.server_received_at_ms, first.server_received_at_ms);
+    let nonce = retry.capture_nonce.unwrap();
+    assert_eq!(nonce.issued_at_ms, later);
+    assert_ne!(nonce.id, first.capture_nonce.unwrap().id);
+    let late: Vec<bool> =
+        sqlx::query_scalar("SELECT late_anchor FROM work_buckets ORDER BY minute_start_ms")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(late, [false, true]);
+    let (anchor_sent, anchor_skew, device_skew, flagged): (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT a.sent_at_ms, a.skew_ms, d.skew_ms, d.clock_skew
+         FROM anchors a JOIN devices d ON d.id = a.device_id WHERE d.id = $1",
+    )
+    .bind(&device)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (anchor_sent, anchor_skew, device_skew, flagged),
+        (i64::try_from(now).unwrap(), 0, 0, false)
+    );
+
+    request.tip.window_start_ms += 2 * MINUTE_MS;
+    request
+        .work_buckets
+        .push(bucket(request.tip.window_start_ms, 10));
+    let conflict = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(
+        (conflict.status, error_code(&conflict).as_str()),
+        (409, "anchor_conflict")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM work_buckets")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
 async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
     let Some(url) = database_url() else { return };
     let now = now_ms();
@@ -255,7 +386,7 @@ async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
     let first = send_heartbeat(&server, &token, &request).await;
     assert_eq!(first.status, 200, "{}", first.body);
     let first: HeartbeatResponse = serde_json::from_str(&first.body).unwrap();
-    assert_eq!(first.accepted.len(), 10);
+    assert_eq!(first.accepted, expected_items(&request));
     assert!(first.rejected.is_empty());
 
     // Resending the same Anchor can fill in a missing item. Existing rows
@@ -268,8 +399,7 @@ async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
     let retry: HeartbeatResponse = serde_json::from_str(&retry.body).unwrap();
     assert_eq!(retry.anchor, AnchorStatus::Duplicate);
     assert_eq!(retry.server_received_at_ms, first.server_received_at_ms);
-    assert_eq!(&retry.accepted[..4], &first.accepted[..4]);
-    assert_eq!(&retry.accepted[5..], &first.accepted[4..]);
+    assert_eq!(retry.accepted, expected_items(&request));
 
     let mut conn = server.pool.acquire().await.unwrap();
     let stored = traction_server::store::fetch_buckets(&mut conn, &device_id)
@@ -314,35 +444,121 @@ async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
 }
 
 #[tokio::test]
+async fn each_batch_can_exceed_postgres_scalar_bind_limit_within_the_body_cap() {
+    let Some(url) = database_url() else { return };
+    use traction_core::MINUTE_MS;
+    let now = 1_795_694_400_000;
+    let tip = now - 2 * MINUTE_MS;
+    let config = Config::default();
+    let body_cap = config.anchor_policy.max_body_bytes;
+    let server = start(&url, config, Some(fixed_clock(now))).await;
+    let key = device_key(17);
+    let (token, _) = pair(&server, &key, None).await;
+    let request = |seq| HeartbeatRequest {
+        work_buckets: vec![],
+        activity_rollups: vec![],
+        ..heartbeat(&key, seq, 'a', tip, now)
+    };
+    // Exceed 65,535 binds in each statement even if user/device are shared.
+    let mut buckets = request(0);
+    buckets.work_buckets = (0..2_850)
+        .map(|i| bucket(tip - i * MINUTE_MS, 10))
+        .collect();
+    let mut rollups = request(1);
+    rollups.activity_rollups = (0..5_500)
+        .map(|i| rollup(tip - i * 2 * MINUTE_MS))
+        .collect();
+    let mut marks = request(2);
+    marks.timeline_marks = (0..9_400)
+        .map(|i| TimelineMark {
+            project_id: PROJECT.into(),
+            minute_start_ms: tip - i * MINUTE_MS,
+            mutations_manual: 1,
+            mutations_harness: 0,
+            turns_started: 0,
+            tool_failures: 0,
+            harnesses: vec![],
+        })
+        .collect();
+    for request in [buckets, rollups, marks] {
+        let body = serde_json::to_string(&request).unwrap();
+        assert!(body.len() <= body_cap, "{} > {body_cap}", body.len());
+        let reply = post_json(
+            format!("{}/v1/anchors", server.base),
+            Some(token.clone()),
+            body,
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let reply: HeartbeatResponse = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(reply.accepted, expected_items(&request));
+        assert!(reply.rejected.is_empty());
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM work_buckets), (SELECT count(*) FROM activity_rollups),
+                (SELECT count(*) FROM timeline_marks)",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2_850, 5_500, 9_400));
+}
+
+#[tokio::test]
 async fn server_received_at_is_monotonic_per_device() {
     let Some(url) = database_url() else { return };
     // A frozen clock: every heartbeat arrives "at the same instant".
     let now = now_ms();
     let server = start(&url, Config::default(), Some(fixed_clock(now))).await;
     let key = device_key(3);
-    let (token, _) = pair(&server, &key, None).await;
-    let window = now / 120_000 * 120_000 - 120_000;
-    let mut times = Vec::new();
-    for seq in 0..3u64 {
-        let r = send_heartbeat(
-            &server,
-            &token,
-            &heartbeat(&key, seq, 'a', window + seq * 120_000 - 240_000, now),
-        )
-        .await;
-        assert_eq!(r.status, 200, "{}", r.body);
-        times.push(
-            serde_json::from_str::<HeartbeatResponse>(&r.body)
-                .unwrap()
-                .server_received_at_ms,
-        );
+    let (token, device) = pair(&server, &key, None).await;
+    let mut connections = Vec::new();
+    for _ in 0..server.pool.options().get_max_connections() {
+        let mut conn = server.pool.acquire().await.unwrap();
+        sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        connections.push(conn);
     }
+    drop(connections);
+    let window = now / 120_000 * 120_000 - 120_000;
+    let a = heartbeat(&key, 0, 'a', window - 120_000, now);
+    let b = heartbeat(&key, 1, 'b', window, now);
+    let mut gate = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&device)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (first, retry, distinct, ()) = tokio::join!(
+        send_heartbeat(&server, &token, &a),
+        send_heartbeat(&server, &token, &a),
+        send_heartbeat(&server, &token, &b),
+        async {
+            wait_for_locks(&server, "advisory", "ExclusiveLock", 3).await;
+            gate.commit().await.unwrap();
+        },
+    );
+    let response = |reply: Reply| {
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        serde_json::from_str::<HeartbeatResponse>(&reply.body).unwrap()
+    };
+    let (first, retry, distinct) = (response(first), response(retry), response(distinct));
+    assert_eq!(first.server_received_at_ms, retry.server_received_at_ms);
+    assert!(matches!(
+        (first.anchor, retry.anchor),
+        (AnchorStatus::Stored, AnchorStatus::Duplicate)
+            | (AnchorStatus::Duplicate, AnchorStatus::Stored)
+    ));
+    assert_eq!(distinct.anchor, AnchorStatus::Stored);
     let micros: Vec<i64> =
-        sqlx::query_scalar("SELECT server_received_us FROM anchors ORDER BY seq")
+        sqlx::query_scalar("SELECT server_received_us FROM anchors ORDER BY server_received_us")
             .fetch_all(&server.pool)
             .await
             .unwrap();
-    assert!(micros.windows(2).all(|w| w[0] < w[1]), "{micros:?}");
+    let frozen_us = i64::try_from(now * 1_000).unwrap();
+    assert_eq!(micros, [frozen_us, frozen_us + 1]);
 }
 
 #[tokio::test]
@@ -403,17 +619,85 @@ async fn invalid_items_are_rejected_with_codes_and_a_too_old_item_alongside_a_go
     request.work_buckets[0].human_active_sec = 99;
     let old_minute = (now - 50 * 24 * 60 * 60 * 1000) / 60_000 * 60_000;
     request.work_buckets.push(bucket(old_minute, 10));
+    let mut bad_axis = bucket(window, 10);
+    bad_axis.struggle_axes.comfort_delta = 1_001;
+    request.work_buckets.push(bad_axis);
+    let mut bad_struggle = bucket(window, 10);
+    bad_struggle.verified_struggle = 1_001;
+    request.work_buckets.push(bad_struggle);
+    let mut bad_minutes = rollup(window);
+    bad_minutes.minutes_observed = 3;
+    request.activity_rollups.push(bad_minutes);
+    let mut bad_ratio = rollup(window);
+    bad_ratio.injected_ratio_milli = Some(1_001);
+    request.activity_rollups.push(bad_ratio);
+    let mut bad_shares = rollup(window);
+    bad_shares.category_share_milli.ide = 501;
+    bad_shares.category_share_milli.terminal = 500;
+    request.activity_rollups.push(bad_shares);
     let reply = send_heartbeat(&server, &token, &request).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     let response: HeartbeatResponse = serde_json::from_str(&reply.body).unwrap();
     let codes: Vec<&str> = response.rejected.iter().map(|r| r.code.as_str()).collect();
-    assert_eq!(codes, ["human_active_over_minute", "window_too_old"]);
+    assert_eq!(
+        codes,
+        [
+            "human_active_over_minute",
+            "window_too_old",
+            "struggle_out_of_range",
+            "struggle_out_of_range",
+            "minutes_observed_over_window",
+            "injected_ratio_out_of_range",
+            "category_share_out_of_range",
+        ]
+    );
+    assert_eq!(response.accepted.len(), 2);
+}
+
+#[tokio::test]
+async fn invalid_tips_and_project_metadata_receive_client_errors_before_any_writes() {
+    let Some(url) = database_url() else { return };
+    let server = start(&url, Config::default(), None).await;
+    let key = device_key(19);
+    let (token, device) = pair(&server, &key, None).await;
+    let mut request = heartbeat(&key, 0, 'a', recent_window(), now_ms());
+    request.projects[0].project_home_relative_path = Some("project\0path".into());
+    let reply = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(
+        (reply.status, error_code(&reply).as_str()),
+        (422, "invalid_project_metadata")
+    );
+    request.projects[0].project_home_relative_path = None;
+    request.sent_at_ms = u64::MAX;
+    let reply = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(
+        (reply.status, error_code(&reply).as_str()),
+        (422, "value_out_of_range")
+    );
+    request.sent_at_ms = now_ms();
+    sqlx::query("UPDATE device_keys SET public_key = $1 WHERE device_id = $2")
+        .bind(device_key(20).verifying_key().to_hex())
+        .bind(device)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let reply = send_heartbeat(&server, &token, &request).await;
+    assert_eq!(
+        (reply.status, error_code(&reply).as_str()),
+        (403, "key_not_pinned")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM anchors")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]
 async fn partitions_are_created_at_startup_and_on_demand_with_no_default() {
     let Some(url) = database_url() else { return };
-    let server = start(&url, Config::default(), None).await;
+    let now = 1_793_491_200_000; // 2026-11-01 00:00 UTC
+    let server = start(&url, Config::default(), Some(fixed_clock(now))).await;
     let names = |table: &'static str| {
         let pool = server.pool.clone();
         async move {
@@ -429,8 +713,14 @@ async fn partitions_are_created_at_startup_and_on_demand_with_no_default() {
             .unwrap()
         }
     };
-    let months = traction_server::partition::standard_window(now_ms());
-    for table in ["work_buckets", "activity_rollups", "anchors"] {
+    let months = traction_server::partition::standard_window(now);
+    let tables = [
+        "work_buckets",
+        "activity_rollups",
+        "anchors",
+        "timeline_marks",
+    ];
+    for table in tables {
         let found = names(table).await;
         assert_eq!(found.len(), 4, "{table}: {found:?}");
         for month in months {
@@ -446,28 +736,45 @@ async fn partitions_are_created_at_startup_and_on_demand_with_no_default() {
     .unwrap();
     assert_eq!(defaults, 0);
 
-    // A backlog window 35 days back lands in a partition made on demand.
+    // September is inside the backlog allowance and outside the startup window.
     let key = device_key(6);
     let (token, device_id) = pair(&server, &key, None).await;
-    let now = now_ms();
-    let window = (now - 35 * 24 * 60 * 60 * 1000) / 120_000 * 120_000;
-    let before = names("work_buckets").await.len();
-    let reply = send_heartbeat(&server, &token, &heartbeat(&key, 0, 'a', window, now)).await;
+    let window = now - 35 * 24 * 60 * 60 * 1000;
+    for table in tables {
+        assert!(!names(table).await.contains(&format!("{table}_2026_09")));
+    }
+    let request = heartbeat(&key, 0, 'a', window, now);
+    let live_key = device_key(27);
+    let (live_token, _) = pair(&server, &live_key, None).await;
+    let live = heartbeat(&live_key, 0, 'a', now - 120_000, now);
+    let mut gate = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE projects IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (active, (reply, ())) = tokio::join!(send_heartbeat(&server, &live_token, &live), async {
+        wait_for_locks(&server, "relation", "RowExclusiveLock", 1).await;
+        tokio::join!(send_heartbeat(&server, &token, &request), async {
+            // Partition creation waits on devices while the active heartbeat
+            // holds its telemetry locks and finishes the Project upsert.
+            wait_for_locks(&server, "relation", "ShareRowExclusiveLock", 1).await;
+            gate.commit().await.unwrap();
+        })
+    });
+    assert_eq!(active.status, 200, "{}", active.body);
     assert_eq!(reply.status, 200, "{}", reply.body);
     let mut conn = server.pool.acquire().await.unwrap();
     assert_eq!(
         traction_server::store::fetch_buckets(&mut conn, &device_id)
             .await
-            .unwrap()
-            .len(),
-        2
+            .unwrap(),
+        request.work_buckets
     );
-    assert!(names("work_buckets").await.len() >= before);
-    let month = traction_server::partition::Month::of_ms(window);
-    assert!(names("work_buckets").await.contains(&format!(
-        "work_buckets_{:04}_{:02}",
-        month.year, month.month
-    )));
+    for table in tables {
+        let found = names(table).await;
+        assert_eq!(found.len(), 5);
+        assert!(found.contains(&format!("{table}_2026_09")));
+    }
 }
 
 #[tokio::test]
@@ -539,6 +846,123 @@ async fn revoking_a_device_stops_new_anchors_but_keeps_its_keys() {
         .await
         .unwrap();
     assert_eq!(anchors, 1);
+}
+
+#[tokio::test]
+async fn a_queued_heartbeat_rechecks_revocation_and_token_rotation() {
+    let Some(url) = database_url() else { return };
+    let server = start(&url, Config::default(), None).await;
+    let key = device_key(21);
+    let (mut token, device) = pair(&server, &key, None).await;
+    let request = heartbeat(&key, 0, 'a', recent_window(), now_ms());
+
+    for revoke in [false, true] {
+        let mut gate = server.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&device)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let (reply, next_token) = tokio::join!(send_heartbeat(&server, &token, &request), async {
+            wait_for_locks(&server, "advisory", "ExclusiveLock", 1).await;
+            let next = if revoke {
+                let reply = http(
+                    "DELETE",
+                    format!("{}/v1/devices/{device}", server.base),
+                    Some(token.clone()),
+                    vec![],
+                    None,
+                )
+                .await;
+                assert_eq!(reply.status, 204);
+                None
+            } else {
+                let (next, paired_device) = pair(&server, &key, None).await;
+                assert_eq!(paired_device, device);
+                Some(next)
+            };
+            gate.commit().await.unwrap();
+            next
+        });
+        assert_eq!(reply.status, 401, "{}", reply.body);
+        if let Some(next_token) = next_token {
+            token = next_token;
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM anchors")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn account_deletion_cascades_to_telemetry_from_an_in_flight_heartbeat() {
+    let Some(url) = database_url() else { return };
+    let server = start(&url, Config::default(), None).await;
+    let key = device_key(22);
+    let (token, _) = pair(&server, &key, None).await;
+    let window = recent_window();
+    let mut request = heartbeat(&key, 0, 'a', window, now_ms());
+    request.timeline_marks.push(TimelineMark {
+        project_id: PROJECT.into(),
+        minute_start_ms: window,
+        mutations_manual: 1,
+        mutations_harness: 0,
+        turns_started: 0,
+        tool_failures: 0,
+        harnesses: vec![],
+    });
+    let mut gate = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE projects IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+
+    let (heartbeat, (deleted, ())) = tokio::join!(
+        send_heartbeat(&server, &token, &request),
+        async {
+            // The heartbeat has written all telemetry and is about to write Projects.
+            wait_for_locks(&server, "relation", "RowExclusiveLock", 1).await;
+            tokio::join!(
+                http(
+                    "DELETE",
+                    format!("{}/v1/me", server.base),
+                    Some(token.clone()),
+                    vec![],
+                    None
+                ),
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                             AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM users WHERE id = %')",
+                        ).fetch_one(&server.pool).await.unwrap();
+                        if waiting { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("account deletion is waiting for the heartbeat");
+                    gate.commit().await.unwrap();
+                }
+            )
+        }
+    );
+    assert_eq!(heartbeat.status, 200, "{}", heartbeat.body);
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    for table in [
+        "anchors",
+        "work_buckets",
+        "activity_rollups",
+        "timeline_marks",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
 }
 
 #[tokio::test]
@@ -643,6 +1067,67 @@ async fn a_key_paired_to_another_account_is_refused() {
 }
 
 #[tokio::test]
+async fn concurrent_pairing_approvals_pin_one_public_key_to_one_account() {
+    use axum::{Form, Json, extract::State, http::HeaderMap};
+    use std::sync::Arc;
+    use traction_core::sync::PairingStartRequest;
+    use traction_server::pairing;
+
+    let Some(url) = database_url() else { return };
+    let server = start(&url, Config::default(), None).await;
+    let mut config = Config::default();
+    config.auth.dev_sub = "second-account".into();
+    let other = Arc::new(traction_server::build_state(server.pool.clone(), config, None).unwrap());
+    let key = device_key(23).verifying_key().to_hex();
+    let start = |state| {
+        pairing::start(
+            State(state),
+            Json(PairingStartRequest {
+                public_key: key.clone(),
+                previous_key_id: None,
+                device_label: "test".into(),
+                build: None,
+            }),
+        )
+    };
+    let Json(a) = start(Arc::clone(&server.state)).await.unwrap();
+    let Json(b) = start(Arc::clone(&other)).await.unwrap();
+    let approve = |state, code| {
+        let csrf = "f".repeat(64);
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", format!("traction_csrf={csrf}").parse().unwrap());
+        let form = serde_json::from_value(serde_json::json!({"pair": code, "csrf": csrf})).unwrap();
+        pairing::approve(State(state), headers, Form(form))
+    };
+
+    let mut gate = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE device_keys IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (a, b, ()) = tokio::join!(
+        approve(Arc::clone(&server.state), a.pair_code),
+        approve(other, b.pair_code),
+        async {
+            // Both approvals have chosen a device while the public key is unowned.
+            wait_for_locks(&server, "relation", "RowExclusiveLock", 2).await;
+            gate.commit().await.unwrap();
+        },
+    );
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM device_keys), (SELECT count(*) FROM devices),
+                (SELECT count(*) FROM pairings WHERE approved_device_id IS NOT NULL)",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1));
+}
+
+#[tokio::test]
 async fn the_sse_total_goes_up_after_a_heartbeat() {
     let Some(url) = database_url() else { return };
     let server = start(&url, Config::default(), None).await;
@@ -674,6 +1159,52 @@ async fn the_sse_total_goes_up_after_a_heartbeat() {
     assert_eq!(event, "totals");
     // 40 + 30 s of Human Active Time in the two buckets.
     assert!(data.contains(r#""human_active_sec":70"#), "{data}");
+}
+
+#[tokio::test]
+async fn live_totals_are_best_effort_and_duplicates_do_not_publish() {
+    use std::time::Duration;
+
+    let Some(url) = database_url() else { return };
+    let server = start(&url, Config::default(), None).await;
+    let key = device_key(24);
+    let (token, device) = pair(&server, &key, None).await;
+    let user: String = sqlx::query_scalar("SELECT user_id FROM devices WHERE id = $1")
+        .bind(&device)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let mut subscriber = server.state.fanout.subscribe(&user);
+    let window = recent_window();
+    let request = heartbeat(&key, 0, 'a', window, now_ms());
+    assert_eq!(send_heartbeat(&server, &token, &request).await.status, 200);
+    let event = tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, LiveEvent::Totals(_)));
+    assert_eq!(send_heartbeat(&server, &token, &request).await.status, 200);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), subscriber.recv())
+            .await
+            .is_err()
+    );
+
+    // Break the totals read independently of the write transaction.
+    sqlx::query("ALTER TABLE project_aliases RENAME TO unavailable_aliases")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let next = heartbeat(&key, 1, 'b', window + 120_000, now_ms());
+    let reply = send_heartbeat(&server, &token, &next).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let ack: HeartbeatResponse = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(ack.accepted, expected_items(&next));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM work_buckets")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
 }
 
 #[tokio::test]
@@ -745,6 +1276,10 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
         Just(TelemetryTier::IdleOnly),
         Just(TelemetryTier::None)
     ];
+    sqlx::query("INSERT INTO users (id, sub, display_name) VALUES ('u', 'u', 'User')")
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let bucket_strategy = (
         (0u64..40_000).prop_map(|m| m * 60_000),
         (
@@ -856,6 +1391,9 @@ async fn buckets_round_trip_exactly_through_the_typed_columns() {
             let (got_b, got_r) = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let mut conn = server.pool.acquire().await.unwrap();
+                    sqlx::query("INSERT INTO devices (id, user_id, label, token_hash) VALUES ($1, 'u', 'test', $2)")
+                        .bind(&device).bind(hash_secret(&device).as_slice())
+                        .execute(&mut *conn).await.unwrap();
                     traction_server::store::insert_bucket(&mut conn, "u", &device, &bucket)
                         .await
                         .unwrap();

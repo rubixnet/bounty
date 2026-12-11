@@ -5,10 +5,9 @@
 //! version. There is **no ban variant**: Fraud Squad decides, never an engine.
 //!
 //! `TriageInput` holds an opaque per-submission reference, 15-minute
-//! aggregates of the submitted Project's buckets, rollups, Timeline Marks and
-//! commit counts, the verification summary and the anchor flags. It never
-//! holds a user, a path, a username or a Project name (a test asserts this on
-//! the serialized input).
+//! aggregates of the submitted Project's buckets and rollups, the verification
+//! summary and the anchor flags. The serialized input carries no account
+//! identity, paths, usernames or Project names.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -126,6 +125,9 @@ impl TriageColour {
 pub struct Triage {
     pub colour: TriageColour,
     pub reasons: Vec<String>,
+    /// Per-reason severity from Jev, independent of the submission's colour.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub jev_severities: std::collections::BTreeMap<String, traction_core::PinSeverity>,
     pub engine_id: String,
     pub rubric_version: String,
 }
@@ -156,13 +158,6 @@ pub struct Slot {
     pub tier_limited_minutes: u32,
     pub commits_human: u32,
     pub commits_agent: u32,
-    /// Sums of the unsigned Timeline Marks.
-    pub mutations_manual: u32,
-    pub mutations_harness: u32,
-    pub turns_started: u32,
-    pub tool_failures: u32,
-    /// Commit oids the GitHub client stored for the slot.
-    pub commit_oids: u32,
     /// Activity Rollup windows in the slot.
     pub rollup_windows: u32,
     pub switch_rate_milli_sum: u64,
@@ -179,6 +174,9 @@ pub struct MinuteEvidence {
     pub minute_start_ms: u64,
     /// `human_active_sec + agent_compute_sec`.
     pub time_sec: u32,
+    /// Human time after the cross-device merge plus signed agent time, capped at 60.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_sec: Option<u32>,
     /// `file_mutations + commits_human + commits_agent`; `None` where the
     /// row's Ruleset carries no change evidence (`traction-rules/1`), which
     /// means "no evidence", never zero.
@@ -326,6 +324,7 @@ pub async fn decide(engine: &dyn DecisionEngine, input: &TriageInput) -> Triage 
         return Triage {
             colour: TriageColour::Red,
             reasons: vec![reasons::DETERMINISTIC_FAILURE.into(), failure.clone()],
+            jev_severities: Default::default(),
             engine_id: "deterministic".into(),
             rubric_version: "verification/1".into(),
         };
@@ -335,6 +334,7 @@ pub async fn decide(engine: &dyn DecisionEngine, input: &TriageInput) -> Triage 
         Err(_) => Triage {
             colour: TriageColour::Yellow,
             reasons: vec![reasons::ENGINE_ERROR.into()],
+            jev_severities: Default::default(),
             engine_id: engine.engine_id().into(),
             rubric_version: "unknown".into(),
         },
@@ -357,6 +357,7 @@ mod tests {
                 Ok(Triage {
                     colour,
                     reasons: vec![],
+                    jev_severities: Default::default(),
                     engine_id: "always".into(),
                     rubric_version: "t".into(),
                 })
@@ -434,6 +435,7 @@ mod tests {
             minute_evidence: vec![MinuteEvidence {
                 minute_start_ms: 60_000,
                 time_sec: 40,
+                claimed_sec: None,
                 change_count: Some(0),
                 agent_cloud_sec: Some(10),
                 offline_buffered: true,

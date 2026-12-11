@@ -102,14 +102,18 @@ fn seal_chain_framed(
         let start = T0 + i * WINDOW;
         let buckets = buckets_of(start);
         let rollup = rollup(start);
-        let payload = LinkPayload::new(
-            start,
-            RULESET,
-            Some(&rollup),
-            &[ProjectWindowRows::new(PROJECT.into(), buckets.clone(), vec![]).unwrap()],
-            None,
-        )
-        .unwrap();
+        let mut by_project = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for bucket in &buckets {
+            by_project
+                .entry(bucket.project_id.clone())
+                .or_default()
+                .push(bucket.clone());
+        }
+        let rows: Vec<_> = by_project
+            .into_iter()
+            .map(|(id, buckets)| ProjectWindowRows::new(id, buckets, vec![]).unwrap())
+            .collect();
+        let payload = LinkPayload::new(start, RULESET, Some(&rollup), &rows, None).unwrap();
         let in_window: Vec<FrameRecord> = frames
             .iter()
             .filter(|f| f.captured_at_ms / WINDOW * WINDOW == start)
@@ -532,6 +536,7 @@ impl DecisionEngine for Always {
             Ok(Triage {
                 colour,
                 reasons: vec![],
+                jev_severities: Default::default(),
                 engine_id: "always".into(),
                 rubric_version: "t".into(),
             })
@@ -1618,9 +1623,28 @@ async fn a_deterministic_failure_is_one_red_pin_with_its_code_before_any_engine_
 async fn forged_timeline_marks_change_neither_the_pins_nor_the_colour() {
     let Some(url) = database_url() else { return };
     let mut results = Vec::new();
+    let fake = typesafe::start().await;
+    let ledger = tempfile::tempdir().unwrap();
+    let mut jev = Config::parse("").unwrap().jev;
+    jev.enabled = true;
+    jev.base_url = fake.base.clone();
+    jev.spend_ledger_file = ledger
+        .path()
+        .join("spend.json")
+        .to_string_lossy()
+        .into_owned();
+    let engine = Arc::new(
+        traction_server::jev::JevEngine::new(
+            jev,
+            traction_server::config::Heuristic::default(),
+            typesafe::API_KEY.into(),
+            Arc::new(|| T0),
+        )
+        .unwrap(),
+    );
     for (seed, forge) in [(1u8, false), (2u8, true)] {
         // A fresh server each time: a second device of one user would overlap.
-        let rig = rig(&url).await;
+        let rig = rig_with(&url, Some(engine.clone())).await;
         let (key, token, device_id) = rig.paired(seed).await;
         let chain = stretch_chain(key);
         rig.anchor(&token, &chain, 0..40, 30_000, 0).await;
@@ -1654,6 +1678,28 @@ async fn forged_timeline_marks_change_neither_the_pins_nor_the_colour() {
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0].0, "yellow");
+
+    let requests = fake.seen();
+    assert_eq!(requests.len(), 2, "both submissions reached Jev");
+    assert_eq!(requests[0].body, requests[1].body);
+    let state = &requests[0].body["state"];
+    assert!(
+        state["windows"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|window| {
+                window["file_edits_and_commits"].is_number()
+                    && [
+                        "manual_file_edits",
+                        "ai_file_edits",
+                        "ai_turns_started",
+                        "ai_tool_failures",
+                    ]
+                    .iter()
+                    .all(|field| window.get(*field).is_none())
+            })
+    );
 }
 
 #[tokio::test]
@@ -2103,10 +2149,13 @@ async fn a_frame_is_served_only_after_its_hash_is_rechecked() {
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["state"], "frame_unverified");
     assert!(!bytes.windows(4).any(|w| w == b"RIFF"), "no image bytes");
-    // The other Frames of that blob still verify on their own hash.
+    // An intact Frame from the changed archive is also withheld.
     let (status, _, bytes) = review_get_raw(&rig, &path(2), &cookie).await;
-    assert_eq!(status, 200);
-    assert_eq!(bytes, shots[2].webp);
+    assert_eq!(status, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["state"],
+        "frame_unverified"
+    );
 
     // A missing blob is `frame_unverified` too.
     std::fs::remove_file(&stored).unwrap();
@@ -2258,12 +2307,234 @@ async fn the_view_carries_series_strip_and_frames_with_unsigned_labelled() {
     assert_eq!(rows.len(), 8);
     assert!(rows.iter().all(|r| r["human_sec"].as_i64().unwrap() <= 60));
     assert!(rows.iter().all(|r| r["unsigned"]["label"] == "unsigned"));
-    assert!(rows.iter().all(|r| r["frame_id"].is_string()));
     assert!(series["strip"]["telemetry_tier"].is_string());
     let frames = v["frames"].as_array().unwrap();
     assert_eq!(frames.len(), shots.len());
     assert_eq!(frames[1]["badge"], "REDACTED_BY_USER");
     for canary in ["/home/u/demo", "~/demo", "os_username"] {
         assert!(!reply.body.contains(canary), "view leaks {canary}");
+    }
+}
+
+#[tokio::test]
+async fn an_alias_submission_exports_its_original_repo_even_after_relinking() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, device) = rig.paired(1).await;
+    let owner: String = sqlx::query_scalar("SELECT user_id FROM devices WHERE id = $1")
+        .bind(device)
+        .fetch_one(&rig.server.pool)
+        .await
+        .unwrap();
+    let other = format!("dir:{}", "b".repeat(64));
+    sqlx::query("UPDATE linked_repos SET project_id = $2 WHERE user_id = $1")
+        .bind(&owner)
+        .bind(&other)
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO project_aliases VALUES ($1, $2, $3, 1)")
+        .bind(&owner)
+        .bind(PROJECT)
+        .bind(&other)
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    let chain = seal_chain(key, 4, honest_buckets);
+    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+    // A new direct link takes precedence for future submissions.
+    sqlx::query(
+        "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
+                                   installation_id, linked_at_ms, repo_private, checked_at_ms)
+         VALUES ($1, $2, 999, 'other/repo', 4242, 1, FALSE, 1)",
+    )
+    .bind(&owner)
+    .bind(PROJECT)
+    .execute(&rig.server.pool)
+    .await
+    .unwrap();
+    let cookie = reviewer_cookie(&rig).await;
+    let path = format!("/submissions/{id}/export");
+    let reply = review_get(&rig, &path, &cookie).await;
+    assert_eq!(reply.status, 200);
+    let exported: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        exported["repo_url"],
+        "https://github.com/octocat/Hello-World"
+    );
+
+    *rig.fake.state.repo_private.lock().unwrap() = true;
+    let reply = review_get(&rig, &path, &cookie).await;
+    assert_eq!(reply.status, 200);
+    let exported: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(exported["repo_url"], Value::Null);
+}
+
+#[tokio::test]
+async fn timeline_and_claim_use_only_the_verified_device_minutes_after_merge() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (a, a_token, _) = rig.paired(1).await;
+    let (_, _, b_device) = rig.paired(2).await;
+    let chain = seal_chain(a, 1, |start| {
+        let mut b = bucket(start, 60);
+        b.agent_compute_sec = 0;
+        b.idle_autonomous_sec = 0;
+        vec![b]
+    });
+    rig.anchor(&a_token, &chain, 0..1, 30_000, 0).await;
+    let other = format!("dir:{}", "b".repeat(64));
+    sqlx::query(
+        "INSERT INTO work_buckets (user_id, device_id, project_id, minute_start_ms, ruleset_id,
+             human_active_sec, agent_compute_sec, idle_autonomous_sec, permission_wait_ms,
+             commits_human, commits_agent, injected_hid_detected, auto_approver_suspected,
+             telemetry_tier, tier_limited, axis_steering, axis_specificity, axis_friction,
+             axis_comfort_delta, verified_struggle, struggle_credit_sec, late_anchor, offline_buffered)
+         SELECT user_id, $1, $2, minute_start_ms, ruleset_id,
+             human_active_sec, agent_compute_sec, idle_autonomous_sec, permission_wait_ms,
+             commits_human, commits_agent, injected_hid_detected, auto_approver_suspected,
+             telemetry_tier, tier_limited, axis_steering, axis_specificity, axis_friction,
+             axis_comfort_delta, verified_struggle, struggle_credit_sec, late_anchor, offline_buffered
+         FROM work_buckets WHERE project_id = $3",
+    ).bind(&b_device).bind(&other).bind(PROJECT).execute(&rig.server.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO activity_rollups (user_id, device_id, window_start_ms, ruleset_id,
+             minutes_observed, share_ide, share_terminal, share_browser, share_ai_desktop,
+             share_other, switch_rate_milli, mean_cadence_entropy_milli, injected_ratio_milli, telemetry_tier)
+         SELECT user_id, $1, window_start_ms, ruleset_id,
+             minutes_observed, share_ide, share_terminal, share_browser, share_ai_desktop,
+             share_other, switch_rate_milli, mean_cadence_entropy_milli, 990, telemetry_tier
+         FROM activity_rollups",
+    ).bind(&b_device).execute(&rig.server.pool).await.unwrap();
+    let id = submit(&rig, &a_token, &bundle_bytes(&chain, 1, None)).await;
+    let cookie = reviewer_cookie(&rig).await;
+    let report = review_get(&rig, &format!("/submissions/{id}"), &cookie).await;
+    let report: Value = serde_json::from_str(&report.body).unwrap();
+    assert_eq!(report["submitted_sec"], 30);
+
+    // Live rows and alias relationships may change after completion.
+    sqlx::query("UPDATE work_buckets SET human_active_sec = 0, struggle_credit_sec = 0")
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO project_aliases SELECT user_id, $1, $2, 1 FROM devices WHERE id = $3")
+        .bind(&other)
+        .bind(PROJECT)
+        .bind(&b_device)
+        .execute(&rig.server.pool)
+        .await
+        .unwrap();
+    let path = format!(
+        "/submissions/{id}/view?from_ms={}&to_ms={}",
+        T0 - WINDOW,
+        T0 + 2 * WINDOW
+    );
+    let view = review_get(&rig, &path, &cookie).await;
+    assert_eq!(view.status, 200, "{}", view.body);
+    let view: Value = serde_json::from_str(&view.body).unwrap();
+    let minutes = view["series"]["minutes"].as_array().unwrap();
+    assert_eq!(minutes.len(), 1);
+    assert_eq!(minutes[0]["minute_start_ms"], T0);
+    assert_eq!(minutes[0]["human_sec"], 30);
+    assert_eq!(minutes[0]["agent_compute_sec"], 0);
+    assert_eq!(
+        view["series"]["strip"]["hid_injection_ratio_milli"],
+        serde_json::json!(rollup(T0).injected_ratio_milli)
+    );
+}
+
+#[tokio::test]
+async fn the_reviewer_timeline_validates_ranges_and_can_page_past_seven_days() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 1, honest_buckets);
+    rig.anchor(&token, &chain, 0..1, 30_000, 0).await;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 1, None)).await;
+    // Seed a sparse snapshot to isolate the review paging behaviour.
+    let later = T0 + 9 * 24 * 60 * 60_000;
+    sqlx::query(
+        "UPDATE submission_audits SET timeline = jsonb_build_array(timeline->0,
+            jsonb_set(timeline->1, '{minute_start_ms}', to_jsonb($2::bigint))) WHERE bundle_id = $1",
+    ).bind(&id).bind(later as i64).execute(&rig.server.pool).await.unwrap();
+    let cookie = reviewer_cookie(&rig).await;
+    let path = format!("/submissions/{id}/view");
+    let first = review_get(&rig, &path, &cookie).await;
+    let first: Value = serde_json::from_str(&first.body).unwrap();
+    assert_eq!(first["extent"]["to_ms"], later + 60_000);
+    assert_eq!(first["series"]["minutes"].as_array().unwrap().len(), 1);
+    let late = review_get(&rig, &format!("{path}?from_ms={later}"), &cookie).await;
+    let late: Value = serde_json::from_str(&late.body).unwrap();
+    assert_eq!(late["series"]["minutes"][0]["minute_start_ms"], later);
+    for path in [
+        format!("{path}?from_ms={}", u64::MAX),
+        format!("{path}?from_ms=60000&to_ms=0"),
+        "/submissions?offset=9223372036854775807".into(),
+    ] {
+        let reply = review_get(&rig, &path, &cookie).await;
+        assert_eq!(reply.status, 422, "{path}: {}", reply.body);
+    }
+}
+
+#[tokio::test]
+async fn frame_routes_withhold_other_projects_and_shared_windows() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let other = format!("dir:{}", "b".repeat(64));
+    let shots: Vec<Shot> = (0..3)
+        .map(|i| {
+            let captured = T0 + i * WINDOW + 10_000;
+            let webp = varied_webp(i as usize);
+            let salt = vec![i as u8; 16];
+            Shot {
+                record: FrameRecord {
+                    frame_id: frame_id(captured, 0).unwrap(),
+                    frame_hash: frame_hash_hex(&webp, &salt),
+                    captured_at_ms: captured,
+                    trigger: FrameTrigger::ToolFail,
+                    scheduled_at_ms: None,
+                    nonce_id: None,
+                },
+                webp,
+                salt,
+            }
+        })
+        .collect();
+    let records = shots.iter().map(|s| s.record.clone()).collect::<Vec<_>>();
+    let chain = seal_chain_framed(
+        key,
+        3,
+        |start| {
+            let mut other_bucket = bucket(start + 60_000, 20);
+            other_bucket.project_id.clone_from(&other);
+            match (start - T0) / WINDOW {
+                0 => honest_buckets(start),
+                1 => vec![other_bucket],
+                _ => vec![bucket(start, 40), other_bucket],
+            }
+        },
+        &records,
+    );
+    rig.anchor(&token, &chain, 0..3, 30_000, 0).await;
+    let bundle = framed_bundle(&chain, entries(&shots, &[]));
+    assert_eq!(
+        bundle
+            .frames
+            .iter()
+            .filter(|f| f.reason == Some(RedactionReason::OutOfScope))
+            .count(),
+        2
+    );
+    let id = submit(&rig, &token, &archive_of(&bundle, &files(&shots, &[1, 2]))).await;
+    let cookie = reviewer_cookie(&rig).await;
+    let index = review_get(&rig, &format!("/submissions/{id}/frames"), &cookie).await;
+    let index: Value = serde_json::from_str(&index.body).unwrap();
+    assert_eq!(index["frames"].as_array().unwrap().len(), 1);
+    assert_eq!(index["frames"][0]["frame_id"], shots[0].record.frame_id);
+    for shot in &shots[1..] {
+        let path = format!("/submissions/{id}/frames/{}", shot.record.frame_id);
+        assert_eq!(review_get(&rig, &path, &cookie).await.status, 404);
     }
 }

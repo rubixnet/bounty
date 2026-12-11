@@ -335,10 +335,29 @@ async fn a_reviewer_sign_in_through_oidc_hops_back_to_auth_review_and_gets_a_ses
     assert_eq!(entry.status, 302);
     let authorize = entry.location.unwrap();
     assert!(authorize.starts_with(&idp.base), "{authorize}");
-    assert!(entry.set_cookies.is_empty());
+    let binding = entry.set_cookie.unwrap();
+    assert!(binding.contains("HttpOnly; SameSite=Lax; Max-Age=600"));
+    assert!(binding.contains("Path=/auth/callback"));
+    let binding = binding.split(';').next().unwrap().to_owned();
     let back = http("GET", authorize, None, vec![], None).await;
     assert_eq!(back.status, 302);
-    let callback = http("GET", back.location.unwrap(), None, vec![], None).await;
+    let location = back.location.unwrap();
+    let refused = http("GET", location.clone(), None, vec![], None).await;
+    assert_eq!(refused.status, 400);
+    let mismatched = http(
+        "GET",
+        location.clone(),
+        None,
+        vec![(
+            "cookie",
+            format!("{}={}", binding.split_once('=').unwrap().0, "0".repeat(64),),
+        )],
+        None,
+    )
+    .await;
+    assert_eq!(mismatched.status, 400);
+    assert_eq!(*idp.state.token_requests.lock().unwrap(), 0);
+    let callback = http("GET", location, None, vec![("cookie", binding)], None).await;
     assert_eq!(callback.status, 302, "{}", callback.body);
     // The callback returns to the reviewer entry point, not to Pairing.
     assert_eq!(callback.location.as_deref(), Some("/auth/review"));
@@ -352,7 +371,12 @@ async fn a_reviewer_sign_in_through_oidc_hops_back_to_auth_review_and_gets_a_ses
     assert!(provider_session.starts_with("traction_session="));
 
     // With the provider session the entry point issues the review session.
-    let signed_in = get(&server, "/auth/review", vec![("cookie", provider_session)]).await;
+    let signed_in = get(
+        &server,
+        "/auth/review",
+        vec![("cookie", provider_session.clone())],
+    )
+    .await;
     assert_eq!(signed_in.status, 302, "{}", signed_in.body);
     let session = cookie_for(&signed_in, "traction_review", "/v1/review").expect("session cookie");
     let me = get(
@@ -363,4 +387,20 @@ async fn a_reviewer_sign_in_through_oidc_hops_back_to_auth_review_and_gets_a_ses
     .await;
     assert_eq!(me.status, 200, "{}", me.body);
     assert!(me.body.contains("reviewer"));
+    let browser = Browser {
+        session: value_of(&session),
+        csrf: value_of(&cookie_for(&signed_in, "traction_review_csrf", "/v1/review").unwrap()),
+    };
+    let done = logout(
+        &server,
+        &browser,
+        vec![("x-csrf-token", browser.csrf.clone())],
+    )
+    .await;
+    assert_eq!(done.status, 204);
+    let provider = cookie_for(&done, "traction_session", "/auth").unwrap();
+    assert!(provider.contains("Max-Age=0"));
+    let retried = get(&server, "/auth/review", vec![("cookie", provider_session)]).await;
+    assert!(retried.location.as_ref().unwrap().starts_with(&idp.base));
+    assert!(cookie_for(&retried, "traction_review", "/v1/review").is_none());
 }

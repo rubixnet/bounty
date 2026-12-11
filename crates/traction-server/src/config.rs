@@ -141,8 +141,21 @@ impl Default for AnchorPolicy {
 }
 
 impl AnchorPolicy {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
     pub fn max_backlog_age_ms(&self) -> u64 {
-        self.max_backlog_age_days * 24 * 60 * 60 * 1000
+        self.max_backlog_age_days.saturating_mul(Self::DAY_MS)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        self.max_backlog_age_days
+            .checked_mul(Self::DAY_MS)
+            .ok_or_else(|| {
+                ConfigError::Parse(
+                    "anchor_policy.max_backlog_age_days exceeds the millisecond range".into(),
+                )
+            })?;
+        Ok(())
     }
 }
 
@@ -792,6 +805,7 @@ impl Config {
         let config: Self = table
             .try_into()
             .map_err(|e: toml::de::Error| ConfigError::Parse(e.message().to_owned()))?;
+        config.anchor_policy.validate()?;
         config.heuristic.validate().map_err(ConfigError::Parse)?;
         Ok(config)
     }
@@ -851,6 +865,20 @@ mod tests {
         assert_eq!(config.anchor_policy.max_future_skew_ms, 120_000);
         assert_eq!(config.anchor_policy.max_backlog_age_days, 45);
         assert_eq!(config.auth.provider, "dev");
+    }
+
+    #[test]
+    fn anchor_backlog_days_must_fit_in_milliseconds() {
+        let parse =
+            |days| Config::parse(&format!("[anchor_policy]\nmax_backlog_age_days = {days}"));
+        let max = u64::MAX / AnchorPolicy::DAY_MS;
+        let config = parse(max).unwrap();
+        assert_eq!(
+            config.anchor_policy.max_backlog_age_ms(),
+            max * AnchorPolicy::DAY_MS
+        );
+        assert!(matches!(parse(max + 1), Err(ConfigError::Parse(message))
+            if message.contains("anchor_policy.max_backlog_age_days")));
     }
 
     /// The body of the first fenced ```` ```toml ```` block in a Markdown

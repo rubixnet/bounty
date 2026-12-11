@@ -30,7 +30,10 @@ fn data_folder_bytes(dir: &std::path::Path) -> Vec<u8> {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
-            bytes.extend(std::fs::read(&path).unwrap_or_default());
+            bytes.extend(
+                std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display())),
+            );
         }
     }
     bytes
@@ -87,6 +90,21 @@ fn canary_text_never_reaches_the_derived_tables() {
     poll_until(Duration::from_secs(10), "a presence minute", || {
         (count(&live, "presence_minute") > 0).then_some(())
     });
+    let wal = std::fs::read(
+        daemon
+            .data_dir()
+            .join(format!("{}-wal", traction_daemon::DB_FILE)),
+    )
+    .expect("the live database WAL must be readable after the canaries commit");
+    assert!(wal.len() > 32, "the live WAL must contain frames");
+    let live_bytes = data_folder_bytes(daemon.data_dir());
+    for canary in [PROMPT, FILE_STEM, FILE_BODY, COMMIT_MSG] {
+        assert!(!has(&wal, canary), "{canary} reached the live WAL");
+        assert!(
+            !has(&live_bytes, canary),
+            "{canary} reached the live data folder"
+        );
+    }
     drop(live);
     daemon.shutdown();
 

@@ -14,7 +14,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use sqlx::{Acquire, PgConnection};
+use sqlx::{Connection, PgConnection};
 use traction_core::sync::{
     AnchorStatus, HeartbeatRequest, HeartbeatResponse, ItemKind, ItemRef, ProjectMeta,
     RejectedItem, SyncMode, TimelineMark, codes, validate_project_id, validate_rollup,
@@ -22,7 +22,7 @@ use traction_core::sync::{
 };
 use traction_core::{ActivityRollup, MINUTE_MS, TRACTION_RULES_1, VerifyingKeyHex, WorkBucket};
 
-use crate::app::{AppState, authenticate};
+use crate::app::{AppState, authenticate_hash, device_token_hash};
 use crate::config::AnchorPolicy;
 use crate::error::ApiError;
 use crate::fanout::LiveEvent;
@@ -303,7 +303,8 @@ pub async fn post_anchors(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let device = authenticate(&state, &headers).await?;
+    let token_hash = device_token_hash(&headers)?;
+    let device = authenticate_hash(&state, &token_hash).await?;
     let now_us = (state.clock)();
     if let Err(retry_after) = state.limiter.check(&device.id, now_us / 1000) {
         return Err(ApiError::too_many(retry_after));
@@ -315,6 +316,9 @@ pub async fn post_anchors(
     check_tip(request.tip.window_start_ms, now_ms, policy)
         .map_err(|e| ApiError::unprocessable(e.code()))?;
 
+    if request.tip.key_id.as_str().contains('\0') {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, codes::KEY_NOT_PINNED));
+    }
     let pinned: Option<String> = sqlx::query_scalar(
         "SELECT public_key FROM device_keys WHERE device_id = $1 AND key_id = $2",
     )
@@ -322,7 +326,10 @@ pub async fn post_anchors(
     .bind(request.tip.key_id.as_str())
     .fetch_optional(&state.pool)
     .await?;
-    if !pinned.is_some_and(|key| VerifyingKeyHex::parse(&key).is_ok()) {
+    if !pinned
+        .and_then(|key| VerifyingKeyHex::parse(&key).ok())
+        .is_some_and(|key| key.key_id() == request.tip.key_id)
+    {
         return Err(ApiError::new(StatusCode::FORBIDDEN, codes::KEY_NOT_PINNED));
     }
     if !(request.tip.entry_hash.len() == 64
@@ -336,7 +343,33 @@ pub async fn post_anchors(
     }
     let seq = i64::try_from(request.tip.seq)
         .map_err(|_| ApiError::unprocessable("value_out_of_range"))?;
-    let tip_window = i64::try_from(request.tip.window_start_ms).unwrap_or(i64::MAX);
+    let tip_window = i64::try_from(request.tip.window_start_ms)
+        .map_err(|_| ApiError::unprocessable("value_out_of_range"))?;
+    let sent_at_ms = i64::try_from(request.sent_at_ms)
+        .map_err(|_| ApiError::unprocessable("value_out_of_range"))?;
+
+    let mut projects = Vec::new();
+    for meta in &request.projects {
+        if [
+            meta.project_id.as_str(),
+            &meta.project_name,
+            &meta.project_root_path,
+            meta.project_home_relative_path
+                .as_deref()
+                .unwrap_or_default(),
+            &meta.os_username,
+        ]
+        .iter()
+        .any(|field| field.contains('\0'))
+        {
+            return Err(ApiError::unprocessable("invalid_project_metadata"));
+        }
+        if validate_project_id(&meta.project_id).is_ok() {
+            projects.push(meta);
+        }
+    }
+    // Different devices on one account can write the same Projects.
+    projects.sort_by(|a, b| a.project_id.cmp(&b.project_id));
 
     let classified = classify(&request, now_ms, policy);
     ensure_partitions(&state, &months_needed(&classified, now_ms)).await?;
@@ -345,15 +378,44 @@ pub async fn post_anchors(
     let mut conn = state.pool.acquire().await?;
     let pool_acquire = acquire_started.map(|started| started.elapsed());
     let transaction_started = state.config.server.benchmark_timing.then(Instant::now);
-    let mut tx = conn.begin().await?;
+    // The snapshot after waiting on the advisory lock must see its previous holder's writes.
+    let mut tx = conn
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     // One heartbeat at a time per device: makes the (device, key_id, seq)
     // check-then-insert atomic and `server_received_at` monotonic.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(&device.id)
         .execute(&mut *tx)
         .await?;
-    let existing: Option<(String, i64)> = sqlx::query_as(
-        "SELECT entry_hash, server_received_us FROM anchors
+    // Account deletion takes the user row before cascading to devices, and
+    // Project upserts below need this same user's foreign-key lock.
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(&device.user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    sqlx::query(
+        "SELECT id FROM devices WHERE id = $1 AND user_id = $2
+                 AND token_hash = $3 AND revoked_at IS NULL FOR UPDATE",
+    )
+    .bind(&device.id)
+    .bind(&device.user_id)
+    .bind(token_hash.as_slice())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::unauthorized)?;
+    // Take the write lock on devices before reading anchors, matching partition DDL.
+    let skew = skew_ms(now_ms, request.sent_at_ms);
+    sqlx::query("UPDATE devices SET skew_ms = $1, clock_skew = $2 WHERE id = $3")
+        .bind(skew)
+        .bind(clock_skew_flagged(skew, policy))
+        .bind(&device.id)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing: Option<(String, i64, i64)> = sqlx::query_as(
+        "SELECT entry_hash, window_start_ms, server_received_us FROM anchors
          WHERE device_id = $1 AND key_id = $2 AND seq = $3",
     )
     .bind(&device.id)
@@ -362,10 +424,10 @@ pub async fn post_anchors(
     .fetch_optional(&mut *tx)
     .await?;
     let (status, received_us) = match existing {
-        Some((hash, _)) if hash != request.tip.entry_hash => {
+        Some((hash, window, _)) if hash != request.tip.entry_hash || window != tip_window => {
             return Err(ApiError::new(StatusCode::CONFLICT, codes::ANCHOR_CONFLICT));
         }
-        Some((_, us)) => (AnchorStatus::Duplicate, u64::try_from(us).unwrap_or(0)),
+        Some((_, _, us)) => (AnchorStatus::Duplicate, u64::try_from(us).unwrap_or(0)),
         None => {
             let last: Option<i64> = sqlx::query_scalar(
                 "SELECT max(server_received_us) FROM anchors WHERE device_id = $1",
@@ -398,7 +460,7 @@ pub async fn post_anchors(
                 traction_core::sync::SyncMode::Realtime => "realtime",
                 traction_core::sync::SyncMode::OfflineBuffered => "offline_buffered",
             })
-            .bind(i64::try_from(request.sent_at_ms).unwrap_or(i64::MAX))
+            .bind(sent_at_ms)
             .bind(i64::try_from(received_us).unwrap_or(i64::MAX))
             .bind(skew_ms(received_us / 1000, request.sent_at_ms))
             .bind(tip_late)
@@ -408,9 +470,6 @@ pub async fn post_anchors(
         }
     };
 
-    // The device is flagged `clock_skew` while its newest heartbeat's skew is
-    // beyond MAX_CLOCK_SKEW (against the server's own receive time).
-    let skew = skew_ms(received_us / 1000, request.sent_at_ms);
     if let Some(statement) = &request.build {
         let keys = state.config.provenance.keys().map_err(|_| {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_misconfigured")
@@ -418,12 +477,6 @@ pub async fn post_anchors(
         let info = crate::provenance::classify(Some(statement), &keys);
         crate::provenance::record_device_build(&mut tx, &device.id, &info).await?;
     }
-    sqlx::query("UPDATE devices SET skew_ms = $1, clock_skew = $2 WHERE id = $3")
-        .bind(skew)
-        .bind(clock_skew_flagged(skew, policy))
-        .bind(&device.id)
-        .execute(&mut *tx)
-        .await?;
 
     let timed_buckets: Vec<_> = classified
         .buckets
@@ -432,13 +485,13 @@ pub async fn post_anchors(
             let timing = timing_for(
                 request.sync_mode,
                 bucket.minute_start_ms + MINUTE_MS,
-                received_us / 1000,
+                now_ms,
                 policy,
             );
             (bucket, timing)
         })
         .collect();
-    store::insert_buckets(&mut tx, &device.user_id, &device.id, &timed_buckets)
+    let new_buckets = store::insert_buckets(&mut tx, &device.user_id, &device.id, &timed_buckets)
         .await
         .map_err(store_error)?;
     store::insert_rollups(&mut tx, &device.user_id, &device.id, &classified.rollups)
@@ -447,15 +500,13 @@ pub async fn post_anchors(
     store::insert_marks(&mut tx, &device.user_id, &device.id, &classified.marks)
         .await
         .map_err(store_error)?;
-    for meta in &request.projects {
-        if validate_project_id(&meta.project_id).is_ok() {
-            upsert_project(&mut tx, &device.user_id, meta, now_ms).await?;
-        }
+    for meta in projects {
+        upsert_project(&mut tx, &device.user_id, meta, now_ms).await?;
     }
     let capture_nonce = crate::capture_nonce::current_or_issue(
         &mut tx,
         &device.id,
-        received_us / 1000,
+        now_ms,
         policy.capture_nonce_rotation_ms,
     )
     .await?;
@@ -463,12 +514,16 @@ pub async fn post_anchors(
     let transaction = transaction_started.map(|started| started.elapsed());
     drop(conn);
 
-    // The totals re-read the user's month: only worth it for an open stream.
-    if !classified.buckets.is_empty() && state.fanout.has_subscribers(&device.user_id) {
-        let totals = user_totals(&state, &device.user_id).await?;
-        state
-            .fanout
-            .publish(&device.user_id, LiveEvent::Totals(totals));
+    // Recompute totals only when a subscriber can see a new bucket.
+    if new_buckets > 0 && state.fanout.has_subscribers(&device.user_id) {
+        tokio::spawn(async move {
+            match user_totals(&state, &device.user_id).await {
+                Ok(totals) => state
+                    .fanout
+                    .publish(&device.user_id, LiveEvent::Totals(totals)),
+                Err(error) => eprintln!("traction-server: live totals refresh failed: {error}"),
+            }
+        });
     }
     let mut response = Json(HeartbeatResponse {
         anchor: status,

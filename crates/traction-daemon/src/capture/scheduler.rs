@@ -124,7 +124,7 @@ impl CaptureThread {
     }
 }
 
-pub fn spawn(
+pub(crate) fn spawn(
     data_dir: &Path,
     writer: WriterSender,
     in_flight: InFlight,
@@ -174,7 +174,7 @@ pub fn spawn(
                 // A Device Pause takes no screenshot at all, and what happened
                 // during it (a trigger, an active Project) is forgotten, so
                 // nothing is grabbed on Resume for the paused time.
-                let device_epoch = device_pause.capture_epoch(now_ms_i64());
+                let device_epoch = device_pause.tracking_epoch(now_ms_i64());
                 let session_epoch = sessions.epoch();
                 let epochs = device_epoch.zip(session_epoch);
                 let paused = epochs.is_none();
@@ -219,22 +219,37 @@ pub fn spawn(
                         session_epoch,
                     };
                     in_flight.set(Some(window_of(now_ms())));
-                    if let Some((stage, written)) = capture_once(
-                        &program,
-                        &data_dir,
-                        settings.child_timeout,
-                        &attempt,
-                        prev_dhash,
-                        proof.webp_quality,
-                        || permit.current() && grab::permission_granted(),
-                    ) && let Some(pending) = permit.accept(|| {
-                        grab::permission_granted()
-                            .then(|| {
-                                queue_frame(&data_dir, stage.path(), &writer, &written, &attempt)
+                    let pending = {
+                        // Pause waits until the child has been reaped and
+                        // its staging directory removed. Writer commits
+                        // happen outside this barrier.
+                        let _capture = device_pause.capture_guard();
+                        capture_once(
+                            &program,
+                            &data_dir,
+                            settings.child_timeout,
+                            &attempt,
+                            prev_dhash,
+                            proof.webp_quality,
+                            || permit.current() && grab::permission_granted(),
+                        )
+                        .and_then(|(stage, written)| {
+                            permit.accept(|| {
+                                grab::permission_granted()
+                                    .then(|| {
+                                        queue_frame(
+                                            &data_dir,
+                                            stage.path(),
+                                            &writer,
+                                            &written,
+                                            &attempt,
+                                        )
+                                    })
+                                    .flatten()
                             })
-                            .flatten()
-                    }) && let Some(hash) = pending.recorded_hash()
-                    {
+                        })
+                    };
+                    if let Some(hash) = pending.and_then(PendingFrame::recorded_hash) {
                         prev_dhash = Some(hash);
                     }
                     in_flight.set(None);
@@ -297,7 +312,7 @@ struct CapturePermit<'a> {
 impl CapturePermit<'_> {
     fn current(&self) -> bool {
         VisualProof::load(self.data_dir) == self.proof
-            && self.device.capture_epoch(now_ms_i64()) == Some(self.device_epoch)
+            && self.device.tracking_epoch(now_ms_i64()) == Some(self.device_epoch)
             && self.sessions.epoch() == Some(self.session_epoch)
     }
 
@@ -307,7 +322,7 @@ impl CapturePermit<'_> {
             return None;
         }
         self.device
-            .with_capture_epoch(self.device_epoch, now_ms_i64(), || {
+            .with_tracking_epoch(self.device_epoch, now_ms_i64(), || {
                 self.sessions.with_epoch(self.session_epoch, queue)
             })??
     }
@@ -488,7 +503,7 @@ mod tests {
                 data_dir: dir.path(),
                 proof: VisualProof::load(dir.path()),
                 device: &handle,
-                device_epoch: handle.capture_epoch(now_ms_i64()).unwrap(),
+                device_epoch: handle.tracking_epoch(now_ms_i64()).unwrap(),
                 sessions: &session_gate,
                 session_epoch: session_gate.epoch().unwrap(),
             };

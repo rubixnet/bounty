@@ -9,11 +9,11 @@
 //! [`DevicePauseHandle`], the cheap shared read handle used by the Router's
 //! own checks, the presence loop and the capture scheduler.
 //!
-//! One rule everywhere: [`DevicePauseHandle::is_paused_at`] compares the
+//! For historical replay, [`DevicePauseHandle::is_paused_at`] compares the
 //! event's (or minute's) own timestamp with the spans, like Session Pause,
 //! so an event stamped before the pause but routed after it is kept and one
-//! stamped inside a span is dropped even when it is read long after Resume
-//! (a tailer line) or after a restart.
+//! stamped inside a span is dropped even when read after Resume or after a
+//! restart. Live acquisition also checks the active pause.
 //!
 //! A span runs from `from_ms` to its effective end: the earlier of the
 //! planned end (`until_ms`, `None` = until Resume) and an early Resume
@@ -22,7 +22,7 @@
 //! row is open (no `resumed_ms`); once its planned end has passed it is
 //! closed in the table by the next Pause or Resume.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 /// One `device_pause` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,14 @@ impl DevicePauseStatus {
 
 /// The shared read side: every span, in start order.
 #[derive(Debug, Clone, Default)]
-pub struct DevicePauseHandle(Arc<RwLock<Vec<DevicePauseRow>>>);
+pub struct DevicePauseHandle(Arc<Shared>);
+
+#[derive(Debug, Default)]
+struct Shared {
+    rows: RwLock<Vec<DevicePauseRow>>,
+    capture: Mutex<()>,
+    upload: Mutex<()>,
+}
 
 impl DevicePauseHandle {
     /// Whether a span covered timestamp `ts_ms`.
@@ -83,13 +90,18 @@ impl DevicePauseHandle {
         self.rows().iter().rev().any(|row| row.covers(ts_ms))
     }
 
-    /// A new span invalidates in-flight capture even after a quick Resume.
-    pub(crate) fn capture_epoch(&self, now: i64) -> Option<usize> {
+    /// Checks the active pause independently of the live sample's timestamp.
+    pub(crate) fn is_active(&self, now: i64) -> bool {
+        self.rows().last().is_some_and(|r| r.active_at(now))
+    }
+
+    /// A new span invalidates in-flight work even after a quick Resume.
+    pub(crate) fn tracking_epoch(&self, now: i64) -> Option<usize> {
         let rows = self.rows();
         (!rows.last().is_some_and(|r| r.active_at(now))).then_some(rows.len())
     }
 
-    pub(crate) fn with_capture_epoch<T>(
+    pub(crate) fn with_tracking_epoch<T>(
         &self,
         epoch: usize,
         now: i64,
@@ -97,6 +109,21 @@ impl DevicePauseHandle {
     ) -> Option<T> {
         let rows = self.rows();
         (rows.len() == epoch && !rows.last().is_some_and(|r| r.active_at(now))).then(accept)
+    }
+
+    pub(crate) fn capture_guard(&self) -> MutexGuard<'_, ()> {
+        self.0.capture.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn upload_guard(&self) -> MutexGuard<'_, ()> {
+        self.0.upload.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Called after publishing Pause, so workers entering after this
+    /// barrier can only see the paused generation.
+    pub(crate) fn await_quiescence(&self) {
+        drop(self.capture_guard());
+        drop(self.upload_guard());
     }
 
     /// Whether any span overlaps `[start_ms, end_ms)`: a Presence Minute
@@ -114,11 +141,11 @@ impl DevicePauseHandle {
     fn rows(&self) -> std::sync::RwLockReadGuard<'_, Vec<DevicePauseRow>> {
         // A poisoned lock still holds a consistent vector (it is replaced
         // whole): keep reading, so a panic elsewhere never un-pauses.
-        self.0.read().unwrap_or_else(|e| e.into_inner())
+        self.0.rows.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn publish(&self, rows: &[DevicePauseRow]) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = rows.to_vec();
+        *self.0.rows.write().unwrap_or_else(|e| e.into_inner()) = rows.to_vec();
     }
 }
 
@@ -260,6 +287,16 @@ mod tests {
         let applied = pause.resume(200);
         assert!(!applied.status.paused && !applied.entered);
         assert!(paused(&pause, 199) && !paused(&pause, 200));
+    }
+
+    #[test]
+    fn a_regressed_clock_keeps_live_work_paused() {
+        let mut pause = DevicePause::new(Vec::new());
+        let handle = pause.handle();
+        pause.pause(100, None);
+        assert!(handle.is_active(80));
+        assert_eq!(handle.tracking_epoch(80), None);
+        assert!(!handle.is_paused_at(80));
     }
 
     #[test]

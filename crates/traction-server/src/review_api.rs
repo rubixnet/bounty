@@ -5,18 +5,17 @@
 //! - `GET /submissions[?colour=&unreviewed=]`: one row per submitted bundle.
 //! - `GET /submissions/{id}`: the audit report (Triage colour, reasons,
 //!   ranked Anomaly Pins, flags).
-//! - `GET /submissions/{id}/timeline[?from_ms=&to_ms=]`: the existing
-//!   per-minute timeline shape (marks labelled `unsigned`), defaulting to
-//!   the submission's span.
+//! - `GET /submissions/{id}/timeline[?from_ms=&to_ms=]`: a bounded page of
+//!   the submission timeline and its full extent, with marks labelled `unsigned`.
 //! - `GET /submissions/{id}/frames`: the Frame index stored at `complete`.
 //! - `GET /submissions/{id}/frames/{frame_id}`: one Frame. The stored blob is
-//!   re-opened in memory and the Frame hash rechecked against the index
-//!   before a single pixel is served; a tampered or missing blob is `409`
+//!   checked against the accepted archive digest. The Frame hash and decode
+//!   are checked before any pixels are served; a tampered or missing blob is `409`
 //!   `frame_unverified` and never the image. Redacted and Expired Frames are
 //!   badges.
 //!
-//! Nothing here returns raw content: no paths, usernames, device ids, Frame
-//! text or notes (Frames carry pixels only, and only after verification).
+//! Evidence carries no paths, usernames, device IDs or raw text. The reviewer
+//! Verdict log can include a reviewer note.
 
 use std::sync::Arc;
 
@@ -30,6 +29,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 use traction_core::{ArchiveLimits, frame_hash_hex, open_bundle};
 
 use crate::app::AppState;
@@ -38,34 +39,46 @@ use crate::error::ApiError;
 use crate::export::{
     ExportRecord, JsonAuditExporter, ProjectDbExporter, StoredTriage, StoredVerdict, build_record,
 };
-use crate::flamegraph::{FrameStamp, build_series, ranked_pins, review_page};
+use crate::flamegraph::{build_series, ranked_pins, review_page};
+use crate::github_api::SubmissionRepo;
 use crate::review::{asset_response, session_viewer, write_viewer};
 use crate::verdict::{VerdictKind, VerdictRequest, VerdictState, state_of, validate};
-use crate::views::{MAX_TIMELINE_SPAN_MS, timeline_json};
+use crate::views::MAX_TIMELINE_SPAN_MS;
+
+const MINUTE_MS: u64 = 60_000;
+/// Largest timestamp representable by the browser timeline.
+pub(crate) const MAX_REVIEW_TIMESTAMP_MS: u64 = 8_640_000_000_000_000;
 
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found")
 }
 
-/// Seconds a submission claims: per Project minute, Human Active plus Agent
-/// Compute capped at the 60 s of the minute (the two clocks run in parallel,
-/// so their sum may exceed wall-clock time; 1 wall-clock hour never yields
-/// more than 1 hour). A slot with no minute evidence falls back to the same
-/// cap over its `minutes`. Ticket 11's `approved_sec` is bounded by this.
+/// Seconds claimed after the cross-device merge and per-minute wall-clock cap.
 pub(crate) fn submitted_sec(input: &TriageInput) -> u64 {
     input
         .slots
         .iter()
-        .map(|s| {
-            if s.minute_evidence.is_empty() {
-                let sum = u64::from(s.human_active_sec) + u64::from(s.agent_compute_sec);
-                sum.min(u64::from(s.minutes) * 60)
-            } else {
-                s.minute_evidence
-                    .iter()
-                    .map(|m| u64::from(m.time_sec).min(60))
-                    .sum()
+        .map(|slot| {
+            if slot.minute_evidence.is_empty() {
+                return u64::from(slot.human_active_sec.max(slot.agent_compute_sec))
+                    .min(u64::from(slot.minutes) * 60);
             }
+            if slot.minute_evidence.iter().all(|m| m.claimed_sec.is_some()) {
+                return slot
+                    .minute_evidence
+                    .iter()
+                    .filter_map(|m| m.claimed_sec)
+                    .map(|seconds| u64::from(seconds.min(60)))
+                    .sum();
+            }
+            // Older audits did not preserve the per-minute merge. Each clock's
+            // slot total fits inside their union, whose exact size is unavailable.
+            let raw_cap: u64 = slot
+                .minute_evidence
+                .iter()
+                .map(|m| u64::from(m.time_sec.min(60)))
+                .sum();
+            raw_cap.min(u64::from(slot.human_active_sec.max(slot.agent_compute_sec)))
         })
         .sum()
 }
@@ -117,6 +130,9 @@ pub async fn list(
     }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let offset = query.offset.unwrap_or(0).max(0);
+    let following = offset
+        .checked_add(limit)
+        .ok_or_else(|| ApiError::unprocessable("bad_offset"))?;
     let rows: Vec<ListRow> = sqlx::query_as(
         "SELECT b.id AS bundle_id, b.project_id, b.completed_at_ms, t.colour, t.reasons,
                 t.engine_id, t.failure, t.input, a.pins,
@@ -133,14 +149,14 @@ pub async fn list(
          LIMIT $2 OFFSET $3",
     )
     .bind(&query.colour)
-    .bind(limit)
+    .bind(limit + 1)
     .bind(offset)
     .bind(query.unreviewed == Some(true))
     .fetch_all(&state.pool)
     .await?;
-    let page_len = rows.len() as i64;
+    let has_more = rows.len() as i64 > limit;
     let mut submissions = Vec::new();
-    for row in rows {
+    for row in rows.into_iter().take(limit as usize) {
         let verdict_state = state_of_kind(row.latest_verdict.as_deref());
         let input = input_of(row.input)?;
         submissions.push(json!({
@@ -157,7 +173,7 @@ pub async fn list(
             "verdict_state": verdict_state.as_str(),
         }));
     }
-    let next_offset = (page_len == limit).then_some(offset + limit);
+    let next_offset = has_more.then_some(following);
     Ok(Json(
         json!({ "submissions": submissions, "limit": limit, "offset": offset, "next_offset": next_offset }),
     ))
@@ -176,19 +192,27 @@ struct Submission {
     pins: Value,
     flags: Value,
     completed_at_ms: Option<i64>,
+    repo_identity: Option<sqlx::types::Json<SubmissionRepo>>,
 }
 
 async fn submission(state: &AppState, bundle_id: &str) -> Result<Submission, ApiError> {
+    submission_from(&state.pool, bundle_id).await
+}
+
+async fn submission_from<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    bundle_id: &str,
+) -> Result<Submission, ApiError> {
     let row: Option<Submission> = sqlx::query_as(
         "SELECT b.user_id, b.project_id, t.colour, t.reasons, t.engine_id, t.rubric_version,
-                t.failure, t.input, a.pins, a.flags, b.completed_at_ms
+                t.failure, t.input, a.pins, a.flags, b.completed_at_ms, b.repo_identity
          FROM bundles b
          JOIN triage_decisions t ON t.bundle_id = b.id
          JOIN submission_audits a ON a.bundle_id = b.id
          WHERE b.id = $1 AND b.status = 'submitted'",
     )
     .bind(bundle_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(executor)
     .await?;
     row.ok_or_else(not_found)
 }
@@ -340,24 +364,23 @@ pub async fn append_verdict(
 
 /// The export record of a submission: its stored Triage decision, latest
 /// Verdict (without the reviewer note) and public repo URL.
-async fn export_record(state: &AppState, bundle_id: &str) -> Result<ExportRecord, ApiError> {
-    let s = submission(state, bundle_id).await?;
+async fn export_record(
+    state: &AppState,
+    conn: &mut PgConnection,
+    bundle_id: &str,
+) -> Result<ExportRecord, ApiError> {
+    let s = submission_from(&mut *conn, bundle_id).await?;
     let latest: Option<(String, Vec<String>, Option<i64>, i64)> = sqlx::query_as(
         "SELECT kind, reasons, approved_sec, created_at_ms FROM verdicts
          WHERE bundle_id = $1 ORDER BY id DESC LIMIT 1",
     )
     .bind(bundle_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(conn)
     .await?;
-    // The repo URL is exported only while the Linked Repo is public.
-    let repo: Option<(String,)> = sqlx::query_as(
-        "SELECT full_name FROM linked_repos
-         WHERE user_id = $1 AND project_id = $2 AND NOT repo_private",
-    )
-    .bind(&s.user_id)
-    .bind(&s.project_id)
-    .fetch_optional(&state.pool)
-    .await?;
+    let repo_url = match s.repo_identity {
+        Some(repo) => repo.public_url(state).await,
+        None => None,
+    };
     let input = input_of(s.input)?;
     Ok(build_record(
         bundle_id,
@@ -376,7 +399,7 @@ async fn export_record(state: &AppState, bundle_id: &str) -> Result<ExportRecord
                 approved_sec: *approved,
                 created_at_ms: *at,
             }),
-        repo.map(|(name,)| format!("https://github.com/{name}")),
+        repo_url,
     ))
 }
 
@@ -389,16 +412,33 @@ async fn run_exports(state: &AppState, bundle_id: &str) {
     if json.is_none() && airtable.is_none() {
         return;
     }
-    let record = match export_record(state, bundle_id).await {
-        Ok(record) => record,
-        Err(error) => {
-            eprintln!("traction-server: export record failed: {}", error.code);
-            return;
-        }
-    };
+    if let Err(error) = export_latest(state, bundle_id, json.as_ref(), airtable).await {
+        eprintln!("traction-server: export record failed: {}", error.code);
+    }
+}
+
+async fn export_latest(
+    state: &AppState,
+    bundle_id: &str,
+    json: Option<&JsonAuditExporter>,
+    airtable: Option<&crate::export::UnifiedProjectsDbExporter>,
+) -> Result<(), ApiError> {
+    // This lock covers both the latest-Verdict read and publication across
+    // server processes. Commit the append before taking it so the read sees
+    // all Verdicts already committed when the lock is acquired.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 4817))")
+        .bind(bundle_id)
+        .execute(&mut *tx)
+        .await?;
+    let record = export_record(state, &mut tx, bundle_id).await?;
+
     if !record.exportable() {
         // A later `flag` supersedes an earlier approve/deflate: drop the file.
-        if let Some(json) = &json
+        if let Some(json) = json
             && let Err(error) = json.retract(bundle_id)
         {
             eprintln!("traction-server: {} retract failed: {error}", json.name());
@@ -414,10 +454,11 @@ async fn run_exports(state: &AppState, bundle_id: &str) {
                 airtable.name()
             );
         }
-        return;
+        tx.commit().await?;
+        return Ok(());
     }
     let mut exporters: Vec<&dyn ProjectDbExporter> = vec![];
-    if let Some(json) = &json {
+    if let Some(json) = json {
         exporters.push(json);
     }
     if let Some(airtable) = airtable {
@@ -431,17 +472,19 @@ async fn run_exports(state: &AppState, bundle_id: &str) {
             );
         }
     }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// `GET /v1/review/submissions/{id}/export`: the JSON audit report, for any
-/// submission (a `flag` shows here only), built from stored data alone.
+/// submission (a `flag` shows here only), with a current visibility check on the submitted repository.
 pub async fn export(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(bundle_id): Path<String>,
 ) -> Result<Response, ApiError> {
     session_viewer(&state, &headers).await?;
-    let record = export_record(&state, &bundle_id).await?;
+    let record = export_record(&state, &mut *state.pool.acquire().await?, &bundle_id).await?;
     let body = JsonAuditExporter::document(&record)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
     let mut response = body.into_response();
@@ -493,36 +536,72 @@ pub async fn timeline(
 ) -> Result<Json<Value>, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
-    timeline_of(&state, &s, range.from_ms, range.to_ms)
-        .await
-        .map(Json)
+    timeline_of(&state, &bundle_id, &s, range).await.map(Json)
 }
 
-/// The submission's timeline over `from_ms..to_ms`, each end defaulting to
-/// the submission's own span (capped at the timeline's maximum).
+fn page_bounds(extent: Option<(u64, u64)>, range: TimelineQuery) -> Result<(u64, u64), ApiError> {
+    let bad_range = || ApiError::unprocessable("bad_range");
+    if [range.from_ms, range.to_ms]
+        .into_iter()
+        .flatten()
+        .any(|ms| ms > MAX_REVIEW_TIMESTAMP_MS)
+        || matches!((range.from_ms, range.to_ms), (Some(from), Some(to)) if from >= to)
+    {
+        return Err(bad_range());
+    }
+    let Some((first, end)) = extent else {
+        return Ok((0, 0));
+    };
+    let from = range
+        .from_ms
+        .map_or(first, |ms| ms / MINUTE_MS * MINUTE_MS)
+        .clamp(first, end);
+    let to = range.to_ms.unwrap_or(end).clamp(from, end);
+    let page_end = from
+        .checked_add(MAX_TIMELINE_SPAN_MS)
+        .ok_or_else(bad_range)?;
+    Ok((from, to.min(page_end)))
+}
+
+/// Pages the verified snapshot saved at completion. The full extent is
+/// independent of this page and may include long gaps.
 async fn timeline_of(
     state: &AppState,
-    s: &Submission,
-    from_ms: Option<u64>,
-    to_ms: Option<u64>,
+    bundle_id: &str,
+    submission: &Submission,
+    range: TimelineQuery,
 ) -> Result<Value, ApiError> {
-    let (from, to) = match (from_ms, to_ms) {
-        (Some(from), Some(to)) => (from, to),
-        _ => {
-            let input = input_of(s.input.clone())?;
-            let minutes = input
-                .slots
-                .iter()
-                .flat_map(|slot| &slot.minute_evidence)
-                .map(|m| m.minute_start_ms);
-            let from = from_ms.or_else(|| minutes.clone().min()).unwrap_or(0);
-            let to = to_ms
-                .or_else(|| minutes.max().map(|last| last + 60_000))
-                .unwrap_or(from + 60_000);
-            (from, to.min(from.saturating_add(MAX_TIMELINE_SPAN_MS)))
-        }
-    };
-    timeline_json(state, &s.user_id, &s.project_id, from, to).await
+    let snapshot: Option<sqlx::types::Json<Vec<Value>>> =
+        sqlx::query_scalar("SELECT timeline FROM submission_audits WHERE bundle_id = $1")
+            .bind(bundle_id)
+            .fetch_one(&state.pool)
+            .await?;
+    let available = snapshot.is_some();
+    let rows = snapshot.map(|json| json.0).unwrap_or_default();
+    let extent = rows.first().zip(rows.last()).and_then(|(first, last)| {
+        Some((
+            first["minute_start_ms"].as_u64()?,
+            last["minute_start_ms"].as_u64()?.checked_add(MINUTE_MS)?,
+        ))
+    });
+    let (from, to) = page_bounds(extent, range)?;
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .filter(|row| {
+            row["minute_start_ms"]
+                .as_u64()
+                .is_some_and(|ts| (from..to).contains(&ts))
+        })
+        .collect();
+    Ok(json!({
+        "project_id": submission.project_id,
+        "from_ms": from,
+        "to_ms": to,
+        "extent": extent.map(|(first, end)| json!({ "from_ms": first, "to_ms": end })),
+        "timeline_available": available,
+        "timeline_marks_integrity": "unsigned",
+        "minutes": rows,
+    }))
 }
 
 #[derive(sqlx::FromRow)]
@@ -556,8 +635,10 @@ pub async fn frames(
 
 async fn frame_rows(state: &AppState, bundle_id: &str) -> Result<Vec<FrameRow>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT frame_id, frame_hash, captured_at_ms, trigger, state FROM submission_frames
-         WHERE bundle_id = $1 ORDER BY captured_at_ms, frame_id",
+        "SELECT frame_id, frame_hash, captured_at_ms, trigger, f.state
+         FROM submission_frames f JOIN bundles b ON b.id = f.bundle_id
+         WHERE f.bundle_id = $1 AND b.accepted_blob_sha256 IS NOT NULL
+         ORDER BY captured_at_ms, frame_id",
     )
     .bind(bundle_id)
     .fetch_all(&state.pool)
@@ -586,26 +667,20 @@ pub async fn view(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(bundle_id): Path<String>,
+    Query(range): Query<TimelineQuery>,
 ) -> Result<Json<Value>, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
-    let timeline = timeline_of(&state, &s, None, None).await?;
+    let timeline = timeline_of(&state, &bundle_id, &s, range).await?;
     let rows = frame_rows(&state, &bundle_id).await?;
-    let stamps: Vec<FrameStamp> = rows
-        .iter()
-        .filter_map(|f| {
-            Some(FrameStamp {
-                frame_id: f.frame_id.clone(),
-                captured_at_ms: u64::try_from(f.captured_at_ms).ok()?,
-            })
-        })
-        .collect();
-    let series = build_series(&timeline, &stamps);
+    let series = build_series(&timeline);
     let history = verdict_history(&state, &bundle_id).await?;
     let report = report_json(&bundle_id, s, history)?;
     Ok(Json(json!({
         "report": report,
         "series": series,
+        "extent": timeline["extent"],
+        "timeline_available": timeline["timeline_available"],
         "frames": frame_index(rows),
     })))
 }
@@ -636,6 +711,7 @@ pub async fn page(
 fn unverified() -> Response {
     (
         StatusCode::CONFLICT,
+        [(CACHE_CONTROL, "no-store")],
         Json(json!({ "state": "frame_unverified" })),
     )
         .into_response()
@@ -649,42 +725,35 @@ pub async fn frame(
 ) -> Result<Response, ApiError> {
     session_viewer(&state, &headers).await?;
     submission(&state, &bundle_id).await?;
-    let row: Option<FrameRow> = sqlx::query_as(
-        "SELECT frame_id, frame_hash, captured_at_ms, trigger, state FROM submission_frames
-         WHERE bundle_id = $1 AND frame_id = $2",
+    let row: Option<(String, String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT f.frame_hash, f.state, b.blob_key, b.accepted_blob_sha256
+         FROM submission_frames f JOIN bundles b ON b.id = f.bundle_id
+         WHERE f.bundle_id = $1 AND f.frame_id = $2 AND b.accepted_blob_sha256 IS NOT NULL",
     )
     .bind(&bundle_id)
     .bind(&frame_id)
     .fetch_optional(&state.pool)
     .await?;
-    let row = row.ok_or_else(not_found)?;
-    if let Some(badge) = badge(&row.state) {
+    let (wanted, frame_state, key, digest) = row.ok_or_else(not_found)?;
+    if let Some(badge) = badge(&frame_state) {
         return Ok(Json(json!({ "state": badge })).into_response());
     }
-    let key: String = sqlx::query_scalar("SELECT blob_key FROM bundles WHERE id = $1")
-        .bind(&bundle_id)
-        .fetch_one(&state.pool)
-        .await?;
-    let bytes = state
-        .blobs
-        .get(&key)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "blob_store"))?;
-    let Some(bytes) = bytes else {
+    let Ok(Some(bytes)) = state.blobs.get(&key).await else {
         return Ok(unverified());
     };
     let limits = ArchiveLimits::for_blob_max(state.config.blob.max_bytes);
-    let wanted = row.frame_hash.clone();
-    let id = row.frame_id.clone();
-    // Re-open the bundle in memory and recheck the Frame hash; the pixels
-    // leave this function only when it matches the indexed (verified) hash.
     let webp = tokio::task::spawn_blocking(move || {
+        if Sha256::digest(&bytes).as_slice() != digest {
+            return None;
+        }
         let opened = open_bundle(&bytes, &limits).ok()?;
-        let (webp, salt) = opened.frame_files(&id)?;
-        (frame_hash_hex(webp, salt) == wanted).then(|| webp.to_vec())
+        let (webp, salt) = opened.frame_files(&frame_id)?;
+        (frame_hash_hex(webp, salt) == wanted && crate::frame_static::decodes(webp))
+            .then(|| webp.to_vec())
     })
     .await
-    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    .ok()
+    .flatten();
     let Some(webp) = webp else {
         return Ok(unverified());
     };
@@ -736,23 +805,25 @@ mod tests {
                 MinuteEvidence {
                     minute_start_ms: 0,
                     time_sec: 100,
+                    claimed_sec: Some(60),
                     ..Default::default()
                 },
                 MinuteEvidence {
                     minute_start_ms: 60_000,
                     time_sec: 40,
+                    claimed_sec: Some(25),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
-        assert_eq!(submitted_sec(&input(vec![slot])), 60 + 40);
+        assert_eq!(submitted_sec(&input(vec![slot])), 60 + 25);
         let bare = Slot {
             minutes: 1,
             human_active_sec: 50,
             agent_compute_sec: 50,
             ..Default::default()
         };
-        assert_eq!(submitted_sec(&input(vec![bare])), 60);
+        assert_eq!(submitted_sec(&input(vec![bare])), 50);
     }
 }

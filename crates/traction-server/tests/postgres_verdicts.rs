@@ -611,7 +611,11 @@ async fn the_export_never_carries_a_note_path_username_or_device_id() {
         }
     }
     let value: Value = serde_json::from_str(&reply.body).unwrap();
-    assert_eq!(value["repo_url"], "https://github.com/octo/public-repo");
+    assert_eq!(
+        value["repo_url"],
+        Value::Null,
+        "the legacy audit has no pinned repo identity"
+    );
     assert_eq!(value["logged_sec"], 100);
     assert_eq!(value["approved_sec"], 100);
     assert_eq!(value["verdict"]["kind"], "approve");
@@ -628,7 +632,7 @@ async fn the_export_never_carries_a_note_path_username_or_device_id() {
 }
 
 #[tokio::test]
-async fn the_export_get_needs_a_reviewer_session_and_a_private_repo_url_is_withheld() {
+async fn the_export_get_needs_a_reviewer_session_and_legacy_repo_links_are_withheld() {
     let Some(url) = database_url() else { return };
     let server = start(&url, config("rev", &["rev"]), None).await;
     let bundle = seed(&server, "owner", "b1").await;
@@ -723,6 +727,26 @@ async fn a_later_flag_removes_the_stale_file_and_a_new_approve_brings_it_back() 
 
 // ---- Unified Projects DB (Airtable) export (spec 5b-4, ticket 13) ----
 
+fn configure_github(cfg: &mut Config, fake: &common::github::FakeGithub, path: &std::path::Path) {
+    let key = path.join("github-app-key.pem");
+    std::fs::write(&key, common::github::APP_KEY_PEM).unwrap();
+    cfg.github.api_base_url = fake.base.clone();
+    cfg.github.app_id = common::github::APP_ID.into();
+    cfg.github.private_key_file = Some(key.to_string_lossy().into_owned());
+}
+
+async fn pin_repo_identity(server: &TestServer, bundle: &str) {
+    sqlx::query("UPDATE bundles SET repo_identity = $2 WHERE id = $1")
+        .bind(bundle)
+        .bind(json!({
+            "id": 1296269, "full_name": "octocat/Hello-World",
+            "installation_id": 4242, "project_id": "proj"
+        }))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
 /// A config with the Airtable exporter pointed at the local fake, its token
 /// in a file (never inline).
 fn airtable_config(fake: &common::airtable::FakeAirtable, dir: &std::path::Path) -> Config {
@@ -743,10 +767,14 @@ async fn the_airtable_request_never_carries_a_note_path_username_or_device_id() 
     let Some(url) = database_url() else { return };
     let fake = common::airtable::start(&[]).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start(&url, airtable_config(&fake, dir.path()), None).await;
+    let github = common::github::start().await;
+    let mut cfg = airtable_config(&fake, dir.path());
+    configure_github(&mut cfg, &github, dir.path());
+    let server = start(&url, cfg, Some(fixed_clock(1_795_694_400_000))).await;
     let browser = sign_in(&server).await;
     let bundle = seed(&server, "owner", "b1").await;
     plant_canaries(&server, &bundle, false).await;
+    pin_repo_identity(&server, &bundle).await;
     let mut verdict = approve();
     verdict["note"] = NOTE_CANARY.into();
     assert_eq!(
@@ -773,7 +801,7 @@ async fn the_airtable_request_never_carries_a_note_path_username_or_device_id() 
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0]["Code URL"],
-        "https://github.com/octo/public-repo"
+        "https://github.com/octocat/Hello-World"
     );
     assert_eq!(records[0]["YSWS-Name"], "Traction");
     // 100 logged seconds, two decimals.
@@ -785,10 +813,14 @@ async fn airtable_gets_approvals_and_deflations_only_and_a_later_flag_leaves_the
     let Some(url) = database_url() else { return };
     let fake = common::airtable::start(&[]).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start(&url, airtable_config(&fake, dir.path()), None).await;
+    let github = common::github::start().await;
+    let mut cfg = airtable_config(&fake, dir.path());
+    configure_github(&mut cfg, &github, dir.path());
+    let server = start(&url, cfg, Some(fixed_clock(1_795_694_400_000))).await;
     let browser = sign_in(&server).await;
     let bundle = seed(&server, "owner", "b1").await;
     plant_canaries(&server, &bundle, false).await;
+    pin_repo_identity(&server, &bundle).await;
 
     // A flag first: nothing is sent.
     let flag = json!({ "kind": "flag", "reasons": ["synthetic_input"] });
@@ -832,11 +864,16 @@ async fn an_airtable_outage_or_a_private_repo_never_undoes_the_verdict() {
     let Some(url) = database_url() else { return };
     let fake = common::airtable::start(&[]).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start(&url, airtable_config(&fake, dir.path()), None).await;
+    let github = common::github::start().await;
+    let mut cfg = airtable_config(&fake, dir.path());
+    configure_github(&mut cfg, &github, dir.path());
+    let server = start(&url, cfg, Some(fixed_clock(1_795_694_400_000))).await;
     let browser = sign_in(&server).await;
     let bundle = seed(&server, "owner", "b1").await;
     // A private repo: its URL is withheld, so nothing can be exported.
     plant_canaries(&server, &bundle, true).await;
+    pin_repo_identity(&server, &bundle).await;
+    *github.state.repo_private.lock().unwrap() = true;
     assert_eq!(
         post(&server, &browser, &bundle, approve(), true)
             .await
@@ -846,10 +883,7 @@ async fn an_airtable_outage_or_a_private_repo_never_undoes_the_verdict() {
     assert_eq!(fake.request_count(), 0);
 
     // Public again, but Airtable is down: the Verdict is stored regardless.
-    sqlx::query("UPDATE linked_repos SET repo_private = false")
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    *github.state.repo_private.lock().unwrap() = false;
     *fake.state.fail_with.lock().unwrap() = vec![503];
     assert_eq!(
         post(&server, &browser, &bundle, approve(), true)
@@ -884,4 +918,62 @@ async fn the_triage_colour_check_constraint_carries_the_colour_name() {
         !names.iter().any(|n| n.contains("verdict")),
         "stale name in {names:?}"
     );
+}
+
+#[tokio::test]
+async fn waiting_exports_read_the_latest_verdict_inside_the_bundle_lock() {
+    let Some(url) = database_url() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config("rev", &["rev"]);
+    cfg.export.dir = Some(dir.path().to_string_lossy().into_owned());
+    let server = start(&url, cfg, None).await;
+    let browser = sign_in(&server).await;
+    let bundle = seed(&server, "owner", "concurrent").await;
+    let file = dir.path().join("concurrent.json");
+    let mut blocker = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 4817))")
+        .bind(&bundle)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let wait_count = async |expected| {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let count: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM verdicts WHERE bundle_id = $1")
+                        .bind(&bundle)
+                        .fetch_one(&server.pool)
+                        .await
+                        .unwrap();
+                if count == expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let (approved, flagged, ()) = tokio::join!(
+        post(&server, &browser, &bundle, approve(), true),
+        async {
+            wait_count(1).await;
+            post(
+                &server,
+                &browser,
+                &bundle,
+                json!({"kind": "flag", "reasons": ["synthetic_input"]}),
+                true,
+            )
+            .await
+        },
+        async {
+            wait_count(2).await;
+            assert!(!file.exists());
+            blocker.commit().await.unwrap();
+        },
+    );
+    assert_eq!(approved.status, 201);
+    assert_eq!(flagged.status, 201);
+    assert!(!file.exists());
 }

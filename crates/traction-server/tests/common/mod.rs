@@ -439,3 +439,24 @@ impl Read for Sse {
         self.reader.read(buf)
     }
 }
+
+pub fn assert_rendered_pin(page: &str, rank: usize, kind: &str, reason: &str, severity: &str) {
+    let (_, list) = page.split_once("<ol id=\"pin-list\">").expect("pin list");
+    let (list, _) = list.split_once("</ol>").expect("closed pin list");
+    let item = list
+        .split("<li ")
+        .nth(rank)
+        .expect("pin at rank")
+        .split_once("</li>")
+        .expect("closed pin")
+        .0;
+    for expected in [
+        format!("class=\"pin pin-{severity}\""),
+        format!("<span class=\"rank\">#{rank}</span>"),
+        format!("<span class=\"kind\">{kind}</span>"),
+        format!("<code class=\"reason\">{reason}</code>"),
+        format!("<strong class=\"sev\">{severity}</strong>"),
+    ] {
+        assert!(item.contains(&expected), "missing {expected} in {item}");
+    }
+}

@@ -182,6 +182,29 @@ fn a_harness_event_inside_a_device_pause_is_not_stored_and_the_same_after_resume
 }
 
 #[test]
+fn directory_added_during_device_pause_does_not_register_a_project() {
+    let daemon = TestDaemon::start_with(fast_watcher);
+    let folder = daemon.home().join("code").join("unregistered");
+    fs::create_dir_all(&folder).unwrap();
+    let directory_added = hook(
+        "DirectoryAdded",
+        "one",
+        &folder,
+        json!({"directory": path_str(&folder)}),
+    );
+    daemon.pause_device(None);
+    send(&daemon, &directory_added);
+    daemon.resume_device();
+    let db = daemon.live_db();
+    assert!(common::registered_projects(&db).is_empty());
+
+    send(&daemon, &directory_added);
+    poll_until(WAIT, "the active DirectoryAdded registration", || {
+        (!common::registered_projects(&db).is_empty()).then_some(())
+    });
+}
+
+#[test]
 fn a_session_start_inside_the_pause_does_not_use_up_the_sessions_one_start() {
     let mut daemon = TestDaemon::start();
     let repo = fixtures::repo(&daemon.home().join("repo"), None);

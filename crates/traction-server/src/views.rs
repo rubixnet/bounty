@@ -118,26 +118,16 @@ pub async fn delete_me(
             .await
             .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "blob_store"))?;
     }
-    let mut tx = state.pool.begin().await?;
-    for statement in [
-        "DELETE FROM submission_audits WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
-        "DELETE FROM triage_decisions WHERE bundle_id IN (SELECT id FROM bundles WHERE user_id = $1)",
-        "DELETE FROM bundles WHERE user_id = $1",
-        "DELETE FROM anchors WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",
-        "DELETE FROM capture_nonces WHERE device_id IN (SELECT id FROM devices WHERE user_id = $1)",
-        "DELETE FROM work_buckets WHERE user_id = $1",
-        "DELETE FROM activity_rollups WHERE user_id = $1",
-        "DELETE FROM timeline_marks WHERE user_id = $1",
-        "DELETE FROM project_commits WHERE user_id = $1",
-        "DELETE FROM projects WHERE user_id = $1",
-        // Cascades to devices, device_keys and pairings.
-        "DELETE FROM users WHERE id = $1",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(&caller.user_id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    // Foreign keys cascade through devices and bundles, including telemetry
+    // committed by an in-flight heartbeat before the user row is deleted.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(&caller.user_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -314,9 +304,8 @@ pub async fn project_timeline(
 }
 
 /// One Project's per-minute timeline over `[from_ms, to_ms)`: the body of
-/// the timeline endpoint, shared with the reviewer API (the caller has
-/// already been authorized).
-pub async fn timeline_json(
+/// the live timeline endpoint (the caller has already been authorized).
+async fn timeline_json(
     state: &AppState,
     user_id: &str,
     project_id: &str,

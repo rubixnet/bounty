@@ -31,7 +31,7 @@
 //!
 //! 6. map to at most one content-free Traction Event (or a `DirectoryAdded`
 //!    registration); the body buffer is dropped right after
-//! 7. queue it to the Project Router, never waiting for an answer
+//! 7. queue ordinary events without waiting. Pause commands await a commit
 //! 8. `200 {}`: an unusable payload, a hook outside the mapping and a full
 //!    Router queue (the event is dropped and counted in the log) all get
 //!    the same non-blocking answer. The one exception is a `UserPromptSubmit`
@@ -43,13 +43,13 @@
 //!
 //! 6. map to at most one content-free Traction Event (see
 //!    [`crate::opencode::plugin`]); the body buffer is dropped right after
-//! 7. queue it to the Project Router, never waiting for an answer
+//! 7. queue ordinary events without waiting. Pause commands await a commit
 //! 8. `200 {}`: an unusable post, a kind outside the mapping and a full
 //!    Router queue all get the same non-blocking answer. The exception is a
 //!    `pause` / `resume` post (Session Pause), which gets
-//!    `200 {"paused":true}` / `200 {"resumed":true}` once queued, or
-//!    `503 {"error":"busy"}` when the Router queue is full, so the V1 plugin
-//!    can pick its toast
+//!    `200 {"paused":true}` / `200 {"resumed":true}` once committed, or
+//!    `503 busy` if the Router cannot acknowledge in time and
+//!    `503 pause_storage_failed` if SQLite cannot commit the command
 //!
 //! And for `/v1/review` (`{"project_id": "<id>"}`): a one-time code that
 //! opens the Review & Redact page, `200 {"code": "<32 hex>"}`, or `422
@@ -72,7 +72,8 @@
 //!    {"paused":true,"from_ms":<i64>,"until_ms":<i64|null>}` (`POST
 //!    /v1/resume` answers `200 {"paused":false}`, and is idempotent;
 //!    `GET /v1/pause` answers either shape and changes nothing), or `503
-//!    busy` when the Router is full, gone or slow
+//!    busy` when the Router is full, gone or slow, or `503
+//!    pause_storage_failed` when the change cannot be committed
 //!
 //! Responses never echo the request: every body is a fixed reason code.
 //!
@@ -116,6 +117,7 @@ pub const PAUSE_PATH: &str = "/v1/pause";
 /// Ends the Device Pause (idempotent).
 pub const RESUME_PATH: &str = "/v1/resume";
 /// A Device Pause command still unanswered after this long gets `503 busy`.
+const SESSION_PAUSE_TIMEOUT: Duration = Duration::from_millis(750);
 const DEVICE_PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What `{"for":"30m"}` and `{"for":"2h"}` mean.
 const PAUSE_30M_MS: i64 = 30 * 60 * 1000;
@@ -185,6 +187,7 @@ impl Rejection {
     const BODY_TOO_LARGE: Self = Self::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     const UNREADABLE_BODY: Self = Self::new(StatusCode::BAD_REQUEST, "unreadable_body");
     const BUSY: Self = Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy");
+    const PAUSE_STORAGE: Self = Self::new(StatusCode::SERVICE_UNAVAILABLE, "pause_storage_failed");
     const MALFORMED_REGISTRATION: Self = Self::bad_request("malformed_registration");
     const INVALID_PATH: Self = Self::bad_request("invalid_path");
     const MALFORMED_PAUSE: Self = Self::bad_request("malformed_pause");
@@ -388,13 +391,13 @@ impl Bus {
             if let (Some(path), Some(hints)) = (mapped.transcript_path, &self.transcript_hints) {
                 hints.hint(path);
             }
-            return Ok(self.queue_hook(mapped.action));
+            return Ok(self.queue_hook(mapped.action).await);
         }
         if path == PLUGIN_PATH {
             let body = read_capped_body(body, read, MAX_PLUGIN_BODY_BYTES).await?;
             let action = opencode::map_post(&body, now_ms(), &self.symbols);
             drop(body);
-            return self.queue_plugin(action);
+            return self.queue_plugin(action).await;
         }
         let body = read_capped_body(body, read, MAX_BODY_BYTES).await?;
         if path == PAUSE_PATH {
@@ -419,13 +422,10 @@ impl Bus {
             .map_err(|_| Rejection::BUSY)
     }
 
-    /// Queues what a Claude Code hook asked for, without waiting: the
-    /// answer goes back to Claude as soon as this returns.
-    fn queue_hook(&self, action: HookAction) -> Reply {
+    /// Queues ordinary hooks immediately and waits for Session Pause commits.
+    async fn queue_hook(&self, action: HookAction) -> Reply {
         let queued = match action {
             HookAction::Nothing => return Reply::Hook,
-            // The answer does not depend on the session's state (a repeat
-            // gives the same one), so it never waits for the Router.
             HookAction::Pause {
                 command,
                 session_id,
@@ -437,19 +437,17 @@ impl Bus {
                     session_id,
                     at_ms,
                 };
-                return match self.router.try_pause(pause) {
-                    Ok(()) => Reply::BlockHook(command.reason),
-                    Err(_) => {
-                        log::warn("could not queue a Session Pause command: the Router is full");
-                        Reply::BlockHook(BUSY_REASON)
-                    }
-                };
+                return Reply::BlockHook(if self.session_pause(pause).await.is_ok() {
+                    command.reason
+                } else {
+                    BUSY_REASON
+                });
             }
             HookAction::Event(event) => self.router.try_route(*event),
             // The answer (or refusal) is not waited for: a hook never
             // blocks on a registration.
-            HookAction::AddDirectory(path) => match registration_path(&path) {
-                Some(path) => self.router.try_register(path).map(drop),
+            HookAction::AddDirectory { path, received_ms } => match registration_path(&path) {
+                Some(path) => self.router.try_register_hook(path, received_ms),
                 None => return Reply::Hook,
             },
         };
@@ -463,8 +461,8 @@ impl Bus {
         Reply::Hook
     }
 
-    /// Queues what an OpenCode plugin post asked for, without waiting.
-    fn queue_plugin(&self, action: PluginAction) -> Result<Reply, Rejection> {
+    /// Queues ordinary plugin events immediately and waits for Session Pause commits.
+    async fn queue_plugin(&self, action: PluginAction) -> Result<Reply, Rejection> {
         let queued = match action {
             PluginAction::Nothing => return Ok(Reply::Plugin("{}")),
             PluginAction::Pause {
@@ -478,16 +476,11 @@ impl Bus {
                     session_id,
                     at_ms,
                 };
-                return match self.router.try_pause(pause) {
-                    Ok(()) => Ok(Reply::Plugin(match action {
-                        PauseAction::Stop => r#"{"paused":true}"#,
-                        PauseAction::Resume => r#"{"resumed":true}"#,
-                    })),
-                    Err(_) => {
-                        log::warn("could not queue a Session Pause command: the Router is full");
-                        Err(Rejection::BUSY)
-                    }
-                };
+                self.session_pause(pause).await?;
+                return Ok(Reply::Plugin(match action {
+                    PauseAction::Stop => r#"{"paused":true}"#,
+                    PauseAction::Resume => r#"{"resumed":true}"#,
+                }));
             }
             PluginAction::Event(event) => self.router.try_route(*event),
         };
@@ -499,6 +492,15 @@ impl Bus {
             );
         }
         Ok(Reply::Plugin("{}"))
+    }
+
+    async fn session_pause(&self, pause: Pause) -> Result<(), Rejection> {
+        let answer = self.router.try_pause(pause).map_err(|_| Rejection::BUSY)?;
+        match tokio::time::timeout(SESSION_PAUSE_TIMEOUT, answer).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(_))) => Err(Rejection::PAUSE_STORAGE),
+            Ok(Err(_)) | Err(_) => Err(Rejection::BUSY),
+        }
     }
 
     /// `POST /v1/pause`: the body's closed duration set, then the Router.
@@ -528,7 +530,8 @@ impl Bus {
             .try_device_pause(command)
             .map_err(|_| Rejection::BUSY)?;
         match tokio::time::timeout(DEVICE_PAUSE_TIMEOUT, answer).await {
-            Ok(Ok(status)) => Ok(Reply::DevicePause(status)),
+            Ok(Ok(Ok(status))) => Ok(Reply::DevicePause(status)),
+            Ok(Ok(Err(_))) => Err(Rejection::PAUSE_STORAGE),
             Ok(Err(_)) | Err(_) => Err(Rejection::BUSY),
         }
     }

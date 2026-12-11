@@ -15,8 +15,8 @@
 //! double-stores. While a failed batch is full, the writer stops taking
 //! writes: the channel fills, the Router blocks and the bus answers `503`,
 //! so memory stays bounded by `max_batch` events (each with at most one
-//! session and one registration write) plus `queue_capacity`. Only the final
-//! commit at shutdown gives up, logging that the batch was dropped.
+//! session and one registration write) plus `queue_capacity`. The shutdown
+//! flush retries transient lock errors and reports terminal errors.
 
 use std::io;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ enum Message {
     Op(WriteOp),
     /// Joins the batch, which is committed at once; the sender is told
     /// whether that commit succeeded.
-    Committed(WriteOp, SyncSender<bool>),
+    Committed(Vec<WriteOp>, SyncSender<bool>),
 }
 
 /// How long [`WriterSender::send_committed`] waits for the commit.
@@ -60,15 +60,30 @@ impl WriterSender {
         self.0.send(Message::Op(op)).map_err(|_| WriterGone)
     }
 
+    /// Queues a live observation if there is room.
+    pub(crate) fn try_send(&self, op: WriteOp) -> Result<bool, WriterGone> {
+        match self.0.try_send(Message::Op(op)) {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(WriterGone),
+        }
+    }
+
     /// Queues `op` and commits its batch at once, then waits (bounded) for
     /// that commit. `Ok(true)` once it is committed (and any file deletes
     /// it carries are done); `Ok(false)` when the commit failed or took too
     /// long (the batch is kept and retried later). Blocks: call it from a
     /// blocking thread, never from the bus runtime itself.
     pub fn send_committed(&self, op: WriteOp) -> Result<bool, WriterGone> {
+        self.commit_ops(vec![op])
+    }
+
+    /// Queues writes together, then waits for the entire pending batch.
+    /// An empty vector checks that all preceding writes have committed.
+    pub(crate) fn commit_ops(&self, ops: Vec<WriteOp>) -> Result<bool, WriterGone> {
         let (done, wait) = mpsc::sync_channel(1);
         self.0
-            .send(Message::Committed(op, done))
+            .send(Message::Committed(ops, done))
             .map_err(|_| WriterGone)?;
         Ok(wait.recv_timeout(COMMITTED_TIMEOUT).unwrap_or(false))
     }
@@ -91,14 +106,14 @@ impl WriterSender {
     ) -> Option<CommitReceipt> {
         let (done, wait) = mpsc::sync_channel(1);
         self.0
-            .try_send(Message::Committed(WriteOp::Frame(frame), done))
+            .try_send(Message::Committed(vec![WriteOp::Frame(frame)], done))
             .ok()?;
         Some(CommitReceipt(wait))
     }
 }
 
 pub struct WriterThread {
-    handle: JoinHandle<()>,
+    handle: JoinHandle<rusqlite::Result<()>>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -112,10 +127,19 @@ impl WriterThread {
 
     /// Waits until the final batch is committed. Call it after every sender
     /// is gone; it also wakes a writer that is waiting to retry a full batch.
-    pub fn join(self) -> thread::Result<()> {
+    pub fn join(self) -> Result<(), WriterError> {
         self.request_stop();
-        self.handle.join()
+        self.handle
+            .join()
+            .map_err(|_| WriterError::Panicked)?
+            .map_err(WriterError::Flush)
     }
+}
+
+#[derive(Debug)]
+pub enum WriterError {
+    Panicked,
+    Flush(rusqlite::Error),
 }
 
 pub fn spawn(
@@ -158,13 +182,16 @@ struct Writer {
 }
 
 impl Writer {
-    fn run(mut self) {
+    fn run(mut self) -> rusqlite::Result<()> {
         loop {
             if self.batch_events >= self.max_batch {
                 // Only a failed batch stays full: wait for its retry without
                 // taking rows, so the bus sees a full queue.
                 if self.stopping.load(Ordering::Acquire) {
-                    return self.finish();
+                    // Recover before draining further producers. A terminal
+                    // error drops the receiver and releases blocked senders.
+                    self.flush_for_shutdown()?;
+                    continue;
                 }
                 if let Some(at) = self.deadline {
                     thread::park_timeout(at.saturating_duration_since(Instant::now()));
@@ -190,8 +217,10 @@ impl Writer {
                         self.commit();
                     }
                 }
-                Ok(Message::Committed(op, done)) => {
-                    self.push(op);
+                Ok(Message::Committed(ops, done)) => {
+                    for op in ops {
+                        self.push(op);
+                    }
                     self.commit();
                     let _ = done.try_send(self.batch.is_empty());
                 }
@@ -228,33 +257,56 @@ impl Writer {
         }
     }
 
-    /// Shutdown: every sender is gone. Takes what is left in the channel and
-    /// makes one last commit attempt.
-    fn finish(mut self) {
+    /// Flushes an accepted batch. Retry only transient SQLite contention,
+    /// within a fixed budget with a short SQLite busy timeout.
+    fn flush_for_shutdown(&mut self) -> rusqlite::Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        self.conn.busy_timeout(Duration::from_millis(250))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match storage::apply_batch_with(&mut self.conn, &self.batch, &mut self.sealer) {
+                Ok(()) => {
+                    self.batch.clear();
+                    self.batch_events = 0;
+                    self.deadline = None;
+                    return Ok(());
+                }
+                Err(error)
+                    if Instant::now() < deadline
+                        && matches!(
+                            error.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                            )
+                        ) =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Every sender is gone, so all queued operations can now be flushed.
+    fn finish(mut self) -> rusqlite::Result<()> {
         let mut waiting = Vec::new();
         for message in self.receiver.try_iter() {
             match message {
                 Message::Op(op) => self.batch.push(op),
-                Message::Committed(op, done) => {
-                    self.batch.push(op);
+                Message::Committed(ops, done) => {
+                    self.batch.extend(ops);
                     waiting.push(done);
                 }
             }
         }
-        let committed = self.batch.is_empty()
-            || match storage::apply_batch_with(&mut self.conn, &self.batch, &mut self.sealer) {
-                Ok(()) => true,
-                Err(error) => {
-                    log::error(
-                        "failed to commit writes at shutdown, they were dropped",
-                        &error,
-                    );
-                    false
-                }
-            };
+        let result = self.flush_for_shutdown();
         for done in waiting {
-            let _ = done.try_send(committed);
+            let _ = done.try_send(result.is_ok());
         }
+        result
     }
 }
 
@@ -300,6 +352,58 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shutdown_retries_a_contended_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage::open(dir.path()).unwrap();
+        let lock = storage::open(dir.path()).unwrap();
+        let key =
+            traction_core::DeviceSigningKey::from_seed(zeroize::Zeroizing::new([5; 32])).unwrap();
+        let sealer = Sealer::open(&db, key).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (sender, worker) = spawn(db, WriterSettings::default(), sealer).unwrap();
+        sender
+            .send(WriteOp::DevicePause(crate::device_pause::DevicePauseRow {
+                from_ms: 100,
+                until_ms: None,
+                resumed_ms: None,
+            }))
+            .unwrap();
+        drop(sender);
+        std::thread::scope(|scope| {
+            let flushing = scope.spawn(move || worker.join());
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!flushing.is_finished());
+            lock.execute_batch("COMMIT").unwrap();
+            flushing.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            lock.query_row("SELECT from_ms FROM device_pause", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            100
+        );
+    }
+
+    #[test]
+    fn a_terminal_shutdown_flush_error_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = storage::open(dir.path()).unwrap();
+        let key =
+            traction_core::DeviceSigningKey::from_seed(zeroize::Zeroizing::new([5; 32])).unwrap();
+        let sealer = Sealer::open(&db, key).unwrap();
+        let (sender, worker) = spawn(db, WriterSettings::default(), sealer).unwrap();
+        sender
+            .send(WriteOp::DevicePause(crate::device_pause::DevicePauseRow {
+                from_ms: 100,
+                until_ms: Some(99),
+                resumed_ms: None,
+            }))
+            .unwrap();
+        drop(sender);
+        assert!(matches!(worker.join(), Err(WriterError::Flush(_))));
     }
 
     #[test]

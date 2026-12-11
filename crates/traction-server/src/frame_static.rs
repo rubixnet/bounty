@@ -43,6 +43,25 @@ pub fn luma_stddev(pixels: &[u8], channels: usize) -> Option<f64> {
     Some((sum_sq as f64 / n as f64 - mean * mean).max(0.0).sqrt())
 }
 
+fn decoder(webp: &[u8]) -> Option<(WebPDecoder<Cursor<&[u8]>>, u64)> {
+    let decoder = WebPDecoder::new(Cursor::new(webp)).ok()?;
+    let (width, height) = decoder.dimensions();
+    let cost = u64::from(width) * u64::from(height);
+    (!decoder.is_animated() && (1..=MAX_SOURCE_PIXELS).contains(&cost)).then_some((decoder, cost))
+}
+
+fn decode(decoder: &mut WebPDecoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
+    let mut pixels = vec![0; decoder.output_buffer_size()?];
+    decoder.read_image(&mut pixels).ok()?;
+    Some(pixels)
+}
+
+pub(crate) fn decodes(webp: &[u8]) -> bool {
+    decoder(webp)
+        .and_then(|(mut decoder, _)| decode(&mut decoder))
+        .is_some()
+}
+
 /// Counts the near-uniform and duplicate Frames of `frames`. A Frame that does
 /// not decode, is animated or oversize is counted in `skipped_frames` and in
 /// `undecodable_frames` (a verified Frame the check cannot see: Yellow
@@ -60,18 +79,11 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u
     let mut seen_pixels: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_hashes: HashSet<&str> = HashSet::new();
     for frame in frames {
-        let Ok(mut decoder) = WebPDecoder::new(Cursor::new(frame.webp)) else {
+        let Some((mut decoder, cost)) = decoder(frame.webp) else {
             out.skipped_frames += 1;
             out.undecodable_frames += 1;
             continue;
         };
-        let (width, height) = decoder.dimensions();
-        if decoder.is_animated() || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
-            out.skipped_frames += 1;
-            out.undecodable_frames += 1;
-            continue;
-        }
-        let cost = u64::from(width) * u64::from(height);
         // Skip, never stop: one oversize legal Frame early in the sample must
         // not hide the blank Frames after it (header parsing is cheap).
         if spent.saturating_add(cost) > pixel_budget {
@@ -80,17 +92,11 @@ pub fn check(frames: &[VerifiedFrame<'_>], max_luma_stddev: f64, pixel_budget: u
         }
         spent += cost;
         let channels = if decoder.has_alpha() { 4 } else { 3 };
-        let Some(size) = decoder.output_buffer_size() else {
+        let Some(pixels) = decode(&mut decoder) else {
             out.skipped_frames += 1;
             out.undecodable_frames += 1;
             continue;
         };
-        let mut pixels = vec![0u8; size];
-        if decoder.read_image(&mut pixels).is_err() {
-            out.skipped_frames += 1;
-            out.undecodable_frames += 1;
-            continue;
-        }
         out.checked_frames += 1;
         let uniform = luma_stddev(&pixels, channels).is_some_and(|s| s <= max_luma_stddev);
         let digest: [u8; 32] = Sha256::digest(&pixels).into();

@@ -284,8 +284,8 @@ fn seed_frames(dir: &Path, t0: u64, windows: u64) {
 /// `traction submit` from a real daemon's data folder: the daemon sealed and
 /// synced its chain (with real Frames), then the CLI exports the
 /// `.traction-bundle` archive, uploads it to the local blob store and
-/// completes. The real export must equal the live-synced rows (no false
-/// Red), and the 3-hour-old backlog makes it Yellow `offline_buffered`.
+/// completes. The signed export matches the live-synced rows, and the
+/// three-hour-old backlog appears as `offline_buffered` context.
 #[tokio::test]
 async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it() {
     let Some(url) = database_url() else { return };

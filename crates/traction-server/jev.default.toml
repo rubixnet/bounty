@@ -22,7 +22,7 @@ api_key_env = "TYPESAFE_API_KEY"
 # Per request; a timeout falls back to HeuristicEngine.
 timeout_ms = 10000
 # Recorded with each decision; bump when a question or mapping changes.
-rubric_version = "jev-rubric/1"
+rubric_version = "jev-rubric/2"
 
 # Noul thresholds: at or above `noul_yes` reads as yes, at or below `noul_no`
 # as no, and the band between is "unsettled", which has its own colour.
@@ -67,8 +67,8 @@ frame_skip_yellow_share = 1.0
 [[nouls]]
 name = "scripted_input"
 instructions = "Does the activity in {window} look like a script or bot producing input, rather than a person working?"
-criteria_true = "Input time keeps accruing while nothing is made or tried: no file edits, no AI turns, no tool failures and no commits, in an even pattern across neighbouring windows."
-criteria_false = "Input time comes with things being made or tried, such as file edits, AI turns, tool failures or commits, in the uneven pattern of a person building or debugging."
+criteria_true = "Input time keeps accruing with no recorded edits or commits in an even pattern across neighbouring windows. Missing change counts give no evidence of inactivity."
+criteria_false = "Input time accompanies edits or commits in the uneven pattern of a person building or debugging."
 colour_yes = "yellow"
 colour_unsettled = "green"
 colour_no = "green"
@@ -83,10 +83,10 @@ colour_nothing_fits = "yellow"
 colour_fit_unsettled = "yellow"
 
 [choices.options]
-building = "A person writing new code: manual or AI file edits, often with commits, and few tool failures."
-debugging = "A person fixing a problem: tool failures followed by file edits or new AI turns."
-directing_ai = "A person steering an AI agent: AI turns and AI file edits, with the person's input time between turns."
-presence_without_output = "Input time with no file edits, no AI turns, no tool failures and no commits."
+building = "A person working on code, with input time alongside edits or commits."
+debugging = "A pattern consistent with debugging: human input and app switching alongside intermittent edits."
+directing_ai = "Human input and edits alongside AI agent working time."
+presence_without_output = "Input time with recorded change counts of zero."
 
 [choices.option_colours]
 building = "green"
@@ -98,9 +98,9 @@ presence_without_output = "yellow"
 name = "visible_effort"
 instructions = "How much of a person's own effort does {window} show?"
 levels = [
-  "No sign of a person's effort: input time with nothing made or tried.",
-  "A little effort: a few file edits, AI turns or tool runs.",
-  "Steady effort: regular file edits, AI turns, tool failures being worked through, or commits.",
+  "Input time with recorded change counts of zero. Missing counts give no evidence of inactivity.",
+  "A little effort: some human input alongside edits or app switching.",
+  "Steady effort: sustained human input alongside edits or commits.",
 ]
 
 # A rule fires when the probability mass on `levels` reaches `min_mass`. The

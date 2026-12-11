@@ -63,12 +63,23 @@ pub struct Device {
 }
 
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Device, ApiError> {
+    authenticate_hash(state, &device_token_hash(headers)?).await
+}
+
+pub(crate) fn device_token_hash(headers: &HeaderMap) -> Result<[u8; 32], ApiError> {
     let token = bearer(headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()))
         .ok_or_else(ApiError::unauthorized)?;
+    Ok(hash_secret(token))
+}
+
+pub(crate) async fn authenticate_hash(
+    state: &AppState,
+    token_hash: &[u8; 32],
+) -> Result<Device, ApiError> {
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT id, user_id FROM devices WHERE token_hash = $1 AND revoked_at IS NULL",
     )
-    .bind(hash_secret(token).to_vec())
+    .bind(token_hash.as_slice())
     .fetch_optional(&state.pool)
     .await?;
     row.map(|(id, user_id)| Device { id, user_id })

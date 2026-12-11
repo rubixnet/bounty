@@ -287,6 +287,7 @@ pub fn verify_id_token(
 }
 
 struct Pending {
+    binding_hash: [u8; 32],
     pair: String,
     verifier: String,
     nonce: String,
@@ -294,6 +295,7 @@ struct Pending {
 }
 
 struct Session {
+    reviewer_handoff: bool,
     identity: Identity,
     expires_ms: u64,
 }
@@ -394,42 +396,65 @@ impl AuthProvider for OidcProvider {
     fn begin(&self, pair: &str, session: Option<&str>) -> AuthStep {
         let now = self.now_ms();
         let mut inner = self.lock();
-        if let Some(token) = session
-            && let Some(found) = inner.sessions.get(&Self::session_key(token))
+        let reviewer_handoff = pair == crate::review::SIGN_IN_MARKER;
+        if let Some(key) = session.map(Self::session_key)
+            && let Some(found) = inner.sessions.get(&key)
             && found.expires_ms > now
+            && found.reviewer_handoff == reviewer_handoff
         {
-            return AuthStep::Identified(found.identity.clone());
+            let identity = found.identity.clone();
+            if reviewer_handoff {
+                inner.sessions.remove(&key);
+            }
+            return AuthStep::Identified(identity);
         }
         inner.pending.retain(|_, p| p.expires_ms > now);
         if inner.pending.len() >= MAX_ENTRIES {
             inner.pending.clear();
         }
         let (state, nonce, verifier) = (random_hex(16), random_hex(16), new_verifier());
+        let binding = random_hex(32);
         let url = self.authorize_url(&state, &nonce, &verifier);
         inner.pending.insert(
-            state,
+            state.clone(),
             Pending {
+                binding_hash: hash_secret(&binding),
                 pair: pair.to_owned(),
                 verifier,
                 nonce,
                 expires_ms: now + PENDING_TTL_MS,
             },
         );
-        AuthStep::Redirect(url)
+        AuthStep::Redirect {
+            url,
+            state,
+            binding,
+            max_age_sec: PENDING_TTL_MS / 1000,
+        }
     }
 
     fn callback<'a>(
         &'a self,
         code: &'a str,
         state: &'a str,
+        binding: Option<&'a str>,
     ) -> BoxFuture<'a, Result<LoginDone, LoginError>> {
         Box::pin(async move {
-            // The state is consumed whether or not the rest succeeds: one
-            // redirect, one attempt.
-            let pending = self.lock().pending.remove(state).ok_or(LoginError)?;
-            if pending.expires_ms <= self.now_ms() || code.is_empty() || code.len() > 2048 {
-                return Err(LoginError);
-            }
+            let binding = binding
+                .filter(|value| value.len() == 64)
+                .ok_or(LoginError)?;
+            let pending = {
+                let mut inner = self.lock();
+                let pending = inner.pending.get(state).ok_or(LoginError)?;
+                if pending.expires_ms <= self.now_ms()
+                    || !crate::token::secure_eq(&pending.binding_hash, &hash_secret(binding))
+                    || code.is_empty()
+                    || code.len() > 2048
+                {
+                    return Err(LoginError);
+                }
+                inner.pending.remove(state).ok_or(LoginError)?
+            };
             let settings = self.settings.clone();
             let (code, verifier) = (code.to_owned(), pending.verifier.clone());
             // Blocking HTTP on a blocking thread.
@@ -474,11 +499,18 @@ impl AuthProvider for OidcProvider {
             if inner.sessions.len() >= MAX_ENTRIES {
                 inner.sessions.clear();
             }
+            let reviewer_handoff = pending.pair == crate::review::SIGN_IN_MARKER;
             inner.sessions.insert(
                 Self::session_key(&session),
                 Session {
                     identity,
-                    expires_ms: now + SESSION_TTL_MS,
+                    reviewer_handoff,
+                    expires_ms: now
+                        + if reviewer_handoff {
+                            PENDING_TTL_MS
+                        } else {
+                            SESSION_TTL_MS
+                        },
                 },
             );
             Ok(LoginDone {

@@ -200,7 +200,7 @@ enum Kind {
 #[derive(Default)]
 struct Reading {
     colour: Option<TriageColour>,
-    reasons: Vec<String>,
+    severities: std::collections::BTreeMap<String, traction_core::PinSeverity>,
     models: Vec<String>,
 }
 
@@ -208,7 +208,12 @@ impl Reading {
     fn colour(&mut self, colour: TriageColour, reason: String) {
         if colour != TriageColour::Green {
             self.colour = Some(self.colour.map_or(colour, |v| v.max(colour)));
-            push_unique(&mut self.reasons, reason);
+            let severity = match colour {
+                TriageColour::Red => traction_core::PinSeverity::Red,
+                _ => traction_core::PinSeverity::Yellow,
+            };
+            let previous = self.severities.entry(reason).or_insert(severity);
+            *previous = (*previous).max(severity);
         }
     }
 }
@@ -260,12 +265,13 @@ impl Inner {
             colour = colour.max(TriageColour::Yellow);
         }
         let mut all = heuristic.reasons;
-        for r in frames.reasons.iter().chain(&reading.reasons) {
+        for r in frames.reasons.iter().chain(reading.severities.keys()) {
             push_unique(&mut all, r.clone());
         }
         Triage {
             colour,
             reasons: all,
+            jev_severities: reading.severities,
             engine_id: ENGINE_ID.into(),
             rubric_version: format!(
                 "{}@{}+{}",
@@ -567,7 +573,10 @@ impl Inner {
                             &rubric.hint_if_unsettled
                         };
                         if let Some(hint) = hint {
-                            push_unique(&mut reading.reasons, hint.clone());
+                            reading
+                                .severities
+                                .entry(hint.clone())
+                                .or_insert(traction_core::PinSeverity::Info);
                         }
                     }
                 }
@@ -693,10 +702,14 @@ fn window_state(slot: &Slot, first_start_ms: u64) -> Value {
     put("minutes_with_activity", json!(slot.minutes));
     put("person_input_seconds", json!(slot.human_active_sec));
     put("ai_agent_working_seconds", json!(slot.agent_compute_sec));
-    put("manual_file_edits", json!(slot.mutations_manual));
-    put("ai_file_edits", json!(slot.mutations_harness));
-    put("ai_turns_started", json!(slot.turns_started));
-    put("ai_tool_failures", json!(slot.tool_failures));
+    let file_edits = slot.minute_evidence.iter().try_fold(0u64, |total, minute| {
+        minute
+            .change_count
+            .map(|changes| total + u64::from(changes))
+    });
+    if let Some(changes) = file_edits.filter(|_| !slot.minute_evidence.is_empty()) {
+        put("file_edits_and_commits", json!(changes));
+    }
     put("commits_by_the_person", json!(slot.commits_human));
     put("commits_by_an_ai_agent", json!(slot.commits_agent));
     if slot.rollup_windows > 0 {

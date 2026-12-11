@@ -514,6 +514,20 @@ fn pause_and_resume_answer_and_drop_only_that_sessions_events_in_between() {
     send(&daemon, &tool("a", "before"));
     step();
     assert_eq!(answer("pause", "a"), r#"{"paused":true}"#);
+    let live = daemon.live_db();
+    let persisted_end = || {
+        live.query_row(
+            "SELECT to_ms FROM session_pause WHERE harness_id = 'opencode' AND session_id = 'a'",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        persisted_end(),
+        None,
+        "the open span is stored before confirmation"
+    );
     assert_eq!(
         answer("pause", "a"),
         r#"{"paused":true}"#,
@@ -524,6 +538,11 @@ fn pause_and_resume_answer_and_drop_only_that_sessions_events_in_between() {
     send(&daemon, &tool("b", "other"));
     step();
     assert_eq!(answer("resume", "a"), r#"{"resumed":true}"#);
+    assert!(
+        persisted_end().is_some(),
+        "the stored pause closes before confirmation"
+    );
+    drop(live);
     step();
     send(&daemon, &tool("a", "after"));
     let db = daemon.shutdown_and_open_db();

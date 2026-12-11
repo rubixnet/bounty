@@ -353,6 +353,7 @@ struct Client {
     data_dir: PathBuf,
     settings: SyncSettings,
     writer: WriterSender,
+    device_pause: crate::device_pause::DevicePauseHandle,
     cursor: Option<Cursor>,
     os_username: String,
     rejected_logs: u64,
@@ -382,6 +383,9 @@ impl Client {
     }
 
     fn pass(&mut self) -> Result<Pass, Retry> {
+        let Some(epoch) = self.device_pause.tracking_epoch(crate::clock::now_ms_i64()) else {
+            return Ok(Pass::Idle);
+        };
         let (Some(url), Some(token)) = (self.server_url(), self.token()) else {
             return Ok(Pass::Idle);
         };
@@ -418,12 +422,18 @@ impl Client {
             chunk.request.build = self.settings.build.clone();
         }
         let body = serde_json::to_vec(&chunk.request).map_err(|_| Retry::After(None))?;
-        let reply = post_json(
-            &format!("{url}/v1/anchors"),
-            Some(&token),
-            &body,
-            self.settings.request_timeout,
-        )
+        let reply = {
+            let _upload = self.device_pause.upload_guard();
+            if self.device_pause.tracking_epoch(crate::clock::now_ms_i64()) != Some(epoch) {
+                return Ok(Pass::Idle);
+            }
+            post_json(
+                &format!("{url}/v1/anchors"),
+                Some(&token),
+                &body,
+                self.settings.request_timeout,
+            )
+        }
         .map_err(|error| {
             log::error("sync request failed", &error);
             Retry::After(None)
@@ -530,12 +540,14 @@ pub fn spawn(
     data_dir: &Path,
     writer: WriterSender,
     settings: SyncSettings,
+    device_pause: crate::device_pause::DevicePauseHandle,
 ) -> io::Result<SyncThread> {
     let (stop, rx) = mpsc::channel();
     let mut client = Client {
         data_dir: data_dir.to_path_buf(),
         settings,
         writer,
+        device_pause,
         cursor: None,
         os_username: os_username(),
         rejected_logs: 0,

@@ -10,7 +10,8 @@
 //! binary), `--warmup-secs <n>` (default 30), `--window-secs <n>` (default
 //! 60), `--interval-ms <n>` (default 1000), `--report <file>` (also write the
 //! JSON there), `--extra-pid <pid>` or `--tray <path>` (a second process,
-//! reported under `extra` but never gated; `--tray` spawns the program and
+//! reported under `extra` with informational CPU and memory; `--tray` requires
+//! a live, readable helper. It spawns the program and
 //! stops it at the end).
 //!
 //! Memory semantics (the gate uses each OS's true RSS analogue):
@@ -473,10 +474,17 @@ fn measure(o: &Options, scratch: &Path) -> Result<(Value, bool), String> {
             t.as_nanos(),
             read_process(pid).map_err(|e| format!("daemon exited or unreadable: {e}"))?,
         ));
-        if let Some(p) = extra_pid
-            && let Ok(r) = read_process(p)
+        if let Some(tray) = tray.as_mut() {
+            if child_exited(tray) {
+                return Err("tray exited during warm-up or sampling".to_owned());
+            }
+            let reading =
+                read_process(tray.0.id()).map_err(|e| format!("tray exited or unreadable: {e}"))?;
+            extra_samples.push((t.as_nanos(), reading));
+        } else if let Some(p) = extra_pid
+            && let Ok(reading) = read_process(p)
         {
-            extra_samples.push((t.as_nanos(), r));
+            extra_samples.push((t.as_nanos(), reading));
         }
         if t >= o.window {
             break;
@@ -487,8 +495,12 @@ fn measure(o: &Options, scratch: &Path) -> Result<(Value, bool), String> {
         );
     }
     // A daemon that died mid-window must not pass.
-    if daemon_exited(&mut daemon) {
+    if child_exited(&mut daemon) {
         return Err("daemon exited during the window".to_owned());
+    }
+
+    if tray.as_mut().is_some_and(child_exited) {
+        return Err("tray exited during the window".to_owned());
     }
 
     let gated: Vec<u64> = samples.iter().map(|(_, r)| r.gated_bytes).collect();
@@ -545,8 +557,8 @@ fn measure(o: &Options, scratch: &Path) -> Result<(Value, bool), String> {
     Ok((report, failures.is_empty()))
 }
 
-fn daemon_exited(daemon: &mut Guard) -> bool {
-    !matches!(daemon.0.try_wait(), Ok(None))
+fn child_exited(child: &mut Guard) -> bool {
+    !matches!(child.0.try_wait(), Ok(None))
 }
 
 fn main() -> ExitCode {
