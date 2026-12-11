@@ -74,6 +74,29 @@ impl WriterSender {
     }
 }
 
+/// A Frame must enter the writer queue while its capture permission is
+/// held. The scheduler waits for the actual commit after releasing it.
+pub(crate) struct CommitReceipt(Receiver<bool>);
+
+impl CommitReceipt {
+    pub(crate) fn committed(self) -> bool {
+        self.0.recv_timeout(COMMITTED_TIMEOUT).unwrap_or(false)
+    }
+}
+
+impl WriterSender {
+    pub(crate) fn try_enqueue_frame(
+        &self,
+        frame: Box<storage::FrameRecordWrite>,
+    ) -> Option<CommitReceipt> {
+        let (done, wait) = mpsc::sync_channel(1);
+        self.0
+            .try_send(Message::Committed(WriteOp::Frame(frame), done))
+            .ok()?;
+        Some(CommitReceipt(wait))
+    }
+}
+
 pub struct WriterThread {
     handle: JoinHandle<()>,
     stopping: Arc<AtomicBool>,

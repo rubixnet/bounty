@@ -4,9 +4,9 @@
 //! child process ever calls into this module; the daemon never holds pixels.
 //!
 //! A [`Focus`] is what the daemon reads before spawning and passes on as
-//! `--display` and `--expect-focus`; the child reads it again right after the
-//! grab and discards the Frame if it changed. Its `token` is opaque (a window
-//! or process identity, never a title) and is never stored.
+//! `--display` and `--expect-focus`. The child checks window identity,
+//! display and denylist before and after the grab. Its `token` identifies a
+//! window without carrying the title and is never stored.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -37,7 +37,7 @@ pub enum GrabError {
 /// The focused window's identity and the display that holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Focus {
-    /// Opaque focus identity (window handle/id or process id).
+    /// Opaque window identity.
     pub token: String,
     /// The backend's display id (`--display`).
     pub display: String,
@@ -70,9 +70,7 @@ pub fn permission_granted() -> bool {
     true
 }
 
-/// The main display's backend id (`--display`): what `focus()` names on
-/// macOS, and `"0"` on the backends that grab the focused screen whatever
-/// the id.
+/// The main display's backend id on macOS, or `"0"` elsewhere.
 pub fn main_display() -> String {
     #[cfg(target_os = "macos")]
     return macos::main_display();

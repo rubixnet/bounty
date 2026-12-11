@@ -68,6 +68,10 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_16,
     MIGRATION_17,
     MIGRATION_18,
+    // Seed existing installations from Frames recorded before slot checkpointing.
+    "CREATE TABLE capture_slot (nonce_id TEXT PRIMARY KEY, last_ms INTEGER NOT NULL);
+     INSERT INTO capture_slot SELECT nonce_id, max(scheduled_at_ms) FROM frame
+     WHERE trigger = 'scheduled' AND nonce_id IS NOT NULL AND scheduled_at_ms IS NOT NULL GROUP BY nonce_id;",
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -813,6 +817,10 @@ pub enum WriteOp {
     /// window was already sealed is discarded: its Vault file is deleted and
     /// no record is written (it is never re-sealed).
     Frame(Box<FrameRecordWrite>),
+    CaptureSlot {
+        nonce_id: String,
+        last_ms: i64,
+    },
     /// Vault retention: sets `pixels_state = expired` on each listed Frame
     /// that still has its pixels and, once that is committed, deletes its
     /// Vault file. Frame Records are never deleted.
@@ -906,6 +914,7 @@ impl WriteOp {
             | Self::Commit(_)
             | Self::Rollup(_)
             | Self::SyncCursor(_)
+            | Self::CaptureSlot { .. }
             | Self::Frame(_)
             | Self::ExpireFrames(_)
             | Self::RedactFrames(_) => 0,
@@ -1366,6 +1375,13 @@ pub fn apply_batch_with(
                     to_i64(cursor.terminal_rejections),
                     to_i64(cursor.updated_at_ms),
                 ])?;
+            }
+            WriteOp::CaptureSlot { nonce_id, last_ms } => {
+                tx.prepare_cached(
+                    "INSERT INTO capture_slot (nonce_id, last_ms) VALUES (?1, ?2)
+                    ON CONFLICT(nonce_id) DO UPDATE SET last_ms = max(last_ms, excluded.last_ms)",
+                )?
+                .execute(params![nonce_id, last_ms])?;
             }
             WriteOp::Frame(frame) => {
                 insert_frame(&tx, frame)?;

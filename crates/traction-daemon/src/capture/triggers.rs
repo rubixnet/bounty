@@ -46,9 +46,9 @@ pub fn read_activity(data_dir: &Path, now_ms: u64, window: Duration) -> Activity
         let project_active = conn.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM traction_event
-                 WHERE timestamp_ms >= ?1 AND project_id IS NOT NULL
+                 WHERE timestamp_ms BETWEEN ?1 AND ?2 AND project_id IS NOT NULL
                    AND (event_type = 'FILE_MUTATION' OR harness_id IS NOT NULL))",
-            [since],
+            [since, ms(now_ms)],
             |row| row.get(0),
         )?;
         let paused = conn.query_row(
@@ -93,12 +93,14 @@ impl EventTriggers {
             let conn = open(data_dir)?;
             let mut stmt = conn.prepare(
                 "SELECT event_type, timestamp_ms FROM traction_event
-                 WHERE timestamp_ms > ?1 AND project_id IS NOT NULL
+                 WHERE timestamp_ms > ?1 AND timestamp_ms <= ?2 AND project_id IS NOT NULL
                    AND event_type IN ('PROMPT_SUBMIT', 'TOOL_FAIL')
                  ORDER BY timestamp_ms",
             )?;
-            stmt.query_map([ms(self.cursor_ms)], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
+            stmt.query_map([ms(self.cursor_ms), ms(now_ms)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect()
         };
         let events = read().ok()?;
         let mut trigger = None;

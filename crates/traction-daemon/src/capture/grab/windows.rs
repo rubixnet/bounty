@@ -11,7 +11,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
-    HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, ReleaseDC, SRCCOPY,
     SelectObject,
 };
 use windows_sys::Win32::System::Threading::{
@@ -27,11 +27,19 @@ use crate::capture::policy::{FocusSnapshot, TitleRead};
 pub fn focus() -> Option<Focus> {
     // SAFETY: no preconditions; null means no foreground window.
     let hwnd = unsafe { GetForegroundWindow() };
+    window_focus(hwnd)
+}
+
+fn window_focus(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Focus> {
     if hwnd.is_null() {
         return None;
     }
-    // SAFETY: `hwnd` is a window handle; the flag never returns null.
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+    // SAFETY: query only. A window that intersects no monitor cannot
+    // authorize pixels from an unrelated display.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if monitor.is_null() {
+        return None;
+    }
     Some(Focus {
         token: format!("hwnd:{:x}", hwnd as usize),
         display: (monitor as usize).to_string(),
@@ -68,31 +76,30 @@ fn window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> TitleRead {
     // SAFETY: a plain query on a window handle; 0 is an empty title or a
     // failure, and both fail closed in the policy.
     let len = unsafe { GetWindowTextLengthW(hwnd) };
-    if len <= 0 {
+    if !(1..=32_767).contains(&len) {
         return TitleRead::Unreadable;
     }
-    let mut buf = vec![0u16; len as usize + 1];
-    // SAFETY: `buf` holds `len + 1` UTF-16 units.
+    let mut buf = vec![0u16; len as usize + 2];
+    // SAFETY: the extra unit distinguishes a growing, truncated title
+    // from an exact fit. The last unit is reserved for the NUL.
     let read = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    if read <= 0 {
+    // SAFETY: a second plain query on the same window.
+    let after = unsafe { GetWindowTextLengthW(hwnd) };
+    complete_title(&buf, len, read, after)
+}
+
+fn complete_title(buf: &[u16], before: i32, read: i32, after: i32) -> TitleRead {
+    if read <= 0 || before != read || after != read || read as usize >= buf.len() - 1 {
         return TitleRead::Unreadable;
     }
-    TitleRead::Text(String::from_utf16_lossy(&buf[..read as usize]))
+    String::from_utf16(&buf[..read as usize]).map_or(TitleRead::Unreadable, TitleRead::Text)
 }
 
 /// The foreground window's identity, category and title, read in one pass.
 pub fn snapshot() -> Option<FocusSnapshot> {
     // SAFETY: no preconditions; null means no foreground window.
     let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_null() {
-        return None;
-    }
-    // SAFETY: `hwnd` is a window handle; the flag never returns null.
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
-    let focus = Focus {
-        token: format!("hwnd:{:x}", hwnd as usize),
-        display: (monitor as usize).to_string(),
-    };
+    let focus = window_focus(hwnd)?;
     // The path lives only for this lookup.
     let image = process_image(hwnd);
     Some(FocusSnapshot::windows(&image, focus, window_title(hwnd)))
@@ -227,7 +234,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, MonitorFromPoint, UpdateWindow};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateSolidBrush, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, UpdateWindow,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
@@ -255,6 +264,15 @@ mod tests {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    #[test]
+    fn only_a_complete_stable_title_is_readable() {
+        let buf = [65, 66, 0, 0];
+        assert!(complete_title(&buf, 2, 2, 2) == TitleRead::Text("AB".into()));
+        assert!(complete_title(&buf, 2, 3, 8) == TitleRead::Unreadable);
+        assert!(complete_title(&buf, 2, 2, 3) == TitleRead::Unreadable);
+        assert!(complete_title(&buf, 2, 1, 1) == TitleRead::Unreadable);
     }
 
     fn pump(for_how_long: Duration) {

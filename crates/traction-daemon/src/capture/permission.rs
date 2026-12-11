@@ -10,6 +10,7 @@
 //! `status` reports `on | off | permission_missing | unsupported(wayland |
 //! macos_version)`. Wayland never tries the portal.
 
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::Path;
@@ -20,7 +21,7 @@ use super::settings::VisualProof;
 /// Why Visual Proof Mode cannot work on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A Wayland session (and no X11 display): the portal is never tried.
+    /// The session provides no usable X11 display. This includes XWayland.
     Wayland,
     /// macOS older than 14 (no `SCScreenshotManager`).
     MacosVersion,
@@ -56,25 +57,16 @@ impl fmt::Display for Status {
     }
 }
 
-/// The Linux session check, from the environment's two display variables.
-/// An X11 display wins (XWayland included: `GetImage` works there for the
-/// X clients only, and the child fails cleanly for the rest).
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "only Linux calls it; unit-tested everywhere")
-)]
+/// Use the same session choice for status, enable, focus, grab and presence.
+#[cfg(target_os = "linux")]
 pub fn linux_support(
     display: Option<&OsStr>,
     wayland_display: Option<&OsStr>,
 ) -> Result<(), Unsupported> {
-    let set = |v: Option<&OsStr>| v.is_some_and(|v| !v.is_empty());
-    if set(display) {
-        Ok(())
-    } else if set(wayland_display) {
-        Err(Unsupported::Wayland)
-    } else {
-        // No display at all: nothing to capture, and nothing to blame.
-        Ok(())
+    use crate::presence::platform::linux::{Session, choose};
+    match choose(display, wayland_display) {
+        Session::X11 => Ok(()),
+        Session::NoX11 => Err(Unsupported::Wayland),
     }
 }
 
@@ -133,13 +125,14 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn wayland_is_unsupported_and_an_x11_display_wins() {
+    fn only_a_native_x11_session_is_supported() {
         let (x, w) = (Some(OsStr::new(":0")), Some(OsStr::new("wayland-0")));
         assert_eq!(linux_support(None, w), Err(Unsupported::Wayland));
-        assert_eq!(linux_support(x, w), Ok(()), "XWayland has an X display");
+        assert_eq!(linux_support(x, w), Err(Unsupported::Wayland));
         assert_eq!(linux_support(x, None), Ok(()));
-        assert_eq!(linux_support(None, None), Ok(()));
+        assert_eq!(linux_support(None, None), Err(Unsupported::Wayland));
         assert_eq!(
             linux_support(Some(OsStr::new("")), w),
             Err(Unsupported::Wayland)

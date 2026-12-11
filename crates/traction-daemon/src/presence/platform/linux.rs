@@ -14,7 +14,7 @@
 //!
 //! Any X11 error lowers the tier and logs once. Nothing here panics.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,18 +250,40 @@ impl Backend for X11Backend {
     }
 }
 
-/// Ids of the XTEST slave devices (names start `Virtual core XTEST`).
-fn xtest_devices(conn: &RustConnection) -> Result<HashSet<u16>, ()> {
-    let reply = xinput::xi_query_device(conn, ALL_DEVICES)
-        .map_err(|_| ())?
-        .reply()
-        .map_err(|_| ())?;
-    Ok(reply
-        .infos
-        .iter()
-        .filter(|info| is_xtest_name(&info.name))
-        .map(|info| info.deviceid)
-        .collect())
+/// Only identified, enabled slave devices may contribute input. The
+/// sequence number ties this map to the point at which the X server read
+/// it; older queued events may refer to a previous owner of a reused id.
+struct InputSources {
+    sequence: u64,
+    injected: HashMap<u16, bool>,
+}
+
+impl InputSources {
+    fn read(conn: &RustConnection) -> Result<Self, ()> {
+        let query = xinput::xi_query_device(conn, ALL_DEVICES).map_err(|_| ())?;
+        let sequence = query.sequence_number();
+        let infos = query.reply().map_err(|_| ())?.infos;
+        let injected = infos
+            .iter()
+            .filter(|i| {
+                i.enabled
+                    && !i.name.is_empty()
+                    && matches!(
+                        i.type_,
+                        xinput::DeviceType::SLAVE_KEYBOARD | xinput::DeviceType::SLAVE_POINTER
+                    )
+            })
+            .map(|i| (i.deviceid, is_xtest_name(&i.name)))
+            .collect();
+        Ok(Self { sequence, injected })
+    }
+
+    fn classify(&self, sequence: u64, source: u16) -> Option<bool> {
+        if sequence < self.sequence {
+            return None;
+        }
+        self.injected.get(&source).copied()
+    }
 }
 
 fn is_xtest_name(name: &[u8]) -> bool {
@@ -273,35 +295,56 @@ fn is_xtest_name(name: &[u8]) -> bool {
 fn run_input(display: &str, tx: &Sender<Msg>) -> Result<(), ()> {
     let (conn, screen) = RustConnection::connect(Some(display)).map_err(|_| ())?;
     let root = conn.setup().roots.get(screen).ok_or(())?.root;
-    xinput::xi_query_version(&conn, 2, 0)
+    // RawEvent.sourceid is undefined for clients negotiating XI 2.0.
+    let version = xinput::xi_query_version(&conn, 2, 1)
         .map_err(|_| ())?
         .reply()
         .map_err(|_| ())?;
-    let xtest = xtest_devices(&conn)?;
+    if (version.major_version, version.minor_version) < (2, 1) {
+        return Err(());
+    }
     let mask = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_MOTION;
     xinput::xi_select_events(
         &conn,
         root,
-        &[xinput::EventMask {
-            deviceid: ALL_MASTER_DEVICES,
-            mask: vec![mask],
-        }],
+        &[
+            xinput::EventMask {
+                deviceid: ALL_MASTER_DEVICES,
+                mask: vec![mask],
+            },
+            // The protocol only accepts hierarchy subscriptions on XIAllDevices.
+            xinput::EventMask {
+                deviceid: ALL_DEVICES,
+                mask: vec![XIEventMask::HIERARCHY],
+            },
+        ],
     )
     .map_err(|_| ())?
     .check()
     .map_err(|_| ())?;
+    // Subscribe before the initial enumeration so no hierarchy change is lost.
+    let mut sources = InputSources::read(&conn)?;
     loop {
-        let event = conn.wait_for_event().map_err(|_| ())?;
+        let (event, sequence) = conn.wait_for_event_with_sequence().map_err(|_| ())?;
         let (kind, source) = match event {
+            Event::XinputHierarchy(_) => {
+                if sequence >= sources.sequence {
+                    sources = InputSources::read(&conn)?;
+                }
+                continue;
+            }
             Event::XinputRawKeyPress(e) => (InputKind::Key, e.sourceid),
             Event::XinputRawButtonPress(e) => (InputKind::Pointer, e.sourceid),
             Event::XinputRawMotion(e) => (InputKind::Pointer, e.sourceid),
             _ => continue,
         };
+        let Some(injected) = sources.classify(sequence, source) else {
+            continue;
+        };
         let sent = tx.send(Msg::Input {
             t_ms: now_ms(),
             kind,
-            injected: xtest.contains(&source),
+            injected,
         });
         if sent.is_err() {
             return Ok(());
@@ -314,6 +357,18 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
+
+    #[test]
+    fn unknown_or_pre_refresh_input_never_counts_as_real() {
+        let sources = InputSources {
+            sequence: 19,
+            injected: [(5, false), (6, true)].into(),
+        };
+        assert_eq!(sources.classify(19, 5), Some(false));
+        assert_eq!(sources.classify(19, 6), Some(true));
+        assert_eq!(sources.classify(20, 8), None);
+        assert_eq!(sources.classify(18, 5), None);
+    }
 
     #[test]
     fn the_session_is_chosen_from_the_environment() {

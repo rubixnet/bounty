@@ -8,6 +8,7 @@
 //! event stamped before a `/stop-track` but routed after it is still kept.
 
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 use traction_core::HarnessId;
 
@@ -29,8 +30,25 @@ impl Span {
     }
 }
 
+/// Open Session Pauses and a generation that changes on every live Stop.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CaptureSessions(Arc<RwLock<(usize, u64)>>);
+
+impl CaptureSessions {
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        (state.0 == 0).then_some(state.1)
+    }
+
+    pub(crate) fn with_epoch<T>(&self, epoch: u64, accept: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.read().unwrap_or_else(|e| e.into_inner());
+        (*state == (0, epoch)).then(accept)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Pauses {
+    pub(crate) capture: CaptureSessions,
     /// Each session's spans, oldest first; at most one is open.
     spans: HashMap<SessionKey, Vec<Span>>,
 }
@@ -52,6 +70,13 @@ impl Pauses {
         for spans in pauses.spans.values_mut() {
             spans.sort_by_key(|span| span.from_ms);
         }
+        let open = pauses
+            .spans
+            .values()
+            .flatten()
+            .filter(|s| s.to_ms.is_none())
+            .count();
+        pauses.capture.0.write().unwrap().0 = open;
         pauses
     }
 
@@ -134,6 +159,9 @@ impl Pauses {
         };
         match (action, open) {
             (PauseAction::Stop, None) => {
+                let mut state = self.capture.0.write().unwrap_or_else(|e| e.into_inner());
+                state.0 += 1;
+                state.1 = state.1.wrapping_add(1);
                 spans.push(Span {
                     from_ms: at_ms,
                     to_ms: None,
@@ -144,6 +172,7 @@ impl Pauses {
                 // A clock step backwards never makes a span end before it
                 // began.
                 let to_ms = at_ms.max(span.from_ms);
+                self.capture.0.write().unwrap_or_else(|e| e.into_inner()).0 -= 1;
                 span.to_ms = Some(to_ms);
                 Some(WriteOp::PauseEnd(row(span.from_ms, Some(to_ms))))
             }

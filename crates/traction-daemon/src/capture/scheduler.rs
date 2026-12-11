@@ -29,11 +29,12 @@ use super::{
     DEFAULT_VAULT_MAX_BYTES, RETENTION_INTERVAL, TRIGGER_FRESHNESS, VAULT_RETENTION, grab,
     retention, runner,
 };
-use crate::clock::now_ms;
+use crate::clock::{now_ms, now_ms_i64};
 use crate::device_pause::DevicePauseHandle;
 use crate::log;
+use crate::pause::CaptureSessions;
 use crate::storage::{FrameRecordWrite, WriteOp};
-use crate::writer::WriterSender;
+use crate::writer::{CommitReceipt, WriterSender};
 
 /// The window start of the capture child now running, if any.
 #[derive(Debug, Clone)]
@@ -129,6 +130,7 @@ pub fn spawn(
     in_flight: InFlight,
     settings: CaptureSettings,
     device_pause: DevicePauseHandle,
+    sessions: CaptureSessions,
 ) -> std::io::Result<CaptureThread> {
     let program = match &settings.program {
         Some(program) => program.clone(),
@@ -172,7 +174,10 @@ pub fn spawn(
                 // A Device Pause takes no screenshot at all, and what happened
                 // during it (a trigger, an active Project) is forgotten, so
                 // nothing is grabbed on Resume for the paused time.
-                let paused = device_pause.is_paused_at(i64::try_from(now).unwrap_or(i64::MAX));
+                let device_epoch = device_pause.capture_epoch(now_ms_i64());
+                let session_epoch = sessions.epoch();
+                let epochs = device_epoch.zip(session_epoch);
+                let paused = epochs.is_none();
                 let usable = grab_allowed(
                     proof.enabled,
                     paused,
@@ -201,32 +206,38 @@ pub fn spawn(
                         None
                     },
                 };
-                if let Some(attempt) = engine.step(readings, &mut csprng) {
-                    let report = capture_once(
+                if let Some(attempt) = engine.step_with_slot(readings, &mut csprng, |slot| {
+                    claim_slot(&data_dir, &writer, slot)
+                }) && let Some((device_epoch, session_epoch)) = epochs
+                {
+                    let permit = CapturePermit {
+                        data_dir: &data_dir,
+                        proof,
+                        device: &device_pause,
+                        device_epoch,
+                        sessions: &sessions,
+                        session_epoch,
+                    };
+                    in_flight.set(Some(window_of(now_ms())));
+                    if let Some((stage, written)) = capture_once(
                         &program,
                         &data_dir,
-                        &in_flight,
-                        &settings,
+                        settings.child_timeout,
                         &attempt,
                         prev_dhash,
                         proof.webp_quality,
-                    );
-                    if let Some(
-                        ChildReport::Written { dhash, .. } | ChildReport::Duplicate { dhash },
-                    ) = &report
+                        || permit.current() && grab::permission_granted(),
+                    ) && let Some(pending) = permit.accept(|| {
+                        grab::permission_granted()
+                            .then(|| {
+                                queue_frame(&data_dir, stage.path(), &writer, &written, &attempt)
+                            })
+                            .flatten()
+                    }) && let Some(hash) = pending.recorded_hash()
                     {
-                        prev_dhash = u64::from_str_radix(dhash, 16).ok();
+                        prev_dhash = Some(hash);
                     }
-                    let sent = match frame_op(&data_dir, report.as_ref(), &attempt) {
-                        Some(op) => writer.send(op).is_ok(),
-                        None => true,
-                    };
-                    // Only now: the writer queue is FIFO, so the Frame is
-                    // recorded before any batch that seals its window.
                     in_flight.set(None);
-                    if !sent {
-                        return;
-                    }
                 }
                 let to_slot = engine
                     .next_due_ms()
@@ -274,16 +285,72 @@ fn window_of(ms: u64) -> u64 {
     ms / width * width
 }
 
+struct CapturePermit<'a> {
+    data_dir: &'a Path,
+    proof: VisualProof,
+    device: &'a DevicePauseHandle,
+    device_epoch: usize,
+    sessions: &'a CaptureSessions,
+    session_epoch: u64,
+}
+
+impl CapturePermit<'_> {
+    fn current(&self) -> bool {
+        VisualProof::load(self.data_dir) == self.proof
+            && self.device.capture_epoch(now_ms_i64()) == Some(self.device_epoch)
+            && self.sessions.epoch() == Some(self.session_epoch)
+    }
+
+    fn accept<T>(&self, queue: impl FnOnce() -> Option<T>) -> Option<T> {
+        let _lock = super::settings::permission_lock(self.data_dir).ok()?;
+        if VisualProof::load(self.data_dir) != self.proof {
+            return None;
+        }
+        self.device
+            .with_capture_epoch(self.device_epoch, now_ms_i64(), || {
+                self.sessions.with_epoch(self.session_epoch, queue)
+            })??
+    }
+}
+
+/// Only the single scheduler claims slots. Persist before applying policy
+/// so even an inactive, failed or interrupted slot is spent after restart.
+fn claim_slot(data_dir: &Path, writer: &WriterSender, slot: &Slot) -> bool {
+    let Some(id) = &slot.nonce_id else {
+        return true;
+    };
+    let Ok(last_ms) = i64::try_from(slot.t_ms) else {
+        return false;
+    };
+    let spent = crate::storage::open_read_only(data_dir).and_then(|conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capture_slot WHERE nonce_id = ?1 AND last_ms >= ?2)",
+            rusqlite::params![id, last_ms],
+            |r| r.get::<_, bool>(0),
+        )
+    });
+    matches!(spent, Ok(false))
+        && writer
+            .send_committed(WriteOp::CaptureSlot {
+                nonce_id: id.clone(),
+                last_ms,
+            })
+            .unwrap_or(false)
+}
+
 fn capture_once(
     program: &Path,
     data_dir: &Path,
-    in_flight: &InFlight,
-    settings: &CaptureSettings,
+    timeout: Duration,
     attempt: &Attempt,
     prev_dhash: Option<u64>,
     quality: f32,
-) -> Option<ChildReport> {
-    // The caller clears `in_flight`.
+    allowed: impl Fn() -> bool,
+) -> Option<(tempfile::TempDir, ChildReport)> {
+    let stage = tempfile::Builder::new()
+        .prefix(runner::STAGE_PREFIX)
+        .tempdir_in(super::vault::vault_dir(data_dir))
+        .ok()?;
     let args = ChildArgs {
         data_dir: data_dir.to_path_buf(),
         display: attempt.focus.display.clone(),
@@ -294,24 +361,27 @@ fn capture_once(
         expect_focus: attempt.focus.token.clone(),
         quality,
     };
-    in_flight.set(Some(window_of(now_ms())));
-    let report = runner::run_child(program, &args, settings.child_timeout);
-    if report.is_none() {
-        log::warn("a capture child was killed or reported nothing; no Frame recorded");
-    }
-    report
+    let report = runner::run(program, &args, timeout, Some(stage.path()), allowed)?;
+    matches!(report, ChildReport::Written { .. }).then_some((stage, report))
 }
 
-/// The writer op for a `written` report.
-fn frame_op(data_dir: &Path, report: Option<&ChildReport>, attempt: &Attempt) -> Option<WriteOp> {
-    let Some(ChildReport::Written {
+// Called under the permission and pause locks. Dropping the staging
+// directory discards even a file written just before the child was killed.
+fn queue_frame(
+    data_dir: &Path,
+    stage: &Path,
+    writer: &WriterSender,
+    report: &ChildReport,
+    attempt: &Attempt,
+) -> Option<PendingFrame> {
+    let ChildReport::Written {
         frame_id,
         frame_hash,
         captured_at_ms,
         width,
         height,
-        ..
-    }) = report
+        dhash,
+    } = report
     else {
         return None;
     };
@@ -321,27 +391,137 @@ fn frame_op(data_dir: &Path, report: Option<&ChildReport>, attempt: &Attempt) ->
         captured_at_ms: *captured_at_ms,
         trigger: attempt.trigger,
         scheduled_at_ms: attempt.slot.as_ref().map(|s| s.t_ms),
-        nonce_id: attempt
-            .slot
-            .as_ref()
-            .and_then(|s: &Slot| s.nonce_id.clone()),
+        nonce_id: attempt.slot.as_ref().and_then(|s| s.nonce_id.clone()),
     };
-    let vault_file = super::vault::frame_path(data_dir, frame_id);
-    if record.validate().is_err() {
-        let _ = std::fs::remove_file(&vault_file);
+    record.validate().ok()?;
+    let path = super::vault::frame_path(data_dir, frame_id);
+    let hash = u64::from_str_radix(dhash, 16).ok()?;
+    // Redacted records can outlive their files across a clock correction.
+    let known: bool = crate::storage::open_read_only(data_dir)
+        .ok()?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM frame WHERE frame_id = ?1)",
+            [frame_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if known {
         return None;
     }
-    Some(WriteOp::Frame(Box::new(FrameRecordWrite {
+    let staged =
+        tempfile::TempPath::try_from_path(super::vault::frame_path(stage, frame_id)).ok()?;
+    staged.persist_noclobber(&path).ok()?;
+    let receipt = writer.try_enqueue_frame(Box::new(FrameRecordWrite {
         record,
         width: *width,
         height: *height,
-        vault_file,
-    })))
+        vault_file: path.clone(),
+    }));
+    match receipt {
+        Some(receipt) => Some(PendingFrame {
+            receipt,
+            path,
+            hash,
+        }),
+        None => {
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    }
+}
+
+struct PendingFrame {
+    receipt: CommitReceipt,
+    path: PathBuf,
+    hash: u64,
+}
+
+impl PendingFrame {
+    fn recorded_hash(self) -> Option<u64> {
+        // A sealed-window rejection removes its file even on a successful batch.
+        (self.receipt.committed() && self.path.is_file()).then_some(self.hash)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spent_nonce_slot_stays_spent_after_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = |at, nonce: &str| {
+            let conn = crate::storage::open(dir.path()).unwrap();
+            let key = traction_core::DeviceSigningKey::from_seed(zeroize::Zeroizing::new([3; 32]))
+                .unwrap();
+            let sealer = crate::storage::Sealer::open(&conn, key).unwrap();
+            let (writer, thread) = crate::writer::spawn(conn, Default::default(), sealer).unwrap();
+            let ok = claim_slot(
+                dir.path(),
+                &writer,
+                &Slot {
+                    t_ms: at,
+                    nonce_id: Some(nonce.into()),
+                },
+            );
+            drop(writer);
+            thread.join().unwrap();
+            ok
+        };
+        assert!(claim(120_000, "first"));
+        assert!(!claim(120_000, "first"));
+        assert!(claim(190_000, "first"));
+        assert!(claim(240_000, "second"));
+        assert!(!claim(120_000, "first"));
+    }
+
+    #[test]
+    fn a_completed_capture_cannot_publish_after_any_permission_was_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = crate::device_pause::DevicePause::new(Vec::new());
+        let mut sessions = crate::pause::Pauses::default();
+        let session_gate = sessions.capture.clone();
+        let handle = device.handle();
+        super::super::settings::enable(dir.path()).unwrap();
+        for kind in ["proof", "device", "session"] {
+            let permit = CapturePermit {
+                data_dir: dir.path(),
+                proof: VisualProof::load(dir.path()),
+                device: &handle,
+                device_epoch: handle.capture_epoch(now_ms_i64()).unwrap(),
+                sessions: &session_gate,
+                session_epoch: session_gate.epoch().unwrap(),
+            };
+            assert_eq!(permit.accept(|| Some(true)), Some(true));
+            match kind {
+                "proof" => {
+                    super::super::settings::disable(dir.path()).unwrap();
+                    super::super::settings::enable(dir.path()).unwrap();
+                }
+                "device" => {
+                    device.pause(now_ms_i64(), None);
+                    device.resume(now_ms_i64());
+                }
+                _ => {
+                    use crate::claude_code::pause::PauseAction;
+                    sessions.apply(
+                        PauseAction::Stop,
+                        traction_core::HarnessId::ClaudeCode,
+                        "s",
+                        1,
+                    );
+                    sessions.apply(
+                        PauseAction::Resume,
+                        traction_core::HarnessId::ClaudeCode,
+                        "s",
+                        2,
+                    );
+                }
+            }
+            assert!(!permit.current());
+            assert_eq!(permit.accept(|| Some(true)), None, "{kind}");
+        }
+    }
 
     #[test]
     fn a_device_pause_forbids_every_grab_and_skips_the_permission_check() {

@@ -67,7 +67,7 @@ impl TitleRead {
 /// app's category and password-manager flag (both decided from the app
 /// identity, which is not kept), and the title. Not `Debug` and never
 /// stored: the title lives only until [`decide`] returns.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FocusSnapshot {
     focus: Focus,
     category: AppCategory,
@@ -245,6 +245,12 @@ pub fn decide(activity: Activity, snapshot: Option<FocusSnapshot>) -> Decision {
     if activity.paused {
         return Decision::Deny(DenyReason::Paused);
     }
+    decide_focus(snapshot)
+}
+
+/// Apply the window policy at admission and on both sides of the OS grab.
+/// Only the opaque window and display identities survive the decision.
+pub(super) fn decide_focus(snapshot: Option<FocusSnapshot>) -> Decision {
     let Some(snapshot) = snapshot else {
         return Decision::Deny(DenyReason::NoFocus);
     };

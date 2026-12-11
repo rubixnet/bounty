@@ -26,6 +26,7 @@ zeroize.workspace = true
 webp.workspace = true
 chacha20poly1305.workspace = true
 hmac.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
@@ -46,4 +47,3 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-tempfile.workspace = true

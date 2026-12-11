@@ -65,18 +65,24 @@ fn a_git_commit_is_one_observation_and_the_message_never_reaches_sqlite() {
         (!rows.is_empty()).then_some(rows)
     });
     assert_eq!(rows, [(project, oid)]);
-    drop(db);
-
-    daemon.shutdown();
-    for name in ["traction.db", "traction.db-wal"] {
-        let path = daemon.data_dir().join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
+    let dir = daemon.data_dir().to_owned();
+    let scan = |name: &str, allow_absent: bool| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => {
+            assert!(!bytes.is_empty());
             assert!(
                 !bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
-                "the commit message reached {name}"
+                "commit message reached {name}"
             );
         }
-    }
+        Err(e) if allow_absent && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("reading {name}: {e}"),
+    };
+    scan("traction.db", false);
+    scan("traction.db-wal", false);
+    drop(db);
+    daemon.shutdown();
+    scan("traction.db", false);
+    scan("traction.db-wal", true);
 }
 
 #[test]
@@ -181,12 +187,15 @@ fn linked_worktree_scenario(mut daemon: TestDaemon) {
 
     // An event from inside the linked worktree makes the Router resolve it,
     // which is how the observer learns that worktree.
+    let sub = linked.join("ephemeral");
+    std::fs::create_dir(&sub).unwrap();
     let response = daemon
         .caller()
-        .post_event(&routed_event(1, "TOOL_POST", "s1", Some(&linked)));
+        .post_event(&routed_event(1, "TOOL_POST", "s1", Some(&sub)));
     assert_eq!(response.status, 202, "{response:?}");
     // `202` only means queued: wait for the second worktree's baseline.
     daemon.await_commit_baselines(2);
+    std::fs::remove_dir(sub).unwrap();
 
     let linked_oid = commit(&linked, "in the linked worktree");
     let db = daemon.live_db();
@@ -197,22 +206,23 @@ fn linked_worktree_scenario(mut daemon: TestDaemon) {
     // Later known commits in the main worktree: once they are observed, a
     // double count of the linked commit would already be stored too.
     let first_main = commit(&main, "in the main worktree");
-    poll_until(Duration::from_secs(10), "the first main commit", || {
-        (observed(&db).len() >= 2).then_some(())
-    });
     let second_main = commit(&main, "and again");
     let rows = poll_until(Duration::from_secs(10), "the main commits", || {
         let rows = observed(&db);
         (rows.len() >= 3).then_some(rows)
     });
+    // Two commits can have the same real observation timestamp.
+    let mut rows = rows;
+    rows.sort();
+    let mut expected = [
+        (project.clone(), linked_oid),
+        (project.clone(), first_main),
+        (project, second_main),
+    ];
+    expected.sort();
     assert_eq!(
-        rows,
-        [
-            (project.clone(), linked_oid),
-            (project.clone(), first_main),
-            (project, second_main)
-        ],
-        "the main worktree must not double-count the linked commit"
+        rows, expected,
+        "each commit is counted once in its own worktree"
     );
     drop(db);
     daemon.shutdown();

@@ -6,9 +6,8 @@
 //! only prompting call (the Screen Recording access request) belongs to
 //! `visual-proof enable` (S2); a source scan keeps it everywhere else out.
 //!
-//! `--display` is a `CGDirectDisplayID`. The focus is the frontmost
-//! application's process id, and its display is the main display (the one
-//! with the menu bar and the key window), a documented S1 simplification.
+//! The window list supplies the frontmost normal window's CGWindowID,
+//! owner and bounds. A window on multiple displays is ambiguous.
 
 use std::ptr::NonNull;
 use std::sync::mpsc;
@@ -37,11 +36,7 @@ const SCK_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn focus() -> Option<Focus> {
     let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    let pid = app.processIdentifier();
-    Some(Focus {
-        token: format!("pid:{pid}"),
-        display: CGMainDisplayID().to_string(),
-    })
+    front_window(app.processIdentifier()).map(|(focus, _)| focus)
 }
 
 /// The frontmost application's identity, category and (with Screen
@@ -50,29 +45,24 @@ pub fn focus() -> Option<Focus> {
 /// unreadable and the policy fails closed for browser, IDE and terminal.
 pub fn snapshot() -> Option<FocusSnapshot> {
     let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    let pid = app.processIdentifier();
-    let focus = Focus {
-        token: format!("pid:{pid}"),
-        display: CGMainDisplayID().to_string(),
-    };
+    let (focus, title) = front_window(app.processIdentifier())?;
     // The identifier lives only for this lookup.
     let bundle_id = app
         .bundleIdentifier()
         .map(|id| id.to_string())
         .unwrap_or_default();
-    let title = front_window_title(pid).map_or(TitleRead::Unreadable, TitleRead::Text);
     Some(FocusSnapshot::macos(&bundle_id, focus, title))
 }
 
-/// The name of `pid`'s frontmost normal window (layer 0), from the window
-/// list (front to back).
-fn front_window_title(pid: i32) -> Option<String> {
+/// Read all window fields from the same entry in the front-to-back list.
+fn front_window(pid: i32) -> Option<(Focus, TitleRead)> {
     use std::ffi::c_void;
 
-    use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CGRect};
     use objc2_core_graphics::{
-        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowName,
-        kCGWindowOwnerPID,
+        CGError, CGGetDisplaysWithRect, CGRectMakeWithDictionaryRepresentation,
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer,
+        kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
     };
 
     let list = CGWindowListCopyWindowInfo(
@@ -90,15 +80,40 @@ fn front_window_title(pid: i32) -> Option<String> {
             // SAFETY: a non-null value is a live CFNumber owned by `dict`.
             unsafe { value.cast::<CFNumber>().as_ref() }?.as_i64()
         };
-        if number(unsafe { kCGWindowOwnerPID }) != Some(i64::from(pid))
-            || number(unsafe { kCGWindowLayer }) != Some(0)
-        {
+        if number(unsafe { kCGWindowLayer })? != 0 {
             continue;
+        }
+        if number(unsafe { kCGWindowOwnerPID })? != i64::from(pid) {
+            return None;
+        }
+        let window = u32::try_from(number(unsafe { kCGWindowNumber })?).ok()?;
+        // SAFETY: Core Graphics provides a bounds dictionary for the window.
+        let bounds = unsafe { dict.value(std::ptr::from_ref(kCGWindowBounds).cast::<c_void>()) };
+        let bounds = unsafe { bounds.cast::<CFDictionary>().as_ref() }?;
+        let mut rect = CGRect::ZERO;
+        // SAFETY: the dictionary is live and rect is writable.
+        if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut rect) } {
+            return None;
+        }
+        let mut displays = [0; 2];
+        let mut count = 0;
+        // SAFETY: room for two entries, enough to detect ambiguity.
+        let status = unsafe { CGGetDisplaysWithRect(rect, 2, displays.as_mut_ptr(), &mut count) };
+        if status != CGError::Success || count != 1 || window == 0 {
+            return None;
         }
         // SAFETY: as above; the value is a CFString when present.
         let name = unsafe { dict.value(std::ptr::from_ref(kCGWindowName).cast::<c_void>()) };
         // SAFETY: a non-null value is a live CFString owned by `dict`.
-        return unsafe { name.cast::<CFString>().as_ref() }.map(|s| s.to_string());
+        let title = unsafe { name.cast::<CFString>().as_ref() }
+            .map_or(TitleRead::Unreadable, |s| TitleRead::Text(s.to_string()));
+        return Some((
+            Focus {
+                token: format!("window:{pid}:{window}"),
+                display: displays[0].to_string(),
+            },
+            title,
+        ));
     }
     None
 }
@@ -108,11 +123,12 @@ pub fn supported() -> bool {
     at_least_macos_14()
 }
 
-/// Whether Screen Recording is granted. Never prompts.
+/// The display this backend captures.
 pub fn main_display() -> String {
     CGMainDisplayID().to_string()
 }
 
+/// Whether Screen Recording is granted. Never prompts.
 pub fn permission_granted() -> bool {
     CGPreflightScreenCaptureAccess()
 }
@@ -130,6 +146,10 @@ pub fn grab(display: &str) -> Result<Bgra, GrabError> {
         return Err(GrabError::Unsupported);
     }
     let display_id: u32 = display.parse().map_err(|_| GrabError::Error)?;
+    // Verify the focused window belongs to the display this backend captures.
+    if display_id != CGMainDisplayID() {
+        return Err(GrabError::Unsupported);
+    }
     // Never prompts; without access nothing below runs.
     if !CGPreflightScreenCaptureAccess() {
         return Err(GrabError::PermissionDenied);

@@ -511,6 +511,12 @@ mod gate3 {
                 app.class
             ),
         }
+        if reason == DenyReason::EnvFile {
+            // The child must apply the same policy even when the caller
+            // supplies the actual HWND or X11 window id of the denied tab.
+            let (report, _) = direct_capture(dir, None);
+            assert_eq!(report, r#"{"status":"focus_changed"}"#);
+        }
         // Both the scheduled slots (every 300 ms) and a turn trigger fire.
         turn_start(dir, n);
         std::thread::sleep(Duration::from_millis(1_800));
@@ -651,6 +657,45 @@ mod gate3 {
             );
             std::thread::sleep(Duration::from_millis(200));
         }
+        // Revoke permission while a real capture child holds a staged file.
+        // Cleanup must happen before the child's ten-second timeout.
+        let vault = dir.join("vault");
+        let stages = || {
+            std::fs::read_dir(&vault)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".capture-stage-")
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        };
+        if cfg!(debug_assertions) {
+            std::fs::write(dir.join("capture-hang.test"), b"").unwrap();
+            common::poll_until(
+                Duration::from_secs(10),
+                "the child wrote its staged file",
+                || {
+                    stages()
+                        .iter()
+                        .any(|stage| {
+                            std::fs::read_dir(stage.join("vault"))
+                                .ok()
+                                .is_some_and(|mut entries| entries.next().is_some())
+                        })
+                        .then_some(())
+                },
+            );
+            traction_daemon::disable_visual_proof(&dir).unwrap();
+            common::poll_until(
+                Duration::from_secs(5),
+                "revocation removed the staging directory",
+                || stages().is_empty().then_some(()),
+            );
+        }
         daemon.shutdown();
         // No title, pattern or app name reached SQLite.
         let db = Connection::open(dir.join(DB_FILE)).unwrap();
@@ -695,7 +740,7 @@ fn on_wayland_enable_is_refused_without_trying_the_portal() {
         std::process::Command::new(env!("CARGO_BIN_EXE_traction-daemon"))
             .args(["visual-proof", action, "--data-dir"])
             .arg(dir.path())
-            .env_remove("DISPLAY")
+            .env("DISPLAY", ":0")
             .env("WAYLAND_DISPLAY", "wayland-0")
             .output()
             .unwrap()

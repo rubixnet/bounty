@@ -170,6 +170,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let mut router = Router::new(git, exclusions, device_secret, writer_sender, registry);
     router.set_attribution_timing(&config.watcher);
     let device_pause = router.device_pause_handle();
+    let capture_sessions = router.capture_sessions();
     // Re-attach every stored (non-merged) Project before anything can edit
     // unobserved; later registrations attach on the Router thread before
     // they are answered.
@@ -377,6 +378,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             in_flight,
             config.capture.clone(),
             device_pause,
+            capture_sessions,
         ) {
             Ok(thread) => Some(thread),
             Err(error) => {

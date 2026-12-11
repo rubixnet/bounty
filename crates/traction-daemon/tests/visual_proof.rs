@@ -167,7 +167,7 @@ fn record(dir: &Path, report: &ChildReport, trigger: FrameTrigger) -> bool {
                 frame_hash: frame_hash.clone(),
                 captured_at_ms: *captured_at_ms,
                 trigger,
-                scheduled_at_ms: None,
+                scheduled_at_ms: (trigger == FrameTrigger::Scheduled).then_some(*captured_at_ms),
                 nonce_id: None,
             },
             width: *width,

@@ -241,6 +241,20 @@ fn a_harness_edit_inside_a_human_prompted_turn_is_an_anchor_but_one_outside_is_n
 }
 
 #[test]
+fn a_manual_mutation_in_a_flagged_minute_cannot_anchor_adjacent_work() {
+    let events = [
+        mutation(1, T0 + 20_000, true, 4),
+        prompt(2, T0 + MIN, 10, 0, false),
+    ];
+    let mut presence: Vec<_> = (0..2).map(|i| present(T0 + i * MIN, 40, 20, 0)).collect();
+    assert!(at(&run(&events, &presence, &[], 2), 1).struggle_credit_sec > 0);
+    presence[0].injected_events = Some(60);
+    let out = run(&events, &presence, &[], 2);
+    assert!(at(&out, 0).injected_hid_detected);
+    assert_eq!(at(&out, 1).struggle_credit_sec, 0);
+}
+
+#[test]
 fn an_agent_edit_after_a_prompt_in_an_injected_minute_anchors_nothing() {
     // The prompt is specific, but the minute it was submitted in was flagged
     // as synthetic input, so no human is known to have submitted it.

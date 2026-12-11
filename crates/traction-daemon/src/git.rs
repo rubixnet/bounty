@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// A closed set of read-only Git queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitQuery {
+enum GitQuery<'a> {
     CommonDir,
     TopLevel,
     RootCommits,
@@ -29,11 +29,23 @@ pub enum GitQuery {
     GitDir,
     /// The object id `HEAD` names.
     Head,
-    /// The object id of `HEAD`'s first parent.
-    HeadParent,
-    /// `HEAD`'s committer time (Unix seconds) and nothing else: no message,
-    /// author or diff can reach the daemon through this query.
-    HeadCommitterTime,
+    Metadata(&'a str),
+    /// Reflog queries emit only object IDs, parents, timestamps or a count.
+    Reflog {
+        older: u64,
+        local_only: bool,
+        limit: Option<u64>,
+    },
+}
+
+/// Git applies the operation filter internally; no reflog text enters the daemon.
+/// An amend or a rebase has a different action, even if it updates COMMIT_EDITMSG.
+const LOCAL_COMMIT_ACTION: &str =
+    r"--grep-reflog=^(commit( \((initial|merge)\))?|cherry-pick|revert):";
+
+pub(super) struct ReflogEntry {
+    pub first_parent: Option<String>,
+    pub committed_ms: u64,
 }
 
 /// `core.hooksPath` pointed at the OS null device, chosen at compile time so
@@ -55,25 +67,51 @@ const HARDENED_PREFIX: [&str; 8] = [
     HOOKS_PATH_CONFIG,
 ];
 
-impl GitQuery {
+impl GitQuery<'_> {
     /// The read-only plumbing subcommand for this query (the allowlist).
-    fn subcommand(self) -> &'static [&'static str] {
-        match self {
+    fn append_args(self, cmd: &mut Command) {
+        let args: &[&str] = match self {
             Self::CommonDir => &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             Self::TopLevel => &["rev-parse", "--show-toplevel"],
             Self::RootCommits => &["rev-list", "--max-parents=0", "HEAD"],
             Self::OriginUrl => &["config", "--get", "remote.origin.url"],
             Self::GitDir => &["rev-parse", "--path-format=absolute", "--git-dir"],
             Self::Head => &["rev-parse", "--verify", "--quiet", "HEAD"],
-            Self::HeadParent => &["rev-parse", "--verify", "--quiet", "HEAD^"],
-            Self::HeadCommitterTime => &[
+            Self::Metadata(oid) => &[
                 "rev-list",
-                "-1",
-                "--no-commit-header",
-                "--format=%ct",
-                "HEAD",
+                "--no-walk",
+                "--timestamp",
+                "--parents",
+                oid,
+                "--",
             ],
-        }
+            Self::Reflog {
+                older,
+                local_only,
+                limit,
+            } => {
+                cmd.args(["rev-list", "--walk-reflogs"]);
+                if local_only {
+                    cmd.args(["--extended-regexp", LOCAL_COMMIT_ACTION]);
+                }
+                match limit {
+                    Some(n) => {
+                        cmd.arg(format!("--max-count={n}"));
+                    }
+                    None => {
+                        cmd.arg("--count");
+                    }
+                }
+                if older == 0 {
+                    cmd.arg("HEAD");
+                } else {
+                    cmd.arg(format!("HEAD@{{{older}}}"));
+                }
+                cmd.arg("--");
+                return;
+            }
+        };
+        cmd.args(args);
     }
 }
 
@@ -119,12 +157,7 @@ impl Git {
         }
     }
 
-    /// The work tree's top-level folder containing `folder`, as Git prints
-    /// it (forward slashes on Windows). Production never needs it on its
-    /// own (the Router collapses worktrees via [`Git::common_dir`]); every
-    /// query still runs the same `$HOME` check through
-    /// [`Git::checked_top_level`].
-    #[cfg(test)]
+    /// The stable worktree root for a discovery anywhere inside it.
     pub fn top_level(&self, folder: &Path) -> Result<PathBuf, GitError> {
         self.checked_top_level(folder)
     }
@@ -162,50 +195,91 @@ impl Git {
         }
     }
 
-    /// The absolute per-worktree git dir containing `folder` (not the common
-    /// dir: `HEAD`, `logs/HEAD` and `COMMIT_EDITMSG` are per worktree).
-    /// Refuses a `$HOME`-rooted repo like every other query.
-    pub fn git_dir(&self, folder: &Path) -> Result<PathBuf, GitError> {
-        self.checked_top_level(folder)?;
-        self.run(GitQuery::GitDir, folder).map(PathBuf::from)
+    /// Resolve both paths from the checked worktree root. A discovery may name
+    /// a temporary subfolder that disappears before the next poll.
+    pub fn worktree(&self, folder: &Path) -> Result<(PathBuf, PathBuf), GitError> {
+        let root = self.top_level(folder)?;
+        let dir = self.run(GitQuery::GitDir, &root)?;
+        Ok((root, dir.into()))
     }
 
-    /// The object id `HEAD` names, or `None` on an unborn branch (or any
-    /// failure: callers treat both as "no answer"). Skips the `$HOME` check:
-    /// [`Git::git_dir`] already ran it for this folder.
+    /// Only exit status 1 from rev-parse --verify --quiet denotes a missing
+    /// HEAD. Malformed output or another failure must leave the baseline intact.
     pub fn head(&self, folder: &Path) -> Result<Option<String>, GitError> {
-        self.object_id(GitQuery::Head, folder)
-    }
-
-    /// The object id of `HEAD`'s first parent, or `None` for a root commit.
-    pub fn head_parent(&self, folder: &Path) -> Result<Option<String>, GitError> {
-        self.object_id(GitQuery::HeadParent, folder)
-    }
-
-    /// Whether `HEAD` is a root commit (it is one of the repo's parentless
-    /// commits reachable from itself).
-    pub fn head_is_root(&self, folder: &Path) -> Result<bool, GitError> {
-        let Some(head) = self.head(folder)? else {
-            return Ok(false);
-        };
-        let roots = self.run(GitQuery::RootCommits, folder)?;
-        Ok(roots.lines().any(|line| line.trim() == head))
-    }
-
-    /// `HEAD`'s committer time in Unix seconds.
-    pub fn head_committer_time(&self, folder: &Path) -> Result<u64, GitError> {
-        self.run(GitQuery::HeadCommitterTime, folder)?
-            .trim()
-            .parse()
-            .map_err(|_| GitError::NotARepo)
-    }
-
-    fn object_id(&self, query: GitQuery, folder: &Path) -> Result<Option<String>, GitError> {
-        match self.run(query, folder) {
-            Ok(out) if is_object_id(out.trim()) => Ok(Some(out.trim().to_owned())),
-            Ok(_) | Err(GitError::NotARepo) => Ok(None),
-            Err(e) => Err(e),
+        let out = self.run(GitQuery::Head, folder)?;
+        match out.as_str() {
+            "" => Ok(None),
+            oid if is_object_id(oid) => Ok(Some(out)),
+            _ => Err(GitError::NotARepo),
         }
+    }
+
+    pub fn reflog_count(
+        &self,
+        folder: &Path,
+        older: u64,
+        local_only: bool,
+    ) -> Result<u64, GitError> {
+        self.run(
+            GitQuery::Reflog {
+                older,
+                local_only,
+                limit: None,
+            },
+            folder,
+        )?
+        .parse()
+        .map_err(|_| GitError::NotARepo)
+    }
+
+    /// Reflog order only. Reflog walks can rewrite parent lists, so the
+    /// parent and committer time must be read separately by immutable OID.
+    pub fn reflog_oids(
+        &self,
+        folder: &Path,
+        older: u64,
+        n: u64,
+        local_only: bool,
+    ) -> Result<Vec<String>, GitError> {
+        let out = self.run(
+            GitQuery::Reflog {
+                older,
+                local_only,
+                limit: Some(n),
+            },
+            folder,
+        )?;
+        out.lines()
+            .map(|oid| {
+                is_object_id(oid)
+                    .then(|| oid.to_owned())
+                    .ok_or(GitError::NotARepo)
+            })
+            .collect()
+    }
+
+    pub fn metadata(&self, folder: &Path, oid: &str) -> Result<ReflogEntry, GitError> {
+        if !is_object_id(oid) {
+            return Err(GitError::NotARepo);
+        }
+        let out = self.run(GitQuery::Metadata(oid), folder)?;
+        let mut fields = out.split_ascii_whitespace();
+        let committed_ms = fields
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|s| s.checked_mul(1000))
+            .ok_or(GitError::NotARepo)?;
+        if fields.next() != Some(oid) {
+            return Err(GitError::NotARepo);
+        }
+        let first_parent = fields.next();
+        if first_parent.is_some_and(|s| !is_object_id(s)) || !fields.all(is_object_id) {
+            return Err(GitError::NotARepo);
+        }
+        Ok(ReflogEntry {
+            first_parent: first_parent.map(str::to_owned),
+            committed_ms,
+        })
     }
 
     /// Refuses a `$HOME`-rooted repo: lexically on the discovered `.git`
@@ -232,7 +306,7 @@ impl Git {
     }
 
     /// Runs one query and returns its stdout minus the trailing newline.
-    fn run(&self, query: GitQuery, folder: &Path) -> Result<String, GitError> {
+    fn run(&self, query: GitQuery<'_>, folder: &Path) -> Result<String, GitError> {
         let mut cmd = command(
             &self.program,
             query,
@@ -261,7 +335,8 @@ impl Git {
                 log::warn("git query output exceeded the cap; treating as not a Git repo");
                 Err(GitError::NotARepo)
             }
-            Err(RunError::Failed) => Err(GitError::NotARepo),
+            Err(RunError::ExitOne) if query == GitQuery::Head => Ok(String::new()),
+            Err(RunError::ExitOne | RunError::Failed) => Err(GitError::NotARepo),
         }
     }
 }
@@ -284,7 +359,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub(crate) enum RunError {
     /// The child outlived the timeout; it was killed and reaped.
     TimedOut,
-    /// The child exited non-zero, or waiting on it failed.
+    /// Exit 1 has a specific meaning for rev-parse --verify --quiet.
+    ExitOne,
+    /// Other nonzero exit, or waiting on the child failed.
     Failed,
     /// The child wrote more than [`MAX_STDOUT_BYTES`].
     TooLarge,
@@ -329,6 +406,9 @@ pub(crate) fn wait_bounded(mut child: Child, timeout: Duration) -> Result<Vec<u8
         Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(RunError::Failed),
         Err(mpsc::RecvTimeoutError::Timeout) => return Err(RunError::TimedOut),
     };
+    if status.code() == Some(1) {
+        return Err(RunError::ExitOne);
+    }
     if !status.success() {
         return Err(RunError::Failed);
     }
@@ -340,7 +420,7 @@ pub(crate) fn wait_bounded(mut child: Child, timeout: Duration) -> Result<Vec<u8
 
 fn command(
     program: &Path,
-    query: GitQuery,
+    query: GitQuery<'_>,
     folder: &Path,
     inherited_env_keys: impl Iterator<Item = OsString>,
 ) -> Command {
@@ -357,10 +437,8 @@ fn command(
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");
-    cmd.args(HARDENED_PREFIX)
-        .arg("-C")
-        .arg(folder)
-        .args(query.subcommand());
+    cmd.args(HARDENED_PREFIX).arg("-C").arg(folder);
+    query.append_args(&mut cmd);
     cmd
 }
 
@@ -370,15 +448,34 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::process::Child;
 
-    const ALL_QUERIES: [GitQuery; 8] = [
+    const ALL_QUERIES: [GitQuery<'static>; 11] = [
         GitQuery::CommonDir,
         GitQuery::TopLevel,
         GitQuery::RootCommits,
         GitQuery::OriginUrl,
         GitQuery::GitDir,
         GitQuery::Head,
-        GitQuery::HeadParent,
-        GitQuery::HeadCommitterTime,
+        GitQuery::Reflog {
+            older: 0,
+            local_only: false,
+            limit: None,
+        },
+        GitQuery::Reflog {
+            older: 2,
+            local_only: true,
+            limit: None,
+        },
+        GitQuery::Reflog {
+            older: 0,
+            local_only: false,
+            limit: Some(32),
+        },
+        GitQuery::Reflog {
+            older: 2,
+            local_only: true,
+            limit: Some(32),
+        },
+        GitQuery::Metadata("0123456789012345678901234567890123456789"),
     ];
 
     #[cfg(not(windows))]
@@ -395,7 +492,7 @@ mod tests {
     #[test]
     fn every_query_runs_the_exact_hardened_argv() {
         let folder = Path::new("some/project");
-        let cases: [(GitQuery, &[&str]); 8] = [
+        let cases: [(GitQuery<'_>, &[&str]); 11] = [
             (
                 GitQuery::CommonDir,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -418,17 +515,46 @@ mod tests {
                 &["rev-parse", "--verify", "--quiet", "HEAD"],
             ),
             (
-                GitQuery::HeadParent,
-                &["rev-parse", "--verify", "--quiet", "HEAD^"],
+                ALL_QUERIES[6],
+                &["rev-list", "--walk-reflogs", "--count", "HEAD", "--"],
             ),
             (
-                GitQuery::HeadCommitterTime,
+                ALL_QUERIES[7],
                 &[
                     "rev-list",
-                    "-1",
-                    "--no-commit-header",
-                    "--format=%ct",
-                    "HEAD",
+                    "--walk-reflogs",
+                    "--extended-regexp",
+                    LOCAL_COMMIT_ACTION,
+                    "--count",
+                    "HEAD@{2}",
+                    "--",
+                ],
+            ),
+            (
+                ALL_QUERIES[8],
+                &["rev-list", "--walk-reflogs", "--max-count=32", "HEAD", "--"],
+            ),
+            (
+                ALL_QUERIES[9],
+                &[
+                    "rev-list",
+                    "--walk-reflogs",
+                    "--extended-regexp",
+                    LOCAL_COMMIT_ACTION,
+                    "--max-count=32",
+                    "HEAD@{2}",
+                    "--",
+                ],
+            ),
+            (
+                ALL_QUERIES[10],
+                &[
+                    "rev-list",
+                    "--no-walk",
+                    "--timestamp",
+                    "--parents",
+                    "0123456789012345678901234567890123456789",
+                    "--",
                 ],
             ),
         ];
@@ -449,17 +575,6 @@ mod tests {
             ];
             expected.extend_from_slice(tail);
             assert_eq!(args_of(&cmd), expected, "{query:?}");
-        }
-    }
-
-    #[test]
-    fn only_the_bare_committer_time_format_is_ever_allowed() {
-        for query in ALL_QUERIES {
-            for arg in query.subcommand() {
-                if arg.starts_with("--format") || arg.starts_with("--pretty") {
-                    assert_eq!(*arg, "--format=%ct", "{query:?}");
-                }
-            }
         }
     }
 
@@ -676,7 +791,8 @@ mod tests {
             std::fs::remove_file(&dot_git).unwrap();
             std::fs::write(&dot_git, &spelling).unwrap();
             for folder in [linked.clone(), linked.join("sub")] {
-                let git_dir = git.git_dir(&folder).unwrap();
+                let (worktree, git_dir) = git.worktree(&folder).unwrap();
+                assert!(same_path(&worktree, &linked));
                 assert!(same_path(&git_dir, &expected), "{spelling:?}: {git_dir:?}");
                 let common = git.common_dir(&folder).unwrap();
                 assert!(same_path(&common, &repo.join(".git")), "{spelling:?}");
@@ -857,7 +973,7 @@ mod tests {
                 .stderr(Stdio::null());
             let outcome = wait_bounded(cmd.spawn().unwrap(), GIT_TIMEOUT);
             assert!(
-                matches!(outcome, Err(RunError::Failed)),
+                matches!(outcome, Err(RunError::ExitOne | RunError::Failed)),
                 "{query:?}: {outcome:?}"
             );
         }

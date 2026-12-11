@@ -114,6 +114,41 @@ fn a_project_is_active_only_after_a_recent_file_mutation_or_harness_event() {
 }
 
 #[test]
+fn future_events_are_inactive_and_do_not_advance_the_cursor() {
+    let (_daemon, dir) = data_dir();
+    let mut triggers = EventTriggers::new(NOW);
+    let future = NOW + 3_600_000;
+    insert(
+        &dir,
+        1,
+        future,
+        "TOOL_FAIL",
+        Some("claude-code"),
+        Some("s"),
+        Some("dir:alpha"),
+    );
+    assert!(!read_activity(&dir, NOW, CAPTURE_ACTIVE_WINDOW).project_active);
+    assert_eq!(triggers.poll(&dir, NOW, TRIGGER_FRESHNESS), None);
+    insert(
+        &dir,
+        2,
+        NOW + 1,
+        "PROMPT_SUBMIT",
+        Some("claude-code"),
+        Some("s"),
+        Some("dir:alpha"),
+    );
+    assert_eq!(
+        triggers.poll(&dir, NOW + 1, TRIGGER_FRESHNESS),
+        Some(FrameTrigger::TurnStart)
+    );
+    assert_eq!(
+        triggers.poll(&dir, future, TRIGGER_FRESHNESS),
+        Some(FrameTrigger::ToolFail)
+    );
+}
+
+#[test]
 fn a_session_paused_with_recent_activity_pauses_capture() {
     let (_daemon, dir) = data_dir();
     let window = CAPTURE_ACTIVE_WINDOW;

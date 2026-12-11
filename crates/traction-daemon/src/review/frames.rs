@@ -135,43 +135,37 @@ pub fn project_known(data_dir: &Path, project_id: &str) -> Result<bool, Failure>
     audit::project_known(&read_only(data_dir)?, project_id).map_err(|_| Failure::Internal)
 }
 
-/// The Frames an export of `project_id` carries, oldest first. Frames are
-/// device-wide (a Frame Record has no Project, and every bundle carries the
-/// Frames of every sealed window, spec S3), so this is the same list for
-/// every Project; the session's Project names the bundle that is exported. A Frame
-/// whose Vault file is gone counts as a user Redaction (spec choice B); its
-/// file is checked for existence only, never decrypted here.
+/// The Project's viewable or redacted Frames, oldest first. Withholding
+/// unrelated or ambiguous windows neither decrypts pixels nor changes the
+/// redaction percentage.
 pub fn filmstrip(data_dir: &Path, project_id: &str) -> Result<Filmstrip, Failure> {
-    let conn = read_only(data_dir)?;
-    let records = match audit::exported_records(&conn) {
-        Ok(records) => records,
-        Err(ExportError::NoChains) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let mut db = read_only(data_dir)?;
+    let conn = db.transaction().map_err(|_| Failure::Internal)?;
     let mut local = conn
-        .prepare("SELECT pixels_state, width, height FROM frame WHERE frame_id = ?1")
+        .prepare("SELECT frame_id, captured_at_ms, trigger, pixels_state, width, height FROM frame ORDER BY captured_at_ms, frame_id")
         .map_err(|_| Failure::Internal)?;
-    let mut frames = Vec::with_capacity(records.len());
-    for record in records {
-        let (state, width, height): (String, u32, u32) = local
-            .query_row([&record.frame_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(|_| Failure::Internal)?;
+    let mut rows = local.query([]).map_err(|_| Failure::Internal)?;
+    let mut frames = Vec::new();
+    while let Some(row) = rows.next().map_err(|_| Failure::Internal)? {
+        let id: String = row.get(0).map_err(|_| Failure::Internal)?;
+        if !audit::project_frame(&conn, project_id, &id).map_err(|_| Failure::Internal)? {
+            continue;
+        }
+        let state: String = row.get(3).map_err(|_| Failure::Internal)?;
         let pixels = match state.as_str() {
             "expired" => PixelsShown::Expired,
-            "present" if vault::frame_path(data_dir, &record.frame_id).is_file() => {
-                PixelsShown::Present
-            }
+            "present" if vault::frame_path(data_dir, &id).is_file() => PixelsShown::Present,
             _ => PixelsShown::Redacted,
         };
         frames.push(FrameView {
-            frame_id: record.frame_id,
-            captured_at_ms: record.captured_at_ms,
-            trigger: record.trigger,
+            frame_id: id,
+            captured_at_ms: u64::try_from(row.get::<_, i64>(1).map_err(|_| Failure::Internal)?)
+                .map_err(|_| Failure::Internal)?,
+            trigger: FrameTrigger::parse(&row.get::<_, String>(2).map_err(|_| Failure::Internal)?)
+                .ok_or(Failure::Internal)?,
             pixels,
-            width,
-            height,
+            width: row.get(4).map_err(|_| Failure::Internal)?,
+            height: row.get(5).map_err(|_| Failure::Internal)?,
         });
     }
     let count = |shown| frames.iter().filter(|f| f.pixels == shown).count();
@@ -189,11 +183,18 @@ pub fn filmstrip(data_dir: &Path, project_id: &str) -> Result<Filmstrip, Failure
 
 /// One Frame's WebP bytes, decrypted now and verified against its record.
 /// `None` when it has no viewable pixels. Nothing is kept afterwards.
-pub fn frame_webp(data_dir: &Path, frame_id: &str) -> Result<Option<Vec<u8>>, Failure> {
+pub fn frame_webp(
+    data_dir: &Path,
+    project_id: &str,
+    frame_id: &str,
+) -> Result<Option<Vec<u8>>, Failure> {
     if parse_frame_id(frame_id).is_none() {
         return Ok(None);
     }
     let conn = read_only(data_dir)?;
+    if !audit::project_frame(&conn, project_id, frame_id).map_err(|_| Failure::Internal)? {
+        return Ok(None);
+    }
     let hash: Option<String> = conn
         .query_row(
             "SELECT frame_hash FROM frame WHERE frame_id = ?1 AND pixels_state = 'present'",
@@ -218,18 +219,14 @@ pub fn frame_webp(data_dir: &Path, frame_id: &str) -> Result<Option<Vec<u8>>, Fa
 pub fn redact(
     data_dir: &Path,
     writer: &WriterSender,
+    project_id: &str,
     frame_ids: &[String],
     at_ms: u64,
 ) -> Result<(), Failure> {
     {
         let conn = read_only(data_dir)?;
-        let mut known = conn
-            .prepare("SELECT 1 FROM frame WHERE frame_id = ?1")
-            .map_err(|_| Failure::Internal)?;
         for id in frame_ids {
-            let ok = parse_frame_id(id).is_some()
-                && known.exists([id]).map_err(|_| Failure::Internal)?;
-            if !ok {
+            if !audit::project_frame(&conn, project_id, id).map_err(|_| Failure::Internal)? {
                 return Err(Failure::UnknownFrame);
             }
         }

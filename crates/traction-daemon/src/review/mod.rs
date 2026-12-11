@@ -180,13 +180,13 @@ impl Review {
             ("/api/export", &Method::POST) => self.export(project).await,
             ("/api/redact" | "/api/submit", &Method::POST) => {
                 match read_capped_body(body, read, MAX_PAGE_BODY_BYTES).await {
-                    Ok(body) if route == "/api/redact" => self.redact(&body).await,
+                    Ok(body) if route == "/api/redact" => self.redact(project, &body).await,
                     Ok(body) => self.submit(project, &body).await,
                     Err(rejection) => error(rejection.status, rejection.code),
                 }
             }
             (route, &Method::GET) if route.starts_with("/api/frames/") => {
-                self.frame(&route["/api/frames/".len()..]).await
+                self.frame(project, &route["/api/frames/".len()..]).await
             }
             (
                 "" | "/app.js" | "/app.css" | "/api/frames" | "/api/redact" | "/api/export"
@@ -216,10 +216,10 @@ impl Review {
         }
     }
 
-    async fn frame(self: &Arc<Self>, frame_id: &str) -> BusResponse {
+    async fn frame(self: &Arc<Self>, project: String, frame_id: &str) -> BusResponse {
         let this = Arc::clone(self);
         let frame_id = frame_id.to_owned();
-        match blocking(move || frames::frame_webp(&this.data_dir, &frame_id)).await {
+        match blocking(move || frames::frame_webp(&this.data_dir, &project, &frame_id)).await {
             Ok(Some(webp)) => {
                 let mut response = Response::new(Full::new(Bytes::from(webp)));
                 response
@@ -232,7 +232,7 @@ impl Review {
         }
     }
 
-    async fn redact(self: &Arc<Self>, body: &[u8]) -> BusResponse {
+    async fn redact(self: &Arc<Self>, project: String, body: &[u8]) -> BusResponse {
         let Ok(request) = serde_json::from_slice::<RedactRequest>(body) else {
             return error(StatusCode::BAD_REQUEST, "malformed_redaction");
         };
@@ -245,7 +245,13 @@ impl Review {
         let this = Arc::clone(self);
         let count = request.frame_ids.len();
         let result = blocking(move || {
-            frames::redact(&this.data_dir, &this.writer, &request.frame_ids, now_ms())
+            frames::redact(
+                &this.data_dir,
+                &this.writer,
+                &project,
+                &request.frame_ids,
+                now_ms(),
+            )
         })
         .await;
         match result {

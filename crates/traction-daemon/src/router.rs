@@ -280,6 +280,10 @@ impl Router {
 
     /// The read side of the Device Pause, for the presence loop and the
     /// capture scheduler.
+    pub(crate) fn capture_sessions(&self) -> crate::pause::CaptureSessions {
+        self.pauses.capture.clone()
+    }
+
     pub fn device_pause_handle(&self) -> DevicePauseHandle {
         self.device_pause.handle()
     }

@@ -141,7 +141,9 @@ pub fn export_bundle_bytes(
     container: Container,
     exported_at_ms: u64,
 ) -> Result<(Vec<u8>, ExportSummary), ExportError> {
-    let conn = storage::open_read_only(data_dir).map_err(ExportError::Database)?;
+    let mut db = storage::open_read_only(data_dir).map_err(ExportError::Database)?;
+    // The finalizer can seal more rows while the export is being assembled.
+    let conn = db.transaction().map_err(ExportError::Database)?;
     if !project_known(&conn, project_id).map_err(ExportError::Database)? {
         return Err(ExportError::UnknownProject);
     }
@@ -151,9 +153,20 @@ pub fn export_bundle_bytes(
         records,
     } = load_sealed(&conn)?;
     let key = signing_key::load_existing(data_dir).map_err(ExportError::SigningKey)?;
-    let (frames, files) = decide_frames(&conn, data_dir, records)?;
+    let disclosed: BTreeSet<u64> = stored
+        .chains
+        .iter()
+        .flat_map(|c| &c.links)
+        .filter(|l| l.payload.discloses_frames_to(project_id))
+        .map(|l| l.header.window_start_ms)
+        .collect();
+    let (frames, files) = decide_frames(&conn, data_dir, records, &disclosed)?;
+    drop(conn);
     let summary = ExportSummary {
-        frame_count: frames.len(),
+        frame_count: frames
+            .iter()
+            .filter(|f| f.reason != Some(RedactionReason::OutOfScope))
+            .count(),
         redacted_user: frames
             .iter()
             .filter(|f| f.reason == Some(RedactionReason::User))
@@ -255,14 +268,38 @@ fn load_sealed(conn: &rusqlite::Connection) -> Result<Sealed, ExportError> {
     })
 }
 
-/// The Frame Records an export of this data folder carries, oldest first
-/// (the `/submit` filmstrip shows exactly these).
-pub(crate) fn exported_records(
+/// Whether the Frame's actual capture time is covered by a window belonging
+/// exclusively to this Project. Used for direct pixel reads and Redactions.
+pub(crate) fn project_frame(
     conn: &rusqlite::Connection,
-) -> Result<Vec<FrameRecord>, ExportError> {
-    let mut records = load_sealed(conn)?.records;
-    records.sort_by(|a, b| (a.captured_at_ms, &a.frame_id).cmp(&(b.captured_at_ms, &b.frame_id)));
-    Ok(records)
+    project_id: &str,
+    frame_id: &str,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let Some((at, _)) = traction_core::parse_frame_id(frame_id) else {
+        return Ok(false);
+    };
+    let Ok(at) = i64::try_from(at) else {
+        return Ok(false);
+    };
+    let width = TRACTION_RULES_1.activity_rollup_ms as i64;
+    let payload: Option<String> = conn
+        .prepare_cached(
+            "SELECT l.payload_json FROM frame f JOIN chain_link l ON l.window_start_ms = ?3
+         WHERE f.frame_id = ?1 AND f.captured_at_ms = ?2 AND f.window_start_ms = ?3",
+        )?
+        .query_row(rusqlite::params![frame_id, at, at / width * width], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match payload {
+        None => Ok(false),
+        Some(json) => {
+            let link: traction_core::LinkPayload = serde_json::from_str(&json)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            Ok(link.discloses_frames_to(project_id))
+        }
+    }
 }
 
 /// Decrypted `(webp, salt)` per unredacted `frame_id`.
@@ -274,8 +311,12 @@ fn decide_frames(
     conn: &rusqlite::Connection,
     data_dir: &Path,
     records: Vec<FrameRecord>,
+    disclosed: &BTreeSet<u64>,
 ) -> Result<(Vec<FrameEntry>, FrameBytes), ExportError> {
-    let vault_key = if records.is_empty() {
+    let vault_key = if !records
+        .iter()
+        .any(|f| disclosed.contains(&f.window_start_ms()))
+    {
         None
     } else {
         VaultKey::load(data_dir).map_err(ExportError::Vault)?
@@ -286,6 +327,14 @@ fn decide_frames(
     let mut entries = Vec::with_capacity(records.len());
     let mut files = FrameBytes::new();
     for record in records {
+        if !disclosed.contains(&record.window_start_ms()) {
+            entries.push(FrameEntry {
+                record,
+                redacted: true,
+                reason: Some(RedactionReason::OutOfScope),
+            });
+            continue;
+        }
         let pixels: String = state
             .query_row([&record.frame_id], |row| row.get(0))
             .map_err(ExportError::Database)?;
@@ -366,6 +415,7 @@ fn redaction(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> storage::Reda
     storage::RedactFrames {
         files: frame_ids
             .iter()
+            .filter(|id| traction_core::parse_frame_id(id).is_some())
             .map(|id| (id.clone(), vault::frame_path(data_dir, id)))
             .collect(),
         redacted_at_ms: at_ms,
@@ -375,6 +425,15 @@ fn redaction(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> storage::Reda
 /// `--redact`: permanently deletes each Frame's Vault file and records the
 /// Redaction. Needs the daemon stopped (it takes the single-instance lock).
 pub fn redact_frames(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> Result<(), ExportError> {
+    redact_selected_frames(data_dir, None, frame_ids, at_ms)
+}
+
+fn redact_selected_frames(
+    data_dir: &Path,
+    project_id: Option<&str>,
+    frame_ids: &[String],
+    at_ms: u64,
+) -> Result<(), ExportError> {
     if frame_ids.is_empty() {
         return Ok(());
     }
@@ -388,7 +447,12 @@ pub fn redact_frames(data_dir: &Path, frame_ids: &[String], at_ms: u64) -> Resul
             .prepare("SELECT 1 FROM frame WHERE frame_id = ?1")
             .map_err(ExportError::Database)?;
         for id in frame_ids {
-            if !known.exists([id]).map_err(ExportError::Database)? {
+            let allowed = match project_id {
+                Some(project) => project_frame(&conn, project, id),
+                None => known.exists([id]),
+            }
+            .map_err(ExportError::Database)?;
+            if traction_core::parse_frame_id(id).is_none() || !allowed {
                 return Err(ExportError::UnknownFrame(id.clone()));
             }
         }
@@ -442,7 +506,8 @@ pub fn run_export(mut args: impl Iterator<Item = OsString>) -> Result<Outcome, S
         return Err(EXPORT_USAGE.to_owned());
     };
     let data_dir = resolve_data_dir(data_dir)?;
-    redact_frames(&data_dir, &redact, now_ms()).map_err(|e| e.to_string())?;
+    redact_selected_frames(&data_dir, Some(&project), &redact, now_ms())
+        .map_err(|e| e.to_string())?;
     let summary = export_bundle(&data_dir, &project, &out, now_ms()).map_err(|e| e.to_string())?;
     let mut stdout = String::new();
     if !redact.is_empty() {
@@ -521,6 +586,7 @@ fn verify_bundle_bytes(
     let policy = BundlePolicy {
         trusted_keys,
         expected_tip: expect_tip,
+        verified_at_ms: Some(now_ms()),
         limits: ArchiveLimits::default(),
     };
     let opened = match open_bundle(bytes, &policy.limits) {

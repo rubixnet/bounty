@@ -25,6 +25,8 @@ const USAGE: &str = "usage: traction-daemon visual-proof enable|disable|status [
 #[serde(deny_unknown_fields)]
 pub struct VisualProof {
     pub enabled: bool,
+    #[serde(default)]
+    pub generation: u64,
     /// Lossy WebP quality (0–100).
     #[serde(default = "default_quality")]
     pub webp_quality: f32,
@@ -38,6 +40,7 @@ impl Default for VisualProof {
     fn default() -> Self {
         Self {
             enabled: false,
+            generation: 0,
             webp_quality: DEFAULT_WEBP_QUALITY,
         }
     }
@@ -59,25 +62,37 @@ impl VisualProof {
     }
 }
 
+/// Serializes a permission change with acceptance of a completed Frame.
+pub(super) fn permission_lock(data_dir: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("visual_proof.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn set_enabled(data_dir: &Path, enabled: bool) -> io::Result<()> {
+    let _lock = permission_lock(data_dir)?;
+    let mut proof = VisualProof::load(data_dir);
+    proof.enabled = enabled;
+    proof.generation = getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?;
+    proof.store(data_dir)
+}
+
 /// Turns Visual Proof Mode on, creating the Vault and its key first.
 pub fn enable(data_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     VaultKey::load_or_create(data_dir)?;
-    VisualProof {
-        enabled: true,
-        ..VisualProof::load(data_dir)
-    }
-    .store(data_dir)
+    set_enabled(data_dir, true)
 }
 
 /// Turns Visual Proof Mode off. Stored Frames stay (their records are sealed).
 pub fn disable(data_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    VisualProof {
-        enabled: false,
-        ..VisualProof::load(data_dir)
-    }
-    .store(data_dir)
+    set_enabled(data_dir, false)
 }
 
 /// `traction-daemon visual-proof enable|disable|status [--data-dir <path>]`.

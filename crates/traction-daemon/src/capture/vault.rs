@@ -8,7 +8,7 @@
 //! folders and backups; it does not stop malware running as the same user.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -68,8 +68,25 @@ impl VaultKey {
         fs::create_dir_all(&dir)?;
         let mut raw = Zeroizing::new([0u8; 32]);
         getrandom::fill(raw.as_mut()).map_err(|e| io::Error::other(e.to_string()))?;
-        write_owner_only(&dir, VAULT_KEY_FILE, raw.as_ref())?;
-        Ok(Self(raw))
+        // Stage outside the Vault so startup orphan cleanup cannot race a
+        // first-time enable. Close the file before publication for Windows.
+        #[cfg(windows)]
+        let mut temp = tempfile::Builder::new().make_in(data_dir, crate::owner_only::create_new)?;
+        #[cfg(not(windows))]
+        let mut temp = tempfile::NamedTempFile::new_in(data_dir)?;
+        temp.write_all(raw.as_ref())?;
+        temp.as_file().sync_all()?;
+        match temp
+            .into_temp_path()
+            .persist_noclobber(dir.join(VAULT_KEY_FILE))
+        {
+            Ok(()) => Ok(Self(raw)),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Self::load(data_dir)?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "published Vault key disappeared")
+                }),
+            Err(e) => Err(e.error),
+        }
     }
 
     fn cipher(&self) -> XChaCha20Poly1305 {
@@ -178,6 +195,11 @@ pub fn remove_orphans(
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        if name.starts_with(super::runner::STAGE_PREFIX) && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+            removed += 1;
+            continue;
+        }
         if name == VAULT_KEY_FILE || !entry.file_type()?.is_file() {
             continue;
         }
@@ -222,6 +244,28 @@ mod tests {
         // The key is stable once created.
         let again = VaultKey::load_or_create(dir.path()).unwrap();
         assert!(read_frame(dir.path(), &again, "1000-00", &hash).is_ok());
+    }
+
+    #[test]
+    fn concurrent_enables_all_load_the_published_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(12);
+        let keys = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..12)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        VaultKey::load_or_create(dir.path()).unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let published = VaultKey::load(dir.path()).unwrap().unwrap();
+        assert!(keys.iter().all(|k| k.0.as_ref() == published.0.as_ref()));
     }
 
     #[test]

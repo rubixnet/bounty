@@ -4,6 +4,8 @@
 
 use std::io::Read;
 use std::path::Path;
+
+pub(super) const STAGE_PREFIX: &str = ".capture-stage-";
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,8 +18,25 @@ const MAX_CHILD_STDOUT: u64 = 1024;
 /// when it was killed, failed to start, or printed anything but one valid
 /// report line.
 pub fn run_child(program: &Path, args: &ChildArgs, timeout: Duration) -> Option<ChildReport> {
-    let mut child = Command::new(program)
-        .args(args.to_args())
+    run(program, args, timeout, None, || true)
+}
+
+pub(super) fn run(
+    program: &Path,
+    args: &ChildArgs,
+    timeout: Duration,
+    stage: Option<&Path>,
+    allowed: impl Fn() -> bool,
+) -> Option<ChildReport> {
+    if !allowed() {
+        return None;
+    }
+    let mut command = Command::new(program);
+    command.args(args.to_args());
+    if let Some(stage) = stage {
+        command.arg("--stage").arg(stage);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -27,7 +46,9 @@ pub fn run_child(program: &Path, args: &ChildArgs, timeout: Duration) -> Option<
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < deadline && allowed() => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

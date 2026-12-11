@@ -230,8 +230,12 @@ fn grab_with_details(display: &str) -> Result<Bgra, X11GrabError> {
         .iter()
         .find(|f| f.depth == screen.root_depth)
         .map(|f| f.bits_per_pixel);
-    // Only the 24/32-bit little-endian TrueColor layout (BGRX) is read.
-    if bpp != Some(32) || setup.image_byte_order != ImageOrder::LSB_FIRST {
+    let visual = screen
+        .allowed_depths
+        .iter()
+        .find(|d| d.depth == screen.root_depth)
+        .and_then(|d| d.visuals.iter().find(|v| v.visual_id == screen.root_visual));
+    if !is_bgrx(screen.root_depth, bpp, setup.image_byte_order, visual) {
         return Err(X11GrabError::UnsupportedPixelFormat {
             depth: screen.root_depth,
             bits_per_pixel: bpp,
@@ -255,9 +259,44 @@ fn grab_with_details(display: &str) -> Result<Bgra, X11GrabError> {
     })
 }
 
+/// The encoder reads byte-aligned B,G,R and ignores the fourth byte.
+fn is_bgrx(
+    depth: u8,
+    bpp: Option<u8>,
+    order: ImageOrder,
+    visual: Option<&xproto::Visualtype>,
+) -> bool {
+    matches!(depth, 24 | 32)
+        && bpp == Some(32)
+        && order == ImageOrder::LSB_FIRST
+        && visual.is_some_and(|v| {
+            v.class == xproto::VisualClass::TRUE_COLOR
+                && (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_byte_aligned_truecolor_roots_decode_as_bgrx() {
+        let mut root = xproto::Visualtype {
+            class: xproto::VisualClass::TRUE_COLOR,
+            red_mask: 0xff0000,
+            green_mask: 0xff00,
+            blue_mask: 0xff,
+            ..Default::default()
+        };
+        let accepts = |depth, v: &_| is_bgrx(depth, Some(32), ImageOrder::LSB_FIRST, Some(v));
+        assert!(accepts(24, &root));
+        assert!(!accepts(30, &root));
+        root.red_mask = 0x3ff00000;
+        assert!(!accepts(32, &root));
+        root.red_mask = 0xff0000;
+        root.class = xproto::VisualClass::DIRECT_COLOR;
+        assert!(!accepts(24, &root));
+    }
 
     /// Real `GetImage` under Xvfb (CI runs the suite under `xvfb-run`).
     #[test]

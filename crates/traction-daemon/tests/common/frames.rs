@@ -70,6 +70,14 @@ fn presence(db: &Connection, minute_start_ms: u64) {
 /// `dir` (two per window, starting 30 minutes ago) and seals them. Returns
 /// the `frame_id`s, oldest first.
 pub fn seed_sealed_frames(dir: &Path, n: usize) -> Vec<String> {
+    seed_project_frames(dir, n, |_| ALPHA)
+}
+
+pub fn seed_project_frames(
+    dir: &Path,
+    n: usize,
+    project: impl Fn(usize) -> &'static str,
+) -> Vec<String> {
     enable_visual_proof(dir).unwrap();
     let key = VaultKey::load(dir).unwrap().unwrap();
     let width = traction_core::TRACTION_RULES_1.activity_rollup_ms;
@@ -78,7 +86,7 @@ pub fn seed_sealed_frames(dir: &Path, n: usize) -> Vec<String> {
     let mut ids = Vec::new();
     for i in 0..n {
         let at = base + (i as u64 / 2) * width + 20_000 + (i as u64 % 2) * 50_000;
-        super::chain::event(&db, i as u64 + 1, ALPHA, at);
+        super::chain::event(&db, i as u64 + 1, project(i), at);
         presence(&db, at / 60_000 * 60_000);
         let report = store_frame(
             dir,

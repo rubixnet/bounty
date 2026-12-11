@@ -83,6 +83,22 @@ impl DevicePauseHandle {
         self.rows().iter().rev().any(|row| row.covers(ts_ms))
     }
 
+    /// A new span invalidates in-flight capture even after a quick Resume.
+    pub(crate) fn capture_epoch(&self, now: i64) -> Option<usize> {
+        let rows = self.rows();
+        (!rows.last().is_some_and(|r| r.active_at(now))).then_some(rows.len())
+    }
+
+    pub(crate) fn with_capture_epoch<T>(
+        &self,
+        epoch: usize,
+        now: i64,
+        accept: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let rows = self.rows();
+        (rows.len() == epoch && !rows.last().is_some_and(|r| r.active_at(now))).then(accept)
+    }
+
     /// Whether any span overlaps `[start_ms, end_ms)`: a Presence Minute
     /// that straddles a boundary is dropped, once the Router has published
     /// the span. A minute completed in the few milliseconds between the

@@ -72,6 +72,15 @@ impl Engine {
         readings: Readings<'_>,
         rand: &mut impl FnMut() -> [u8; 32],
     ) -> Option<Attempt> {
+        self.step_with_slot(readings, rand, |_| true)
+    }
+
+    pub(super) fn step_with_slot(
+        &mut self,
+        readings: Readings<'_>,
+        rand: &mut impl FnMut() -> [u8; 32],
+        claim: impl FnOnce(&Slot) -> bool,
+    ) -> Option<Attempt> {
         let Readings {
             now_ms,
             nonce,
@@ -79,7 +88,7 @@ impl Engine {
             activity,
             snapshot,
         } = readings;
-        let slot = self.schedule.poll(now_ms, nonce, rand);
+        let slot = self.schedule.poll(now_ms, nonce, rand).filter(claim);
 
         let category = snapshot.as_ref().map(FocusSnapshot::category);
         let shifted = match (self.last_category, category) {

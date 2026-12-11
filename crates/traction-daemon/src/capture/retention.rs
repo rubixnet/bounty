@@ -52,13 +52,13 @@ struct Pins {
     projects: BTreeSet<String>,
 }
 
-/// The pinned Project ids. Missing or unreadable is none pinned.
-pub fn pinned(data_dir: &Path) -> BTreeSet<String> {
-    std::fs::read(data_dir.join(PINS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Pins>(&bytes).ok())
-        .map(|p| p.projects)
-        .unwrap_or_default()
+/// Only a missing pin file denotes an empty pin set.
+pub fn pinned(data_dir: &Path) -> io::Result<BTreeSet<String>> {
+    match std::fs::read(data_dir.join(PINS_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Pins>(&bytes)?.projects),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e),
+    }
 }
 
 fn store_pins(data_dir: &Path, projects: BTreeSet<String>) -> io::Result<()> {
@@ -69,14 +69,14 @@ fn store_pins(data_dir: &Path, projects: BTreeSet<String>) -> io::Result<()> {
 
 /// Pins a Project: its Frames' pixels never expire.
 pub fn pin(data_dir: &Path, project_id: &str) -> io::Result<()> {
-    let mut projects = pinned(data_dir);
+    let mut projects = pinned(data_dir)?;
     projects.insert(project_id.to_owned());
     store_pins(data_dir, projects)
 }
 
 /// Unpins a Project (its Frames expire by the normal rules again).
 pub fn unpin(data_dir: &Path, project_id: &str) -> io::Result<()> {
-    let mut projects = pinned(data_dir);
+    let mut projects = pinned(data_dir)?;
     projects.remove(project_id);
     store_pins(data_dir, projects)
 }
@@ -127,18 +127,21 @@ impl Drop for PendingSubmission {
 }
 
 /// The Projects with a submission in flight at `now_ms`.
-pub fn pending(data_dir: &Path, now_ms: u64) -> BTreeSet<String> {
+pub fn pending(data_dir: &Path, now_ms: u64) -> io::Result<BTreeSet<String>> {
     let max_age = u64::try_from(PENDING_MAX_AGE.as_millis()).unwrap_or(u64::MAX);
-    let Ok(entries) = std::fs::read_dir(data_dir.join(PENDING_DIR)) else {
-        return BTreeSet::new();
+    let entries = match std::fs::read_dir(data_dir.join(PENDING_DIR)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
     };
-    entries
-        .flatten()
-        .filter_map(|e| std::fs::read(e.path()).ok())
-        .filter_map(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
-        .filter(|p| now_ms.saturating_sub(p.since_ms) < max_age)
-        .map(|p| p.project_id)
-        .collect()
+    let mut projects = BTreeSet::new();
+    for entry in entries {
+        let marker: Pending = serde_json::from_slice(&std::fs::read(entry?.path())?)?;
+        if now_ms.saturating_sub(marker.since_ms) < max_age {
+            projects.insert(marker.project_id);
+        }
+    }
+    Ok(projects)
 }
 
 /// What retention would do: the `frame_id`s whose pixels to delete, oldest
@@ -148,15 +151,15 @@ pub fn plan(
     now_ms: u64,
     retention: Duration,
     max_bytes: u64,
-) -> rusqlite::Result<Vec<String>> {
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let conn = Connection::open_with_flags(
         data_dir.join(DB_FILE),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(2))?;
-    let protected_projects: BTreeSet<String> = pinned(data_dir)
+    let protected_projects: BTreeSet<String> = pinned(data_dir)?
         .into_iter()
-        .chain(pending(data_dir, now_ms))
+        .chain(pending(data_dir, now_ms)?)
         .collect();
     let width = i64::try_from(TRACTION_RULES_1.activity_rollup_ms).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
@@ -181,12 +184,16 @@ pub fn plan(
     let mut candidates: Vec<(String, u64, bool)> = Vec::new();
     let mut total: u64 = 0;
     for (frame_id, captured_at, window) in frames {
+        if traction_core::parse_frame_id(&frame_id).is_none() {
+            return Err("invalid Frame ID in retention pass".into());
+        }
         let size = std::fs::metadata(frame_path(data_dir, &frame_id)).map_or(0, |m| m.len());
         total = total.saturating_add(size);
         let protected = !protected_projects.is_empty()
             && projects_in_window
                 .query_map([window, width], |r| r.get::<_, String>(0))?
-                .flatten()
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
                 .any(|p| protected_projects.contains(&p));
         if !protected {
             candidates.push((frame_id, size, captured_at <= cutoff));
@@ -287,6 +294,7 @@ pub fn run_vault(mut args: impl Iterator<Item = OsString>) -> Result<Outcome, St
             format!("unpinned {p}\n")
         }
         "pins" if project.is_none() => pinned(&data_dir)
+            .map_err(fail)?
             .into_iter()
             .map(|p| format!("{p}\n"))
             .collect(),
@@ -302,14 +310,44 @@ mod tests {
     #[test]
     fn pins_round_trip_and_unpinning_an_unpinned_project_is_fine() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(pinned(dir.path()).is_empty());
+        assert!(pinned(dir.path()).unwrap().is_empty());
         pin(dir.path(), "dir:a").unwrap();
         pin(dir.path(), "dir:b").unwrap();
         pin(dir.path(), "dir:a").unwrap();
-        assert_eq!(pinned(dir.path()).len(), 2);
+        assert_eq!(pinned(dir.path()).unwrap().len(), 2);
         unpin(dir.path(), "dir:a").unwrap();
         unpin(dir.path(), "dir:zzz").unwrap();
-        assert_eq!(pinned(dir.path()), BTreeSet::from(["dir:b".to_owned()]));
+        assert_eq!(
+            pinned(dir.path()).unwrap(),
+            BTreeSet::from(["dir:b".to_owned()])
+        );
+    }
+
+    #[test]
+    fn invalid_rows_or_unreadable_protection_abort_the_whole_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::storage::open(dir.path()).unwrap();
+        let frame = |id: &str| {
+            conn.execute(
+                "INSERT INTO frame VALUES (?1, 0, 0, ?2, 'tool_fail', NULL, NULL, 1, 1, 'present')",
+                rusqlite::params![id, "00".repeat(32)],
+            )
+            .unwrap()
+        };
+        frame("0-00");
+        let expire = || plan(dir.path(), 1, Duration::ZERO, 0);
+        assert_eq!(expire().unwrap(), ["0-00"]);
+        std::fs::write(dir.path().join(PINS_FILE), b"{").unwrap();
+        assert!(expire().is_err());
+        assert!(pin(dir.path(), "dir:a").is_err());
+        std::fs::remove_file(dir.path().join(PINS_FILE)).unwrap();
+        std::fs::create_dir(dir.path().join(PENDING_DIR)).unwrap();
+        let marker = dir.path().join(PENDING_DIR).join("pending.json");
+        std::fs::write(&marker, b"{").unwrap();
+        assert!(expire().is_err());
+        std::fs::remove_file(marker).unwrap();
+        frame("invalid");
+        assert!(expire().is_err());
     }
 
     #[test]
@@ -319,15 +357,18 @@ mod tests {
         {
             let _guard = PendingSubmission::begin(dir.path(), "dir:a", now).unwrap();
             assert_eq!(
-                pending(dir.path(), now + 1_000),
+                pending(dir.path(), now + 1_000).unwrap(),
                 BTreeSet::from(["dir:a".to_owned()])
             );
             assert!(
-                pending(dir.path(), now + 7 * 3_600_000).is_empty(),
+                pending(dir.path(), now + 7 * 3_600_000).unwrap().is_empty(),
                 "a crashed submit's marker goes stale"
             );
         }
-        assert!(pending(dir.path(), now + 1_000).is_empty(), "dropped");
+        assert!(
+            pending(dir.path(), now + 1_000).unwrap().is_empty(),
+            "dropped"
+        );
     }
 
     #[test]

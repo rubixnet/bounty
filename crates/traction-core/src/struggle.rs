@@ -180,6 +180,9 @@ pub(crate) fn score(rules: &Ruleset, input: &ScoreInput<'_>, buckets: &mut [Work
     let mut loops: BTreeMap<String, Vec<Loop>> = BTreeMap::new();
     let mut spans: BTreeMap<String, Vec<(u64, u64, u32)>> = BTreeMap::new();
     let mut anchor = |project: &str, ts: u64, strength: u32| {
+        if input.flagged_minutes.contains(&minute_of(ts)) {
+            return;
+        }
         anchors
             .entry(project.to_owned())
             .or_default()

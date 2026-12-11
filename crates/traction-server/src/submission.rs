@@ -248,6 +248,7 @@ pub async fn complete(
         // The Frame index of a verified bundle (a failed one lists none).
         for entry in &frame_index {
             let state = match entry.reason {
+                Some(RedactionReason::OutOfScope) => continue,
                 Some(RedactionReason::User) => "redacted",
                 Some(RedactionReason::Expired) => "expired",
                 None => "available",
@@ -336,7 +337,9 @@ pub async fn evaluate(
         .iter()
         .filter_map(|text| VerifyingKeyHex::parse(text).ok())
         .collect();
+    let now_ms = state.now_ms();
     let policy = BundlePolicy {
+        verified_at_ms: Some(now_ms),
         trusted_keys: Some(keys),
         expected_tip: None,
         limits: ArchiveLimits::for_blob_max(state.config.blob.max_bytes),
@@ -399,7 +402,6 @@ pub async fn evaluate(
         .count();
 
     // 3. The bundle's rows equal the rows synced live (as structs).
-    let now_ms = state.now_ms();
     let cutoff = now_ms.saturating_sub(state.config.anchor_policy.max_backlog_age_ms());
     let comparable = |minute: u64| minute >= cutoff && minute < boundary;
     let mut conn = state.pool.acquire().await?;
@@ -593,6 +595,19 @@ pub async fn evaluate(
 
     // 7. Frames: the schedule recheck over every verified record, and the
     //    verified unredacted pixels of this Project's windows for Jev.
+    let project_windows: std::collections::BTreeSet<u64> = bundle
+        .chains
+        .iter()
+        .flat_map(|chain| &chain.links)
+        .filter(|link| link.payload.discloses_frames_to(project_id))
+        .map(|link| link.header.window_start_ms)
+        .collect();
+    let project_frames = || {
+        bundle
+            .frames
+            .iter()
+            .filter(|f| project_windows.contains(&f.record.window_start_ms()))
+    };
     let records: Vec<&FrameRecord> = bundle.frames.iter().map(|f| &f.record).collect();
     let frame_timing = crate::frame_schedule::check_device(
         &state.pool,
@@ -602,17 +617,8 @@ pub async fn evaluate(
         state.config.anchor_policy.max_clock_skew_ms,
     )
     .await?;
-    let project_windows: std::collections::BTreeSet<u64> = bundle
-        .project_rows
-        .work_buckets
-        .iter()
-        .map(|b| b.minute_start_ms / width * width)
-        .collect();
-    let mut timeline: Vec<(&FrameRecord, &[u8])> = bundle
-        .frames
-        .iter()
+    let mut timeline: Vec<(&FrameRecord, &[u8])> = project_frames()
         .filter(|f| !f.redacted)
-        .filter(|f| project_windows.contains(&(f.record.captured_at_ms / width * width)))
         .filter_map(|f| {
             opened
                 .frame_files(&f.record.frame_id)
@@ -629,9 +635,7 @@ pub async fn evaluate(
     // memory, sampled evenly up to `static_frame_max_checked` and bounded by a
     // decoded-pixel budget; only the counts survive. Decoding runs off the
     // async executor.
-    let candidates: Vec<(&str, &[u8])> = bundle
-        .frames
-        .iter()
+    let candidates: Vec<(&str, &[u8])> = project_frames()
         .filter(|f| !f.redacted)
         .filter_map(|f| {
             opened
@@ -666,7 +670,7 @@ pub async fn evaluate(
         sampled,
     );
 
-    frame_index.extend(bundle.frames.iter().cloned());
+    frame_index.extend(project_frames().cloned());
     let chain = &report.chain;
     Ok(TriageInput {
         submission_ref,

@@ -218,6 +218,73 @@ fn schema_1_still_verifies_in_either_container() {
 }
 
 #[test]
+fn schema_1_requires_every_sealed_frame_digest_to_be_empty() {
+    let fix = build_framed(&[(7, 2)], 1);
+    assert!(matches!(
+        chain_error(verify(&schema_1(&fix))),
+        ChainError::PayloadHashMismatch {
+            part: PayloadPart::Frames,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_pinned_predecessor_cannot_sign_for_the_tip() {
+    let fix = build(&[(7, 2), (9, 2)]);
+    let mut bundle = bundle_with(&fix, 9, Vec::new(), T0);
+    let old = key(7);
+    let body = &mut bundle.manifest.body;
+    body.public_key = old.verifying_key().to_hex();
+    body.key_id = old.key_id();
+    bundle.manifest.signature =
+        traction_core::sign_manifest(&old, &serde_json::to_value(body).unwrap()).unwrap();
+    for trusted_keys in [None, Some(fix.keys.clone())] {
+        let policy = BundlePolicy {
+            trusted_keys,
+            ..BundlePolicy::default()
+        };
+        assert!(matches!(
+            verify_bundle(&bundle.to_canonical_bytes(), &policy),
+            Err(BundleError::Chain(ChainError::ManifestChainsMismatch))
+        ));
+    }
+}
+
+#[test]
+fn the_salt_file_has_a_fixed_length() {
+    let (fix, bundle) = framed();
+    let mut files = files_of(&fix, &bundle);
+    let (_, webp, salt) = &mut files[0];
+    webp.push(salt.remove(0));
+    assert_eq!(
+        frame_error(verify(&write_archive(&bundle.to_canonical_bytes(), &files))).0,
+        "frame_hash_mismatch"
+    );
+}
+
+#[test]
+fn an_exported_frame_predating_genesis_fails_verification() {
+    let (fix, mut bundle) = framed();
+    let mut extra = bundle.frames[0].clone();
+    extra.record.captured_at_ms = T0 - 1;
+    extra.record.frame_id = format!("{}-00", T0 - 1);
+    bundle.frames.push(extra);
+    bundle
+        .frames
+        .sort_by(|a, b| a.record.frame_id.cmp(&b.record.frame_id));
+    let body = &mut bundle.manifest.body;
+    body.frame_count = Some(bundle.frames.len());
+    body.frames_digest = Some(traction_core::frames_digest(&bundle.frames));
+    bundle.manifest.signature =
+        traction_core::sign_manifest(&key(7), &serde_json::to_value(body).unwrap()).unwrap();
+    assert!(matches!(
+        chain_error(verify(&archive(&fix, &bundle))),
+        ChainError::UnanchoredRow { .. }
+    ));
+}
+
+#[test]
 fn a_framed_archive_verifies_and_reports_from_the_entries() {
     let fix = build_framed(&[(7, 5)], 2);
     let bundle = bundle_with(
@@ -225,15 +292,24 @@ fn a_framed_archive_verifies_and_reports_from_the_entries() {
         7,
         entries(
             &fix,
-            &[(1, RedactionReason::User), (4, RedactionReason::User)],
+            &[(2, RedactionReason::User), (6, RedactionReason::User)],
         ),
         42,
     );
     let report = verify(&archive(&fix, &bundle)).expect("verifies");
     assert!(report.frame_files_checked);
-    assert_eq!(report.frames.frame_count, 10);
+    assert_eq!(bundle.frames.len(), 10);
+    assert_eq!(
+        bundle
+            .frames
+            .iter()
+            .filter(|f| f.reason == Some(RedactionReason::OutOfScope))
+            .count(),
+        6
+    );
+    assert_eq!(report.frames.frame_count, 4);
     assert_eq!(report.frames.redacted_user, 2);
-    assert_eq!(report.frames.redacted_user_pct(), 20.0);
+    assert_eq!(report.frames.redacted_user_pct(), 50.0);
     assert_eq!(report.frames.expired_pct(), 0.0);
     assert_eq!(bundle.manifest.body.redacted_count, Some(2));
 
@@ -244,10 +320,10 @@ fn a_framed_archive_verifies_and_reports_from_the_entries() {
 
 #[test]
 fn an_expired_claim_counts_only_once_the_frame_is_old_enough() {
-    let fix = build_framed(&[(7, 3)], 1);
-    let redact = [(0, RedactionReason::Expired), (2, RedactionReason::Expired)];
-    let captured = fix.rows.frames.as_ref().unwrap()[0].captured_at_ms;
-    // Exported 45 days after Frame 0: Frame 0 may have expired, Frame 2
+    let fix = build_framed(&[(7, 4)], 1);
+    let redact = [(1, RedactionReason::Expired), (3, RedactionReason::Expired)];
+    let captured = fix.rows.frames.as_ref().unwrap()[1].captured_at_ms;
+    // Exported 45 days after Frame 1: Frame 1 may have expired, Frame 3
     // (four minutes younger) may not.
     let bundle = bundle_with(
         &fix,
@@ -255,7 +331,19 @@ fn an_expired_claim_counts_only_once_the_frame_is_old_enough() {
         entries(&fix, &redact),
         captured + VAULT_RETENTION_MS,
     );
-    let report = verify(&archive(&fix, &bundle)).expect("verifies");
+    let bytes = archive(&fix, &bundle);
+    let policy = |at| BundlePolicy {
+        verified_at_ms: Some(at),
+        ..BundlePolicy::default()
+    };
+    assert_eq!(
+        verify_bundle(&bytes, &policy(captured))
+            .unwrap()
+            .frames
+            .expired,
+        0
+    );
+    let report = verify_bundle(&bytes, &policy(captured + VAULT_RETENTION_MS)).unwrap();
     assert_eq!(report.frames.expired, 1);
     assert_eq!(report.frames.redacted_user, 1);
     assert_eq!(report.frames.expired_claims_too_young, 1);
@@ -418,7 +506,7 @@ fn an_extra_file_is_unexpected() {
     );
 
     // A redacted entry whose files still ship is unexpected too.
-    let redacted = bundle_with(&fix, 7, entries(&fix, &[(0, RedactionReason::User)]), 42);
+    let redacted = bundle_with(&fix, 7, entries(&fix, &[(2, RedactionReason::User)]), 42);
     let leaky = write_archive(&redacted.to_canonical_bytes(), &files_of(&fix, &bundle));
     assert_eq!(frame_error(verify(&leaky)).0, "frame_unexpected");
 }

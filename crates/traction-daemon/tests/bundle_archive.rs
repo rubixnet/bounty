@@ -127,6 +127,39 @@ fn assert_cli_fails(dir: &Path, bytes: &[u8], code: &str) {
 }
 
 #[test]
+fn exporting_one_project_ships_only_its_exclusive_pixels() {
+    let mut daemon = TestDaemon::start();
+    daemon.shutdown();
+    // Two Frames per window: Alpha alone, Beta alone, then both Projects.
+    let ids = common::frames::seed_project_frames(daemon.data_dir(), 6, |i| {
+        if matches!(i, 0 | 1 | 4) {
+            ALPHA
+        } else {
+            common::chain::BETA
+        }
+    });
+    let rig = Rig { daemon, ids };
+    let bytes = rig.archive();
+    let (bundle, contents) = open(&bytes);
+    assert_eq!(bundle.frames.len(), 6);
+    let report = verify_bundle(&bytes, &BundlePolicy::default()).unwrap();
+    assert_eq!(report.frames.frame_count, 2);
+    assert_eq!(report.frames.redacted_user, 0);
+    for (i, id) in rig.ids.iter().enumerate() {
+        let record = bundle
+            .frames
+            .iter()
+            .find(|f| f.record.frame_id == *id)
+            .unwrap();
+        assert_eq!(contents.frames.contains_key(id), i < 2);
+        assert_eq!(
+            record.reason,
+            (i >= 2).then_some(traction_core::RedactionReason::OutOfScope)
+        );
+    }
+}
+
+#[test]
 fn a_real_daemons_archive_round_trips_through_the_cli() {
     let rig = Rig::new();
     let bytes = rig.archive();

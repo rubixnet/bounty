@@ -91,6 +91,12 @@ pub fn device_rows_digest(rollup: Option<&ActivityRollup>) -> String {
 }
 
 impl LinkPayload {
+    /// A device-wide Frame can be disclosed only when its sealed window
+    /// belongs exclusively to the requested Project.
+    pub fn discloses_frames_to(&self, project_id: &str) -> bool {
+        matches!(self.projects.as_slice(), [only] if only.project_id == project_id)
+    }
+
     /// Build a payload for one window with no Frames
     /// ([`FRAME_DIGEST_NONE`]); see [`LinkPayload::with_frames`].
     pub fn new(

@@ -81,6 +81,8 @@ pub enum FrameRecordError {
     FrameHash,
     /// `nonce_id` is empty, too long or not `[A-Za-z0-9_-]`.
     NonceId,
+    /// The timing fields disagree with the trigger.
+    Schedule,
 }
 
 impl std::fmt::Display for FrameRecordError {
@@ -89,6 +91,7 @@ impl std::fmt::Display for FrameRecordError {
             FrameRecordError::FrameId => "malformed_frame_id",
             FrameRecordError::FrameHash => "malformed_frame_hash",
             FrameRecordError::NonceId => "malformed_nonce_id",
+            FrameRecordError::Schedule => "malformed_frame_schedule",
         })
     }
 }
@@ -116,6 +119,12 @@ pub fn parse_frame_id(id: &str) -> Option<(u64, u8)> {
 }
 
 impl FrameRecord {
+    /// The sealed window to which this Frame's capture time belongs.
+    pub fn window_start_ms(&self) -> u64 {
+        let width = crate::TRACTION_RULES_1.activity_rollup_ms;
+        self.captured_at_ms / width * width
+    }
+
     /// Checks the record's grammar: the id names `captured_at_ms`, the hash
     /// is lowercase hex and any `nonce_id` is a short token.
     pub fn validate(&self) -> Result<(), FrameRecordError> {
@@ -134,6 +143,10 @@ impl FrameRecord {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         {
             return Err(FrameRecordError::NonceId);
+        }
+        let scheduled = self.trigger == FrameTrigger::Scheduled;
+        if scheduled != self.scheduled_at_ms.is_some() || (!scheduled && self.nonce_id.is_some()) {
+            return Err(FrameRecordError::Schedule);
         }
         Ok(())
     }
@@ -221,6 +234,22 @@ mod tests {
             f(&mut r);
             r.validate()
         };
+        assert_eq!(
+            with(&|r| r.scheduled_at_ms = None),
+            Err(FrameRecordError::Schedule)
+        );
+        assert_eq!(
+            with(&|r| r.trigger = FrameTrigger::ToolFail),
+            Err(FrameRecordError::Schedule)
+        );
+        assert_eq!(
+            with(&|r| {
+                r.scheduled_at_ms = None;
+                r.trigger = FrameTrigger::ToolFail;
+                r.nonce_id = Some("cn1".into());
+            }),
+            Err(FrameRecordError::Schedule)
+        );
         assert_eq!(
             with(&|r| r.captured_at_ms = 11),
             Err(FrameRecordError::FrameId)

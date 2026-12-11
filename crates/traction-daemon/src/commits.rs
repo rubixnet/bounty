@@ -1,23 +1,11 @@
 //! Commit Observations: noticing a new local commit without ever reading a
 //! commit message.
 //!
-//! For each tracked Git worktree the observer polls the `mtime` of
-//! `<git-dir>/logs/HEAD` (the per-worktree git dir, not the common dir) and
-//! never opens it: the reflog holds commit messages. When it moves, a commit
-//! is recorded only if all three checks pass:
-//!
-//! 1. `COMMIT_EDITMSG`'s `mtime` moved forward (`stat` only, never opened).
-//!    `git commit`, `cherry-pick` and `revert` write it; `checkout`,
-//!    `switch`, `pull`, `reset` and fast-forward merges do not.
-//! 2. `HEAD`'s first parent is the previous `HEAD` (or `HEAD` is a root
-//!    commit and there was no previous one): amends and rebases rewrite
-//!    history instead of adding to it.
-//! 3. `HEAD`'s committer time is within the Ruleset's `commit_freshness_ms` of
-//!    the observation, which drops an old pulled commit.
-//!
-//! Every Git call goes through the hardened wrapper (`git.rs`); any failure
-//! or timeout means "no commit". Only `(project_id, commit_oid, observed_ms)`
-//! is stored.
+//! A change to the per-worktree HEAD reflog wakes the observer. Git filters
+//! local commit actions and returns OIDs only. Each new commit must extend
+//! its predecessor and have a fresh committer time, both read by immutable
+//! OID. A stable reflog stamp brackets the batch; a race or failed query
+//! leaves the old baseline for retry.
 
 use std::collections::HashMap;
 use std::io;
@@ -26,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use traction_core::{CommitObservation, Ruleset};
 
@@ -110,13 +98,22 @@ struct Tracked {
     project_id: String,
     folder: PathBuf,
     git_dir: PathBuf,
-    logs_head: Option<SystemTime>,
-    edit_msg: Option<SystemTime>,
+    baseline: Option<Baseline>,
+}
+
+struct Baseline {
+    logs_head: Option<(SystemTime, u64)>,
+    count: u64,
+    local_count: u64,
     head: Option<String>,
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+fn log_stamp(dir: &Path) -> io::Result<Option<(SystemTime, u64)>> {
+    match std::fs::metadata(dir.join("logs").join("HEAD")) {
+        Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn spawn(
@@ -133,31 +130,44 @@ pub fn spawn(
         .spawn(move || {
             let mut tracked: HashMap<PathBuf, Tracked> = HashMap::new();
             let mut head_updates = None;
+            let mut deadline = Instant::now() + settings.poll;
             loop {
-                match rx.recv_timeout(settings.poll) {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(Msg::Watch { project_id, folder }) => {
                         track(&git, &mut tracked, project_id, folder);
-                        published.store(tracked.len(), Ordering::Release);
+                        published.store(
+                            tracked.values().filter(|t| t.baseline.is_some()).count(),
+                            Ordering::Release,
+                        );
                     }
                     Ok(Msg::ObserveHeads(tx)) => head_updates = Some(tx),
                     Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {
-                        for t in tracked.values_mut() {
-                            let previous = head_updates.as_ref().map(|_| t.head.clone());
-                            if let Some(commit) = poll(rules, &git, t, now_ms())
-                                && writer.send(WriteOp::Commit(commit)).is_err()
-                            {
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if Instant::now() >= deadline {
+                    for t in tracked.values_mut() {
+                        let previous = head_updates
+                            .as_ref()
+                            .and_then(|_| t.baseline.as_ref()?.head.clone());
+                        for commit in poll(rules, &git, t, now_ms()).unwrap_or_default() {
+                            if writer.send(WriteOp::Commit(commit)).is_err() {
                                 return;
                             }
-                            if let (Some(tx), Some(previous), Some(head)) =
-                                (&head_updates, previous, &t.head)
-                                && previous.as_ref() != Some(head)
-                                && tx.send(head.clone()).is_err()
-                            {
-                                head_updates = None;
-                            }
+                        }
+                        if let (Some(tx), Some(head)) = (
+                            &head_updates,
+                            t.baseline.as_ref().and_then(|b| b.head.as_ref()),
+                        ) && previous.as_ref() != Some(head)
+                            && tx.send(head.clone()).is_err()
+                        {
+                            head_updates = None;
                         }
                     }
+                    published.store(
+                        tracked.values().filter(|t| t.baseline.is_some()).count(),
+                        Ordering::Release,
+                    );
+                    deadline = Instant::now() + settings.poll;
                 }
             }
         })?;
@@ -171,77 +181,129 @@ pub fn spawn(
 /// Starts tracking `folder`'s worktree, with its current state as the
 /// baseline (a commit that already exists is never observed).
 fn track(git: &Git, tracked: &mut HashMap<PathBuf, Tracked>, project_id: String, folder: PathBuf) {
-    let Ok(git_dir) = git.git_dir(&folder) else {
+    let Ok((folder, git_dir)) = git.worktree(&folder) else {
         return;
     };
     if tracked.contains_key(&git_dir) {
         return;
     }
-    let head = git.head(&folder).ok().flatten();
+    let baseline = read_baseline(git, &folder, &git_dir);
     tracked.insert(
         git_dir.clone(),
         Tracked {
             project_id,
-            logs_head: mtime(&git_dir.join("logs").join("HEAD")),
-            edit_msg: mtime(&git_dir.join("COMMIT_EDITMSG")),
             folder,
             git_dir,
-            head,
+            baseline,
         },
     );
 }
 
-/// One poll of one worktree. Returns the commit when all three checks pass.
+fn read_baseline(git: &Git, folder: &Path, git_dir: &Path) -> Option<Baseline> {
+    let logs_head = log_stamp(git_dir).ok()?;
+    let head = git.head(folder).ok()?;
+    let (count, local_count) = if head.is_some() {
+        (
+            git.reflog_count(folder, 0, false).ok()?,
+            git.reflog_count(folder, 0, true).ok()?,
+        )
+    } else {
+        (0, 0)
+    };
+    if log_stamp(git_dir).ok()? != logs_head {
+        return None;
+    }
+    Some(Baseline {
+        logs_head,
+        head,
+        count,
+        local_count,
+    })
+}
+
+/// Compare counts at the same reflog position to select just the newly
+/// appended local operations. Git filters the action internally. Its
+/// stdout carries only counts and OIDs; commit subjects never leave Git.
 fn poll(
     rules: &Ruleset,
     git: &Git,
     t: &mut Tracked,
     observed_ms: u64,
-) -> Option<CommitObservation> {
-    let logs_head = mtime(&t.git_dir.join("logs").join("HEAD"));
-    if logs_head == t.logs_head {
+) -> Option<Vec<CommitObservation>> {
+    let stamp = log_stamp(&t.git_dir).ok()?;
+    if t.baseline
+        .as_ref()
+        .is_some_and(|old| old.logs_head == stamp)
+    {
         return None;
     }
-    t.logs_head = logs_head;
-
-    // Check 1: COMMIT_EDITMSG moved forward (stat only).
-    let edit_msg = mtime(&t.git_dir.join("COMMIT_EDITMSG"));
-    let moved = match (t.edit_msg, edit_msg) {
-        (None, Some(_)) => true,
-        (Some(before), Some(after)) => after > before,
-        _ => false,
+    let next = read_baseline(git, &t.folder, &t.git_dir)?;
+    let Some(old) = t.baseline.as_ref() else {
+        t.baseline = Some(next);
+        return None;
     };
-    t.edit_msg = edit_msg;
-
-    // A failed or timed-out query keeps the old baseline: no commit.
-    let new_head = git.head(&t.folder).ok()?;
-    if new_head == t.head {
+    let mut found = Vec::new();
+    let mut previous = old.head.clone();
+    if next.local_count > old.local_count && next.count > old.count {
+        let mut remaining = next.count - old.count;
+        let mut previous_locals = old.local_count;
+        while remaining > 0 {
+            // Keep each child's output under the wrapper's stdout cap.
+            let n = remaining.min(64);
+            let older = remaining - n;
+            let through = if older == 0 {
+                next.local_count
+            } else {
+                git.reflog_count(&t.folder, older, true).ok()?
+            };
+            let local_len = through.checked_sub(previous_locals)?;
+            if local_len > n {
+                return None;
+            }
+            let locals = if local_len == 0 {
+                Vec::new()
+            } else {
+                git.reflog_oids(&t.folder, older, local_len, true).ok()?
+            };
+            let transitions = git.reflog_oids(&t.folder, older, n, false).ok()?;
+            if transitions.len() as u64 != n || locals.len() as u64 != local_len {
+                return None;
+            }
+            for (offset, oid) in transitions.iter().enumerate().rev() {
+                let mut local = locals.contains(oid);
+                // A checkout or reset can revisit a local commit's OID.
+                // Resolve repeated OIDs by comparing adjacent reflog prefixes.
+                if local && transitions.iter().filter(|other| *other == oid).count() > 1 {
+                    let position = older + offset as u64;
+                    let including = git.reflog_count(&t.folder, position, true).ok()?;
+                    let excluding = git.reflog_count(&t.folder, position + 1, true).ok()?;
+                    local = including.checked_sub(excluding)? == 1;
+                }
+                if local {
+                    let meta = git.metadata(&t.folder, oid).ok()?;
+                    if meta.first_parent == previous
+                        && meta.committed_ms.abs_diff(observed_ms) <= rules.commit_freshness_ms
+                    {
+                        found.push(CommitObservation {
+                            project_id: t.project_id.clone(),
+                            commit_oid: oid.clone(),
+                            observed_ms,
+                        });
+                    }
+                }
+                previous = Some(oid.clone());
+            }
+            remaining = older;
+            previous_locals = through;
+        }
+        if previous != next.head {
+            return None;
+        }
+    }
+    // A racing append or failed query leaves every cursor available for retry.
+    if log_stamp(&t.git_dir).ok()? != next.logs_head {
         return None;
     }
-    let previous = std::mem::replace(&mut t.head, new_head.clone());
-    let new_head = new_head?;
-    if !moved {
-        return None;
-    }
-
-    // Check 2: the new HEAD's first parent is the previous HEAD, or it is a
-    // root commit with no previous HEAD.
-    let adds_to_history = match previous {
-        Some(previous) => git.head_parent(&t.folder).ok().flatten() == Some(previous),
-        None => git.head_is_root(&t.folder).unwrap_or(false),
-    };
-    if !adds_to_history {
-        return None;
-    }
-
-    // Check 3: the committer time is fresh.
-    let committed_ms = git.head_committer_time(&t.folder).ok()?.checked_mul(1000)?;
-    if committed_ms.abs_diff(observed_ms) > rules.commit_freshness_ms {
-        return None;
-    }
-    Some(CommitObservation {
-        project_id: t.project_id.clone(),
-        commit_oid: new_head,
-        observed_ms,
-    })
+    t.baseline = Some(next);
+    Some(found)
 }
