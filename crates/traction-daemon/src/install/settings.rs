@@ -168,7 +168,7 @@ fn is_traction_entry(entry: &Json) -> bool {
 }
 
 /// `http://127.0.0.1:<port>/v1/hooks/claude-code` (or `localhost`), any port.
-fn is_traction_url(url: &str) -> bool {
+pub(super) fn is_traction_url(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("http://127.0.0.1:")
         .or_else(|| url.strip_prefix("http://localhost:"))

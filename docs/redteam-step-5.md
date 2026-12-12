@@ -26,7 +26,7 @@ needs CI on Windows, macOS and Linux and human sign-off.
 | 4d | Rewrite and re-seal the tail with the real key (chain valid on its own) | server Anchor comparison | `anchor_mismatch`; `chain_failure`, `#1` | Red | `::attack4_rewritten_and_resealed_chain_tail_is_anchor_mismatch_and_the_top_red_pin` |
 | 4e | Patched exporter ships another Frame's pixels | Frame hash check | `frame_hash_mismatch`; `chain_failure`, `#1` | Red | `::attack4_a_patched_exporter_shipping_swapped_frame_files_is_frame_hash_mismatch` |
 | 4f | Swap Vault files, honest exporter | swapped files are treated as user redaction; pixels never reach a reviewer | reason and pin kind `redacted_share`, no failure | Yellow | `::attack4_swapped_vault_files_never_reach_a_reviewer_as_pixels_and_pin_the_redaction_share` |
-| 4g | Fabricate 40 min of windows after the last Anchor, submit before sync | valid chain, unanchored tail | `unanchored_tail`, `#1`, no `pin-red` | Yellow | `::attack4_fabricated_hours_appended_after_the_last_anchor_are_an_unanchored_tail_pin` |
+| 4g (updated in Step 6) | Fabricate 40 min of windows after the last Anchor, submit before sync | valid chain, over-limit unanchored tail | HTTP 409 `unanchored_tail_too_large` | — | `::attack4_forty_minute_post_anchor_tail_is_refused_at_completion` |
 | 4 (local) | Chain, bundle, signature, key and Frame tampering on the device | local `traction verify` | per-row `ChainError` codes | fails verification | `D/tamper_red_team.rs`: `row01`..`row24`, `frame_row_*`, `the_real_chain_verifies_before_any_attack`, `an_untouched_bundle_prints_one_ok_line_and_exits_zero` |
 
 ## Declared deviations for attack 1
@@ -69,9 +69,6 @@ tamper was already caught with a stable code leading the page (attack 4
   from a user redaction, so it costs `% redacted` (Yellow pin at 25% or more)
   and is never Red. Red `frame_hash_mismatch` needs a patched exporter. A
   daemon-side `vault_hash_failed` marker would separate them; not built.
-- Attack 4g: fabricated windows sealed after the last Anchor and submitted
-  before sync are a valid chain and only Yellow `unanchored_tail` (ADR 0004
-  tail tolerance), with no size cap. A cap would be a new policy decision.
 - Attack 4b asserts `part=frames` only through local `verify_database`; the
   server code is `payload_hash_mismatch`.
 - Attack 2: no prompt-free real jiggler exists on macOS or Windows, so those

@@ -99,6 +99,29 @@ impl AutostartInstall {
 
     /// Writes (or rewrites) the entries and loads them.
     pub fn install(&self) -> Result<AutostartReport, InstallError> {
+        let (plan, mut report) = self.plan()?;
+        #[cfg(target_os = "macos")]
+        macos::install(self, &plan, &mut report)?;
+        #[cfg(target_os = "linux")]
+        linux::install(self, &plan, &mut report)?;
+        #[cfg(windows)]
+        windows::install(self, &plan, &mut report)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let _ = plan;
+        Ok(report)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn install_release_agents(
+        &self,
+        config: &crate::config::DaemonConfig,
+    ) -> Result<AutostartReport, InstallError> {
+        let (plan, mut report) = self.plan()?;
+        macos::install_release_agents(self, &plan, &mut report, config)?;
+        Ok(report)
+    }
+
+    fn plan(&self) -> Result<(Plan, AutostartReport), InstallError> {
         let daemon = checked_program(&self.daemon_program)?;
         let mut report = AutostartReport::default();
         let tray = match crate::paths::canonicalize(&self.tray_program) {
@@ -112,16 +135,7 @@ impl AutostartInstall {
                 None
             }
         };
-        let plan = Plan { daemon, tray };
-        #[cfg(target_os = "macos")]
-        macos::install(self, &plan, &mut report)?;
-        #[cfg(target_os = "linux")]
-        linux::install(self, &plan, &mut report)?;
-        #[cfg(windows)]
-        windows::install(self, &plan, &mut report)?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        let _ = plan;
-        Ok(report)
+        Ok((Plan { daemon, tray }, report))
     }
 
     /// Removes the Traction-marked entries; anything else is reported.

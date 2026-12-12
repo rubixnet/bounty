@@ -405,7 +405,8 @@ async fn attack4_a_patched_exporter_shipping_swapped_frame_files_is_frame_hash_m
         })
         .collect();
     let forged = traction_core::archive::write_archive(&contents.bundle_json, &files);
-    let bundle = send_archive(&c, &forged).await;
+    let (bundle, reply) = send_archive(&c, &forged).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
     c.assert_red_and_pinned_first(&bundle, "frame_hash_mismatch")
         .await;
 }
@@ -413,7 +414,7 @@ async fn attack4_a_patched_exporter_shipping_swapped_frame_files_is_frame_hash_m
 /// `POST /v1/bundles`, `PUT` the bytes, `POST .../complete` with the device's
 /// own token: what `traction submit` does, for bytes the real exporter did
 /// not produce.
-async fn send_archive(c: &Case, bytes: &[u8]) -> String {
+async fn send_archive(c: &Case, bytes: &[u8]) -> (String, Reply) {
     link_public_repo(&c.stack.server, PROJECT_A).await;
     let token = std::fs::read_to_string(
         c.synced
@@ -460,14 +461,11 @@ async fn send_archive(c: &Case, bytes: &[u8]) -> String {
         None,
     )
     .await;
-    assert_eq!(done.status, 200, "{}", done.body);
-    id
+    (id, done)
 }
 
 #[tokio::test]
-async fn attack4_fabricated_hours_appended_after_the_last_anchor_are_an_unanchored_tail_pin() {
-    // Not a lag test either: clean baseline, so the appended tail is the only
-    // finding.
+async fn attack4_forty_minute_post_anchor_tail_is_refused_at_completion() {
     let Some(c) = case_with(
         Some(48 * 60 * MIN),
         std::time::Duration::from_secs(24 * 3600),
@@ -531,22 +529,23 @@ async fn attack4_fabricated_hours_appended_after_the_last_anchor_are_an_unanchor
     )
     .unwrap();
     let after: i64 = c.links(&c.attacker());
-    assert!(after > before, "the fabricated tail was sealed");
+    assert!(after - before > 5, "the sealed tail exceeds the allowance");
     verify_database(c.synced.data.path()).expect("the fabricated tail is a valid chain");
-    let bundle = submit_synced(&c.stack.server, &c.synced).await;
-    let (colour, failure, reasons) = c.triage(&bundle).await;
-    assert_eq!(failure, None, "{reasons:?}");
-    assert_eq!(colour, "yellow", "{reasons:?}");
-    assert!(
-        reasons.contains(&"unanchored_tail".to_owned()),
-        "{reasons:?}"
-    );
-    let page = c.page(&bundle).await;
-    let first = page.find("<li class=\"pin ").expect("a pin");
-    let top = &page[first..page[first..].find("</li>").unwrap() + first];
-    assert!(
-        top.contains("#1") && top.contains("unanchored_tail"),
-        "{top}"
-    );
-    assert!(!page.contains("pin-red"), "{page}");
+    let (bytes, _) = traction_daemon::export_bundle_bytes(
+        c.synced.data.path(),
+        PROJECT_A,
+        traction_daemon::Container::Archive,
+        c.stack.server.state.now_ms(),
+    )
+    .unwrap();
+    let (bundle, reply) = send_archive(&c, &bytes).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    let value: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(value["error"], "unanchored_tail_too_large");
+    let status: String = sqlx::query_scalar("SELECT status FROM bundles WHERE id = $1")
+        .bind(bundle)
+        .fetch_one(&c.stack.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
 }

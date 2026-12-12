@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::*;
 use rusqlite::Connection;
-use traction_core::{CategorySec, TRACTION_RULES_1};
+use traction_core::{CategorySec, TRACTION_RULES_1, TRACTION_RULES_2};
 use traction_daemon::{DaemonConfig, LoginOptions, SERVER_TOKEN_FILE, finalize_settled};
 use traction_server::config::Config;
 
@@ -28,17 +28,22 @@ fn seed(dir: &Path, t0: u64, windows: u64, project: &str) {
     let db = Connection::open(dir.join(traction_daemon::DB_FILE)).unwrap();
     db.execute(
         "INSERT INTO project (project_id, kind, root_path, home_relative_path, name, first_seen_ms)
-         VALUES (?1, 'dir', '/home/u/demo', '~/demo', 'demo', 1)",
+         VALUES (?1, 'dir', '/home/u/demo', '~/demo', 'demo', 1)
+         ON CONFLICT(project_id) DO NOTHING",
         [project],
     )
     .unwrap();
+    seed_windows(&db, t0, 0..windows, project);
+}
+
+fn seed_windows(db: &Connection, t0: u64, windows: std::ops::Range<u64>, project: &str) {
     let category = serde_json::to_string(&CategorySec {
         ide: 30,
         terminal: 30,
         ..CategorySec::default()
     })
     .unwrap();
-    for window in 0..windows {
+    for window in windows {
         let start = t0 + window * WINDOW;
         for minute in 0..2 {
             db.execute(
@@ -281,16 +286,14 @@ fn seed_frames(dir: &Path, t0: u64, windows: u64) {
     }
 }
 
-/// `traction submit` from a real daemon's data folder: the daemon sealed and
-/// synced its chain (with real Frames), then the CLI exports the
-/// `.traction-bundle` archive, uploads it to the local blob store and
-/// completes. The signed export matches the live-synced rows, and the
-/// three-hour-old backlog appears as `offline_buffered` context.
+/// Submit through both owner entry points, then sync the sealed backlog and
+/// submit a fresh archive. The daemon's persisted Redaction follows the export.
 #[tokio::test]
-async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it() {
+async fn submission_recovers_after_the_daemon_syncs_and_keeps_prior_redactions() {
     let Some(url) = database_url() else { return };
     let blobs = tempfile::tempdir().unwrap();
     let mut server_config = Config::default();
+    server_config.anchor_policy.max_unanchored_tail_windows = 0;
     server_config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
     // `complete` re-checks the Linked Repo's visibility live (ADR 0002).
     let github = common::github::start().await;
@@ -308,20 +311,41 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
         .unwrap()
         .as_millis() as u64;
     let t0 = (now - 3 * 60 * 60 * 1000) / WINDOW * WINDOW;
-    let project = dir_project('d');
-
     let mut config = DaemonConfig::new(data.path().to_path_buf());
-    config.home_dir = Some(home.path().to_path_buf());
+    config.home_dir = Some(home.path().canonicalize().unwrap());
     only_sync(&mut config);
     #[cfg(unix)]
     {
         config.socket_path = data.path().join("daemon.sock");
     }
     config.sync.enabled = false;
-    traction_daemon::start(config.clone())
-        .unwrap()
-        .shutdown()
-        .unwrap();
+    let daemon = traction_daemon::start(config.clone()).unwrap();
+    // An optional live run uses OpenCode with a real loopback model backend.
+    // The runner receives an isolated home, the daemon port and data dir.
+    let local_model = std::env::var_os("TRACTION_TEST_LOCAL_MODEL_RUNNER");
+    if let Some(runner) = &local_model {
+        let status = std::process::Command::new(runner)
+            .arg(config.home_dir.as_ref().unwrap())
+            .arg(daemon.local_addr().port().to_string())
+            .arg(data.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the offline OpenCode session finished");
+    }
+    daemon.shutdown().unwrap();
+    let project = if local_model.is_some() {
+        Connection::open(data.path().join(traction_daemon::DB_FILE))
+            .unwrap()
+            .query_row(
+                "SELECT project_id FROM traction_event WHERE harness_id = 'opencode'
+                 AND network_class = 'local_model' AND event_type = 'PROMPT_SUBMIT' LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("the daemon captured a real offline local-model turn")
+    } else {
+        dir_project('d')
+    };
     seed(data.path(), t0, 4, &project);
     seed_frames(data.path(), t0, 4);
     finalize_settled(
@@ -350,19 +374,8 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
     login.await.unwrap().expect("login completes");
 
     config.sync.enabled = true;
-    let daemon = traction_daemon::start(config).unwrap();
-    let mut anchored = 0i64;
-    for _ in 0..200 {
-        anchored = sqlx::query_scalar("SELECT count(*) FROM anchors")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
-        if anchored == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(anchored, 2, "the daemon synced its whole chain");
+    let daemon = traction_daemon::start(config.clone()).unwrap();
+    wait_for_anchor(&server, 3).await;
     daemon.shutdown().unwrap();
 
     // Submission Eligibility (ADR 0002): the Project is linked to a public
@@ -378,16 +391,120 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
     .await
     .unwrap();
 
+    let db = Connection::open(data.path().join(traction_daemon::DB_FILE)).unwrap();
+    let redacted: String = db
+        .query_row(
+            "SELECT frame_id FROM frame ORDER BY captured_at_ms LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let finalize_at = if local_model.is_some() {
+        let last: i64 = db
+            .query_row(
+                "SELECT max(timestamp_ms) FROM traction_event WHERE project_id = ?1",
+                [&project],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (u64::try_from(last).unwrap() / WINDOW + 1) * WINDOW
+    } else {
+        seed_windows(&db, t0, 4..5, &project);
+        t0 + 5 * WINDOW
+    };
+    drop(db);
+    finalize_settled(
+        data.path(),
+        finalize_at
+            + TRACTION_RULES_2.bucket_settle_ms
+            + TRACTION_RULES_2.context_fwd_ms()
+            + WINDOW,
+    )
+    .unwrap();
+    if local_model.is_some() {
+        let db = Connection::open(data.path().join(traction_daemon::DB_FILE)).unwrap();
+        let compute: i64 = db
+            .query_row(
+                "SELECT coalesce(sum(agent_compute_sec), 0) FROM work_bucket
+             WHERE project_id = ?1 AND minute_start_ms >= ?2",
+                rusqlite::params![&project, i64::try_from(t0 + 4 * WINDOW).unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(compute > 0, "the actual local-model turn contributed work");
+    }
+    let last_link = local_count(data.path(), "chain_link") - 1;
+    assert!(last_link > 3, "the daemon sealed a post-Anchor window");
+
+    config.sync.enabled = false;
+    let daemon = traction_daemon::start(config.clone()).unwrap();
+    let review = OwnerReview::open(&daemon, data.path(), &project).await;
+    let redact = review
+        .call(
+            "POST",
+            "redact",
+            Some(serde_json::json!({
+                "frame_ids": [&redacted], "confirm": true
+            })),
+        )
+        .await;
+    assert_eq!(redact.status, 200, "{}", redact.body);
+    let first = review.export().await;
+    let refused = review.submit(&first).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&refused.body).unwrap()["error"],
+        "unanchored_tail_too_large"
+    );
+
     let dir = data.path().to_path_buf();
-    let id = tokio::task::spawn_blocking(move || traction_daemon::submit_project(&dir, &project))
-        .await
-        .unwrap()
-        .expect("traction submit succeeds");
+    let cli_project = project.clone();
+    let refusal = tokio::task::spawn_blocking(move || {
+        traction_daemon::run_submit(
+            [
+                "--project".into(),
+                cli_project.into(),
+                "--data-dir".into(),
+                dir.into_os_string(),
+            ]
+            .into_iter(),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    for advice in [
+        "until it syncs",
+        "submit --review",
+        "export a fresh bundle",
+        "Redactions are saved",
+    ] {
+        assert!(refusal.contains(advice), "{refusal}");
+    }
+    daemon.shutdown().unwrap();
+
+    config.sync.enabled = true;
+    let daemon = traction_daemon::start(config).unwrap();
+    wait_for_anchor(&server, last_link).await;
+    let review = OwnerReview::open(&daemon, data.path(), &project).await;
+    let strip = review.call("GET", "frames", None).await;
+    assert_eq!(strip.status, 200, "{}", strip.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&strip.body).unwrap()["redacted_user"],
+        1
+    );
+    let fresh = review.export().await;
+    assert_ne!(first, fresh);
+    let submitted = review.submit(&fresh).await;
+    assert_eq!(submitted.status, 200, "{}", submitted.body);
+    let done: serde_json::Value = serde_json::from_str(&submitted.body).unwrap();
+    let id = done["bundle_id"].as_str().unwrap();
+    daemon.shutdown().unwrap();
     let (colour, reasons, engine, failure): (String, Vec<String>, String, Option<String>) =
         sqlx::query_as(
             "SELECT colour, reasons, engine_id, failure FROM triage_decisions WHERE bundle_id = $1",
         )
-        .bind(&id)
+        .bind(id)
         .fetch_one(&server.pool)
         .await
         .unwrap();
@@ -398,6 +515,7 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
         reasons.contains(&"offline_buffered".to_owned()),
         "{reasons:?}"
     );
+    assert!(!reasons.contains(&"impossible_offline_cloud_session".to_owned()));
     let stored = blobs
         .path()
         .join("bundles")
@@ -408,19 +526,108 @@ async fn traction_submit_sends_a_real_daemons_bundle_and_the_server_triages_it()
             .expect("a well-formed archive");
     assert_eq!(
         contents.frames.len(),
-        4,
-        "every real Frame shipped its files"
+        3,
+        "the Redacted Frame shipped no files"
     );
+    assert!(!contents.frames.contains_key(&redacted));
     let input: serde_json::Value =
         sqlx::query_scalar("SELECT input FROM triage_decisions WHERE bundle_id = $1")
-            .bind(&id)
+            .bind(id)
             .fetch_one(&server.pool)
             .await
             .unwrap();
     assert_eq!(input["verification"]["frame_count"], 4);
-    assert_eq!(input["verification"]["redacted_owner_pct"], 0.0);
+    assert_eq!(input["verification"]["redacted_owner_pct"], 25.0);
+    assert_eq!(input["flags"]["unanchored_tail_links"], 0);
     assert_eq!(
         input["frame_timing"]["local_jitter_frames"], 0,
         "tool_fail Frames"
     );
+}
+
+async fn wait_for_anchor(server: &TestServer, expected: i64) {
+    for _ in 0..200 {
+        let newest: Option<i64> = sqlx::query_scalar("SELECT max(seq) FROM anchors")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        if newest.is_some_and(|seq| seq >= expected) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the daemon did not sync through sequence {expected}");
+}
+
+struct OwnerReview {
+    origin: String,
+    cookie: String,
+}
+
+impl OwnerReview {
+    async fn open(daemon: &traction_daemon::DaemonHandle, dir: &Path, project: &str) -> Self {
+        let origin = format!("http://{}", daemon.local_addr());
+        let token = std::fs::read_to_string(dir.join(traction_daemon::TOKEN_FILE)).unwrap();
+        let reply = post_json(
+            format!("{origin}/v1/review"),
+            Some(token.trim().into()),
+            serde_json::json!({ "project_id": project }).to_string(),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        let code = body["code"].as_str().unwrap();
+        let session = http(
+            "GET",
+            format!("{origin}/submit?k={code}"),
+            None,
+            vec![],
+            None,
+        )
+        .await;
+        assert_eq!(session.status, 303);
+        let cookie = session
+            .set_cookie
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .into();
+        Self { origin, cookie }
+    }
+
+    async fn call(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Reply {
+        http(
+            method,
+            format!("{}/submit/api/{path}", self.origin),
+            None,
+            vec![
+                ("Origin", self.origin.clone()),
+                ("Cookie", self.cookie.clone()),
+            ],
+            body.map(|value| (value.to_string(), "application/json")),
+        )
+        .await
+    }
+
+    async fn export(&self) -> String {
+        let reply = self.call("POST", "export", None).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        body["export_id"].as_str().unwrap().into()
+    }
+
+    async fn submit(&self, export_id: &str) -> Reply {
+        self.call(
+            "POST",
+            "submit",
+            Some(serde_json::json!({ "export_id": export_id })),
+        )
+        .await
+    }
 }

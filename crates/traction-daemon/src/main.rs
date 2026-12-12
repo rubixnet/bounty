@@ -1,4 +1,4 @@
-//! `traction-daemon`: a thin wrapper around the daemon library.
+//! `traction` (also shipped as `traction-daemon`): the daemon and its CLI.
 //!
 //! Starts the daemon (by default on `~/.traction` and port 41937), prints
 //! `traction-daemon: listening on <addr>` to stderr, then waits for
@@ -12,6 +12,7 @@
 //! (default `$XDG_RUNTIME_DIR/traction.sock`, else `<data dir>/daemon.sock`).
 //!
 //! Subcommands:
+//! - `--version` prints the packaged version without starting the daemon.
 //! - `pause [30m|2h]`, `resume` and `pause-status` (each with the usual
 //!   `--data-dir`, `--port` and, on macOS/Linux, `--socket-path`) drive the
 //!   running daemon's Device Pause over its bus (Unix socket first, else
@@ -93,6 +94,14 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1).peekable();
     match args.peek().and_then(|arg| arg.to_str()) {
+        Some("--version") => {
+            args.next();
+            if args.next().is_some() {
+                return Err("usage: traction --version".to_owned());
+            }
+            println!("traction {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some("install") => {
             args.next();
             return install(args);
@@ -218,6 +227,14 @@ fn finish(outcome: traction_daemon::Outcome) -> Result<(), String> {
 fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let harness = match args.next().as_ref().and_then(|arg| arg.to_str()) {
         Some("autostart") => return autostart(true, args),
+        #[cfg(target_os = "linux")]
+        Some("linux-release") if args.next().is_none() => {
+            return traction_daemon::install_linux_release();
+        }
+        #[cfg(target_os = "macos")]
+        Some("macos-release") if args.next().is_none() => {
+            return traction_daemon::install_macos_release();
+        }
         Some("claude-code") => Harness::ClaudeCode,
         Some("opencode") => Harness::OpenCode,
         _ => return Err(INSTALL_USAGE.to_owned()),

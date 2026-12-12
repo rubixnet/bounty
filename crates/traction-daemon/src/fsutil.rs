@@ -41,6 +41,19 @@ pub fn write_owner_only(dir: &Path, name: &str, contents: &[u8]) -> io::Result<(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn write_executable(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    write_through_temp(
+        path,
+        contents,
+        &OpenOptions::new(),
+        Some(Permissions::from_mode(0o755)),
+        &create_new,
+    )
+}
+
 /// A fresh file at `path`, failing if it exists.
 fn create_new(options: &OpenOptions, path: &Path) -> io::Result<fs::File> {
     options.clone().write(true).create_new(true).open(path)

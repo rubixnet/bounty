@@ -20,6 +20,8 @@ mod ordered_json;
 mod profile;
 mod settings;
 mod token;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unix_release;
 #[cfg(windows)]
 mod user_env;
 mod version;

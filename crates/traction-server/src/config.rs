@@ -108,6 +108,8 @@ pub struct AnchorPolicy {
     pub max_clock_skew_ms: u64,
     /// Windows older than this are terminally rejected (`window_too_old`).
     pub max_backlog_age_days: u64,
+    /// Maximum Sealed Windows allowed after the newest matching Anchor at submission.
+    pub max_unanchored_tail_windows: usize,
     /// Largest accepted heartbeat body.
     pub max_body_bytes: usize,
     /// Per-device token bucket: burst size.
@@ -131,6 +133,7 @@ impl Default for AnchorPolicy {
             max_anchor_lag_ms: 20 * 60_000,
             max_clock_skew_ms: 2 * 60_000,
             max_backlog_age_days: 45,
+            max_unanchored_tail_windows: 5,
             max_body_bytes: 2 * 1024 * 1024,
             rate_limit_burst: 20,
             rate_limit_refill_ms: 2_000,

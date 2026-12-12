@@ -280,8 +280,12 @@ impl Review {
         let result = blocking(move || {
             let bytes = frames::read_export(&this.data_dir, &project, &request.export_id)
                 .ok_or(SubmitFailure::UnknownExport)?;
-            crate::submit::submit_archive(&this.data_dir, &project, &bytes)
-                .map_err(|_| SubmitFailure::Failed)
+            crate::submit::submit_archive(&this.data_dir, &project, &bytes).map_err(|error| {
+                match error {
+                    crate::submit::SubmitError::UnanchoredTail => SubmitFailure::UnanchoredTail,
+                    crate::submit::SubmitError::Other(_) => SubmitFailure::Failed,
+                }
+            })
         })
         .await;
         match result {
@@ -290,6 +294,10 @@ impl Review {
                 &serde_json::json!({ "bundle_id": bundle_id }),
             ),
             Err(SubmitFailure::UnknownExport) => error(StatusCode::NOT_FOUND, "unknown_export"),
+            Err(SubmitFailure::UnanchoredTail) => error(
+                StatusCode::CONFLICT,
+                traction_core::sync::codes::UNANCHORED_TAIL_TOO_LARGE,
+            ),
             Err(SubmitFailure::Failed) => {
                 log::warn("a submission from the review page failed");
                 error(StatusCode::BAD_GATEWAY, "submit_failed")
@@ -301,6 +309,7 @@ impl Review {
 
 enum SubmitFailure {
     UnknownExport,
+    UnanchoredTail,
     /// The submit flow failed; its message stays off the wire (it may name
     /// the server).
     Failed,

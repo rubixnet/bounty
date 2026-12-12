@@ -25,7 +25,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use traction_core::sync::{BundleCompleteResponse, BundleStartRequest, BundleStartResponse};
+use traction_core::sync::codes::UNANCHORED_TAIL_TOO_LARGE;
+use traction_core::sync::{
+    BundleCompleteResponse, BundleStartRequest, BundleStartResponse, ErrorBody,
+};
 
 use crate::audit::{Container, Outcome, export_bundle_bytes};
 use crate::clock::now_ms;
@@ -42,6 +45,11 @@ const REVIEW_CODE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The value-free refusal when the review URL fails the URL policy.
 const INSECURE_REVIEW_URL: &str =
     "refusing to open the review page: its URL is not loopback http:// or https://";
+const UNANCHORED_TAIL_HELP: &str = concat!(
+    "Too many Sealed Windows are waiting to sync. Reconnect and keep Traction running until ",
+    "it syncs. Run `traction-daemon submit --review --project <project_id>` for this Project, ",
+    "review the Frames, export a fresh bundle, and submit it. Your previous Redactions are saved."
+);
 
 fn read_trimmed(dir: &Path, name: &str, what: &str) -> Result<String, String> {
     std::fs::read_to_string(dir.join(name))
@@ -76,7 +84,12 @@ pub fn submit_project(data_dir: &Path, project_id: &str) -> Result<String, Strin
             .map_err(|e| format!("cannot mark the submission pending: {e}"))?;
     let (bytes, _) = export_bundle_bytes(data_dir, project_id, Container::Archive, now_ms())
         .map_err(|e| e.to_string())?;
-    server.send(project_id, &bytes)
+    server
+        .send(project_id, &bytes)
+        .map_err(|error| match error {
+            SubmitError::UnanchoredTail => UNANCHORED_TAIL_HELP.to_owned(),
+            SubmitError::Other(message) => message,
+        })
 }
 
 /// Submits an archive already exported (the `/submit` page's **Submit**,
@@ -85,12 +98,23 @@ pub(crate) fn submit_archive(
     data_dir: &Path,
     project_id: &str,
     bytes: &[u8],
-) -> Result<String, String> {
+) -> Result<String, SubmitError> {
     let server = Server::load(data_dir)?;
     let _pending =
         crate::capture::retention::PendingSubmission::begin(data_dir, project_id, now_ms())
             .map_err(|e| format!("cannot mark the submission pending: {e}"))?;
     server.send(project_id, bytes)
+}
+
+pub(crate) enum SubmitError {
+    UnanchoredTail,
+    Other(String),
+}
+
+impl From<String> for SubmitError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
 }
 
 /// The paired server (`login` wrote both files).
@@ -110,7 +134,7 @@ impl Server {
     }
 
     /// Steps 2-4 of the module docs.
-    fn send(&self, project_id: &str, bytes: &[u8]) -> Result<String, String> {
+    fn send(&self, project_id: &str, bytes: &[u8]) -> Result<String, SubmitError> {
         let (base, token) = (self.base.as_str(), self.token.as_str());
 
         let request = serde_json::to_vec(&BundleStartRequest {
@@ -125,14 +149,14 @@ impl Server {
             SUBMIT_TIMEOUT,
         )?;
         if started.status != 200 {
-            return Err(refusal_message(started.status, &started.body));
+            return Err(refusal_message(started.status, &started.body).into());
         }
         let started: BundleStartResponse = serde_json::from_slice(&started.body)
             .map_err(|_| "the server's answer was not understood".to_owned())?;
 
         let status = put_bytes(&started.put_url, bytes)?;
         if status != 200 {
-            return Err(format!("the upload was refused ({status})"));
+            return Err(format!("the upload was refused ({status})").into());
         }
 
         let done = post_json(
@@ -142,16 +166,25 @@ impl Server {
             SUBMIT_TIMEOUT,
         )?;
         if done.status != 200 {
-            return Err(format!(
-                "the server could not complete the submission ({}){}",
-                done.status,
-                error_code(&done.body)
-            ));
+            return Err(completion_refusal(done.status, &done.body));
         }
         let done: BundleCompleteResponse = serde_json::from_slice(&done.body)
             .map_err(|_| "the server's answer was not understood".to_owned())?;
         Ok(done.bundle_id)
     }
+}
+
+fn completion_refusal(status: u16, body: &[u8]) -> SubmitError {
+    if status == 409
+        && serde_json::from_slice::<ErrorBody>(body)
+            .is_ok_and(|body| body.error == UNANCHORED_TAIL_TOO_LARGE)
+    {
+        return SubmitError::UnanchoredTail;
+    }
+    SubmitError::Other(format!(
+        "the server could not complete the submission ({status}){}",
+        error_code(body)
+    ))
 }
 
 /// What `POST /v1/bundles` refusing means for the user. The two Submission
@@ -388,5 +421,32 @@ mod tests {
     fn an_error_body_surfaces_only_its_code() {
         assert_eq!(error_code(br#"{"error":"bad_length"}"#), ": bad_length");
         assert_eq!(error_code(b"<html>"), "");
+    }
+
+    #[test]
+    fn an_over_limit_completion_has_sync_and_fresh_export_guidance() {
+        let body = br#"{"error":"unanchored_tail_too_large"}"#;
+        assert!(matches!(
+            completion_refusal(409, body),
+            SubmitError::UnanchoredTail
+        ));
+        assert!(matches!(
+            completion_refusal(500, body),
+            SubmitError::Other(_)
+        ));
+        assert!(matches!(
+            completion_refusal(409, br#"{"error":"not_uploaded"}"#),
+            SubmitError::Other(_)
+        ));
+        for action in [
+            "until it syncs",
+            "submit --review",
+            "review the Frames",
+            "export a fresh bundle",
+            "submit it",
+            "Redactions are saved",
+        ] {
+            assert!(UNANCHORED_TAIL_HELP.contains(action));
+        }
     }
 }

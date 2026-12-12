@@ -1,13 +1,5 @@
 name: Release
 
-# Builds the daemon and server for Linux and signs a build statement
-# ({version, git_commit, target_triple}) with the CI Ed25519 key, so the
-# daemon sends it at pairing and the server tags the device `ci_signed`
-# (spec S3b, Q18). The tag is soft: a statement can be copied into a fork.
-# The seed is the repository secret TRACTION_CI_SIGNING_SEED (64 hex digits);
-# its public key goes into `[provenance] ci_public_keys` (docs/deploy.md).
-# Provisioning that secret is a human step.
-
 on:
   push:
     tags: ["v*"]
@@ -21,38 +13,193 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Package and verify (${{ matrix.target }})
     strategy:
+      fail-fast: false
+      max-parallel: 1
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
-          - os: windows-latest
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-2022
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Install pinned toolchain
         run: rustup toolchain install
-      - name: Sign the build statement
-        shell: bash
+      - name: Install Linux Tray Helper dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+      - name: Test archive verification and signing decisions
+        run: python -m unittest discover -s scripts -p test_release.py
+      - name: Build, sign when configured, and exercise the unpacked release
         env:
           TRACTION_CI_SIGNING_SEED: ${{ secrets.TRACTION_CI_SIGNING_SEED }}
+          TRACTION_MACOS_CERT_P12_BASE64: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_P12_BASE64 || '' }}
+          TRACTION_MACOS_CERT_PASSWORD: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_PASSWORD || '' }}
+          TRACTION_MACOS_NOTARY_KEY_P8_BASE64: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_P8_BASE64 || '' }}
+          TRACTION_MACOS_NOTARY_KEY_ID: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_ID || '' }}
+          TRACTION_MACOS_NOTARY_ISSUER_ID: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_ISSUER_ID || '' }}
+          TRACTION_WINDOWS_TENANT_ID: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_TENANT_ID || '' }}
+          TRACTION_WINDOWS_CLIENT_ID: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_ID || '' }}
+          TRACTION_WINDOWS_CLIENT_SECRET: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_SECRET || '' }}
+          TRACTION_WINDOWS_SIGNING_ENDPOINT: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ENDPOINT || '' }}
+          TRACTION_WINDOWS_SIGNING_ACCOUNT: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ACCOUNT || '' }}
+          TRACTION_WINDOWS_CERTIFICATE_PROFILE: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CERTIFICATE_PROFILE || '' }}
         run: |
-          cargo build --release -p traction-core --bin traction-sign-build
-          VERSION=$(cargo pkgid -p traction-daemon | sed 's/.*[#@]//')
-          STATEMENT=$(target/release/traction-sign-build "$VERSION" "$GITHUB_SHA" "${{ matrix.target }}")
-          echo "TRACTION_BUILD_STATEMENT=$STATEMENT" >> "$GITHUB_ENV"
-      - name: Build the daemon and server
-        shell: bash
-        run: cargo build --release -p traction-daemon -p traction-server
+          python scripts/release.py build "${{ matrix.target }}" "${{ runner.temp }}/target-release"
       - uses: actions/upload-artifact@v4
         with:
-          name: traction-${{ matrix.target }}
-          path: |
-            target/release/traction-daemon*
-            target/release/traction-server*
-            !target/release/*.d
-            !target/release/*.pdb
+          name: release-target-${{ matrix.target }}
+          path: ${{ runner.temp }}/target-release/
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble:
+    name: Verify the full release
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-target-*
+          path: ${{ runner.temp }}/release-inputs
+      - name: Bind the verified archive hashes to this revision
+        run: |
+          python scripts/release.py assemble "$RUNNER_TEMP/release-inputs" "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS
+          {
+            echo '### Verified release and native smoke results'
+            echo '```json'
+            cat release.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: traction-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-install:
+    name: Verify the Linux shell installer
+    needs: [assemble, macos-install]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: traction-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Install Linux smoke dependencies
+        run: sudo apt-get update && sudo apt-get install -y dbus-user-session xvfb libgtk-3-0 libayatana-appindicator3-1
+      - name: Time and verify the Linux one-liner as a fresh user
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          user=traction-release-test
+          sudo useradd --create-home --shell /bin/bash "$user"
+          trap 'sudo loginctl disable-linger "$user"; sudo loginctl terminate-user "$user"' EXIT
+          sudo loginctl enable-linger "$user"
+          runtime=/run/user/$(id -u "$user")
+          cp -r "$RUNNER_TEMP/release" "$scratch/"
+          cp scripts/test_linux_install.py "$scratch/"
+          sudo chown -R "$user" "$scratch"
+          for attempt in $(seq 1 50); do
+            if [ -S "$runtime/bus" ]; then break; fi
+            sleep 0.2
+          done
+          sudo -H -u "$user" env XDG_RUNTIME_DIR="$runtime" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+            "$(command -v python)" "$scratch/test_linux_install.py" \
+            "$scratch/release" "$scratch/linux-install.json"
+          sudo cat "$scratch/linux-install.json" > "$RUNNER_TEMP/linux-install.json"
+          {
+            echo '### Linux cold-install evidence'
+            echo '```json'
+            cat "$RUNNER_TEMP/linux-install.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-install-${{ github.sha }}
+          path: ${{ runner.temp }}/linux-install.json
+          if-no-files-found: error
+
+  macos-install:
+    name: Verify the macOS shell installer (${{ matrix.target }})
+    needs: assemble
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: traction-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Time and verify the macOS shell install and rerun
+        timeout-minutes: 5
+        run: |
+          python scripts/test_macos_install.py "$RUNNER_TEMP/release" "$RUNNER_TEMP/macos-install.json"
+          {
+            echo '### macOS cold-install evidence'
+            echo '```json'
+            cat "$RUNNER_TEMP/macos-install.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-install-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/macos-install.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified tag assets
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [assemble, linux-install, macos-install]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: traction-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Publish the verified archives and manifests
+        working-directory: ${{ runner.temp }}/release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" \
+            --notes "See release.json for the source revision, signing status and native smoke results. Verify the archives against SHA256SUMS before unpacking." \
+            SHA256SUMS release.json install-linux.sh install-macos.sh *.tar.gz *.zip

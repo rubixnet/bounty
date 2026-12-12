@@ -22,8 +22,9 @@ use traction_core::sync::{
 };
 use traction_core::{
     ActivityRollup, AuditBundle, BundleChain, BundleInput, ChainLink, DeviceSigningKey, FrameEntry,
-    FrameRecord, FrameTrigger, LinkPayload, ProjectWindowRows, RedactionReason, VAULT_RETENTION_MS,
-    WorkBucket, build_bundle, first_slot_after, frame_hash_hex, frame_id, next_slot, write_archive,
+    FrameRecord, FrameTrigger, LinkPayload, ProjectWindowRows, RedactionReason, Supersedes,
+    VAULT_RETENTION_MS, WorkBucket, build_bundle, first_slot_after, frame_hash_hex, frame_id,
+    next_slot, write_archive,
 };
 use traction_server::config::Config;
 use traction_server::decision::{
@@ -48,6 +49,14 @@ struct Rig {
 }
 
 async fn rig_with(url: &str, engine: Option<Arc<dyn DecisionEngine>>) -> Rig {
+    rig_configured(url, engine, |_| {}).await
+}
+
+async fn rig_configured(
+    url: &str,
+    engine: Option<Arc<dyn DecisionEngine>>,
+    configure: impl FnOnce(&mut Config),
+) -> Rig {
     let now = Arc::new(AtomicU64::new(T0));
     let blobs = tempfile::tempdir().unwrap();
     let mut config = config_trusting_ci();
@@ -61,6 +70,7 @@ async fn rig_with(url: &str, engine: Option<Arc<dyn DecisionEngine>>) -> Rig {
     config.github.api_base_url = fake.base.clone();
     config.github.app_id = gh::APP_ID.into();
     config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
+    configure(&mut config);
     let server = start_with_engine(url, config, Some(user_clock(Arc::clone(&now))), engine).await;
     Rig {
         server,
@@ -95,11 +105,26 @@ fn seal_chain_framed(
     buckets_of: impl Fn(u64) -> Vec<WorkBucket>,
     frames: &[FrameRecord],
 ) -> Chain {
+    seal_windows(
+        key,
+        (0..n).map(|i| T0 + i * WINDOW),
+        buckets_of,
+        frames,
+        None,
+    )
+}
+
+fn seal_windows(
+    key: DeviceSigningKey,
+    starts: impl IntoIterator<Item = u64>,
+    buckets_of: impl Fn(u64) -> Vec<WorkBucket>,
+    frames: &[FrameRecord],
+    mut supersedes: Option<Supersedes>,
+) -> Chain {
     let mut links: Vec<ChainLink> = Vec::new();
     let mut all_buckets = Vec::new();
     let mut rollups = Vec::new();
-    for i in 0..n {
-        let start = T0 + i * WINDOW;
+    for start in starts {
         let buckets = buckets_of(start);
         let rollup = rollup(start);
         let mut by_project = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -113,7 +138,8 @@ fn seal_chain_framed(
             .into_iter()
             .map(|(id, buckets)| ProjectWindowRows::new(id, buckets, vec![]).unwrap())
             .collect();
-        let payload = LinkPayload::new(start, RULESET, Some(&rollup), &rows, None).unwrap();
+        let payload =
+            LinkPayload::new(start, RULESET, Some(&rollup), &rows, supersedes.take()).unwrap();
         let in_window: Vec<FrameRecord> = frames
             .iter()
             .filter(|f| f.captured_at_ms / WINDOW * WINDOW == start)
@@ -187,7 +213,7 @@ impl Rig {
         clock_offset_ms: i64,
     ) {
         for i in which {
-            let received = T0 + (i as u64 + 1) * WINDOW + lag_ms;
+            let received = chain.links[i].header.window_start_ms + WINDOW + lag_ms;
             self.now.store(received, Ordering::SeqCst);
             let sent = u64::try_from(i64::try_from(received).unwrap() + clock_offset_ms).unwrap();
             let reply = send_heartbeat(
@@ -433,11 +459,10 @@ async fn a_cut_tail_is_red_because_an_anchor_is_missing_from_the_bundle() {
     let Some(url) = database_url() else { return };
     let rig = rig(&url).await;
     let (key, token, _) = rig.paired(1).await;
-    let chain = seal_chain(key, 4, honest_buckets);
-    rig.anchor(&token, &chain, 0..4, 30_000, 0).await;
-    // A valid, honestly signed chain, cut after window 2: verify_bundle
-    // accepts it, the stored Anchors for seq 2 and 3 do not appear in it.
-    let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
+    let chain = seal_chain(key, 8, honest_buckets);
+    rig.anchor(&token, &chain, [0, 7], 30_000, 0).await;
+    // Six windows follow the first Anchor, but the newest Anchor is missing.
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 7, None)).await;
     let d = decision(&rig, &id).await;
     assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("anchor_missing"));
@@ -449,22 +474,20 @@ async fn rows_that_differ_from_the_live_sync_are_red() {
     let Some(url) = database_url() else { return };
     let rig = rig(&url).await;
     let (key, token, _) = rig.paired(1).await;
-    let chain = seal_chain(key, 4, honest_buckets);
-    // The live heartbeats claim more human time than the sealed chain says.
-    for i in 0..4 {
-        let mut inflated = chain.buckets[i].clone();
-        inflated[0].human_active_sec = 58;
-        let received = T0 + (i as u64 + 1) * WINDOW + 30_000;
-        rig.now.store(received, Ordering::SeqCst);
-        let reply = send_heartbeat(
-            &rig.server,
-            &token,
-            &heartbeat_for(&chain, i, inflated, SyncMode::Realtime, received),
-        )
-        .await;
-        assert_eq!(reply.status, 200, "{}", reply.body);
-    }
-    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
+    let chain = seal_chain(key, 7, honest_buckets);
+    // The live heartbeat claims more human time than the first sealed window.
+    let mut inflated = chain.buckets[0].clone();
+    inflated[0].human_active_sec = 58;
+    let received = T0 + WINDOW + 30_000;
+    rig.now.store(received, Ordering::SeqCst);
+    let reply = send_heartbeat(
+        &rig.server,
+        &token,
+        &heartbeat_for(&chain, 0, inflated, SyncMode::Realtime, received),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 7, None)).await;
     let d = decision(&rig, &id).await;
     assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("rows_mismatch"));
@@ -475,15 +498,15 @@ async fn a_rewritten_chain_with_the_same_key_fails_against_the_stored_anchors() 
     let Some(url) = database_url() else { return };
     let rig = rig(&url).await;
     let (key, token, _) = rig.paired(1).await;
-    let honest = seal_chain(key, 4, honest_buckets);
-    rig.anchor(&token, &honest, 0..4, 30_000, 0).await;
+    let honest = seal_chain(key, 7, honest_buckets);
+    rig.anchor(&token, &honest, 0..1, 30_000, 0).await;
     // The device owner re-seals a whole chain with inflated rows: internally
     // consistent and validly signed, so verify_bundle passes, but the
     // entry_hashes the server anchored live are gone.
-    let rewritten = seal_chain(device_key(1), 4, |start| {
+    let rewritten = seal_chain(device_key(1), 7, |start| {
         vec![bucket(start, 60), bucket(start + 60_000, 60)]
     });
-    let id = submit(&rig, &token, &bundle_bytes(&rewritten, 4, None)).await;
+    let id = submit(&rig, &token, &bundle_bytes(&rewritten, 7, None)).await;
     let d = decision(&rig, &id).await;
     assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("anchor_mismatch"));
@@ -503,6 +526,21 @@ async fn a_changed_frame_digest_is_red() {
     assert_eq!(d.colour, "red");
     assert_eq!(d.engine_id, "deterministic");
     assert!(d.failure.is_some(), "a verification failure code is stored");
+}
+
+#[tokio::test]
+async fn an_altered_signed_row_takes_precedence_over_an_over_limit_tail() {
+    let Some(url) = database_url() else { return };
+    let rig = rig(&url).await;
+    let (key, token, _) = rig.paired(1).await;
+    let chain = seal_chain(key, 7, honest_buckets);
+    rig.anchor(&token, &chain, 0..1, 30_000, 0).await;
+    let mut altered = chain.buckets.concat();
+    altered.last_mut().unwrap().human_active_sec += 1;
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 7, Some(altered))).await;
+    let d = decision(&rig, &id).await;
+    assert_eq!(d.colour, "red");
+    assert_eq!(d.failure.as_deref(), Some("payload_hash_mismatch"));
 }
 
 #[tokio::test]
@@ -594,25 +632,160 @@ async fn a_device_with_no_anchors_cannot_be_checked_and_is_red() {
     let Some(url) = database_url() else { return };
     let rig = rig(&url).await;
     let (key, token, _) = rig.paired(1).await;
-    let chain = seal_chain(key, 2, honest_buckets);
-    let id = submit(&rig, &token, &bundle_bytes(&chain, 2, None)).await;
+    let chain = seal_chain(key, 7, honest_buckets);
+    let id = submit(&rig, &token, &bundle_bytes(&chain, 7, None)).await;
     let d = decision(&rig, &id).await;
     assert_eq!(d.colour, "red");
     assert_eq!(d.failure.as_deref(), Some("no_anchors"));
 }
 
 #[tokio::test]
-async fn windows_sealed_after_the_newest_anchor_are_yellow_not_tampering() {
+async fn default_tail_limit_counts_zero_one_five_and_six_windows() {
     let Some(url) = database_url() else { return };
     let rig = rig(&url).await;
     let (key, token, _) = rig.paired(1).await;
-    let chain = seal_chain(key, 4, honest_buckets);
-    // Only the first 3 windows reached the server before the export.
-    rig.anchor(&token, &chain, 0..3, 30_000, 0).await;
-    let id = submit(&rig, &token, &bundle_bytes(&chain, 4, None)).await;
-    let d = decision(&rig, &id).await;
-    assert_eq!(d.colour, "yellow", "{:?} {:?}", d.reasons, d.failure);
-    assert_eq!(d.reasons, ["unanchored_tail"]);
+    let chain = seal_chain(key, 7, honest_buckets);
+    rig.anchor(&token, &chain, 0..1, 30_000, 0).await;
+    for tail in [0, 1, 5] {
+        let id = submit(&rig, &token, &bundle_bytes(&chain, tail + 1, None)).await;
+        let d = decision(&rig, &id).await;
+        assert_eq!(d.failure, None);
+        assert_eq!(d.input["flags"]["unanchored_tail_links"], tail);
+        let pins = audit(&rig, &id).await.pins;
+        let tail_pin = pins
+            .iter()
+            .find(|pin| pin["reason_code"] == "unanchored_tail");
+        if tail == 0 {
+            assert_eq!(d.colour, "green");
+            assert!(d.reasons.is_empty());
+            assert!(tail_pin.is_none());
+        } else {
+            assert_eq!(d.colour, "yellow");
+            assert_eq!(d.reasons, ["unanchored_tail"]);
+            let pin = tail_pin.expect("the reviewer sees the tail finding");
+            assert_eq!(pin["severity"], "yellow");
+            assert_eq!(pin["magnitude"], tail);
+        }
+    }
+
+    let id = upload(&rig, &token, &bundle_bytes(&chain, 7, None)).await;
+    assert_tail_refused(&rig, &token, &id).await;
+
+    anchor_offline(&rig, &token, &chain, 1..7).await;
+    let fresh = submit(&rig, &token, &bundle_bytes(&chain, 7, None)).await;
+    let d = decision(&rig, &fresh).await;
+    assert_eq!(d.failure, None);
+    assert_eq!(d.input["flags"]["unanchored_tail_links"], 0);
+    assert_eq!(bundle_status(&rig, &id).await, "pending");
+}
+
+async fn assert_tail_refused(rig: &Rig, token: &str, id: &str) {
+    for _ in 0..2 {
+        let reply = complete(rig, token, id).await;
+        assert_eq!(reply.status, 409, "{}", reply.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply.body).unwrap(),
+            serde_json::json!({"error": "unanchored_tail_too_large"})
+        );
+    }
+    let stored: (String, bool, bool, bool) = sqlx::query_as(
+        "SELECT status, completed_at_ms IS NULL AND accepted_blob_sha256 IS NULL
+                        AND repo_identity IS NULL,
+                EXISTS(SELECT 1 FROM triage_decisions WHERE bundle_id = $1),
+                EXISTS(SELECT 1 FROM submission_audits WHERE bundle_id = $1)
+         FROM bundles WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&rig.server.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, ("pending".into(), true, false, false));
+}
+
+#[tokio::test]
+async fn a_configured_cap_counts_sparse_windows_across_projects_and_successor_chains() {
+    let Some(url) = database_url() else { return };
+    let rig = rig_configured(&url, None, |config| {
+        config.anchor_policy.max_unanchored_tail_windows =
+            Config::parse("[anchor_policy]\nmax_unanchored_tail_windows = 2")
+                .unwrap()
+                .anchor_policy
+                .max_unanchored_tail_windows;
+    })
+    .await;
+    let (key, token, device_id) = rig.paired(1).await;
+    let first = seal_windows(key, [T0, T0 + 4 * WINDOW], honest_buckets, &[], None);
+    rig.anchor(&token, &first, 0..1, 30_000, 0).await;
+    let next_key = device_key(2);
+    let (token, same_device) = pair_with_build(
+        &rig.server,
+        &next_key,
+        Some(first.key.key_id().as_str().into()),
+        Some(build_statement(&ci_key())),
+    )
+    .await;
+    assert_eq!(same_device, device_id);
+    let tip = first.links.last().unwrap();
+    let second = seal_windows(
+        next_key,
+        [T0 + 8 * WINDOW, T0 + 12 * WINDOW],
+        |start| {
+            let other = WorkBucket {
+                project_id: format!("dir:{}", "c".repeat(64)),
+                ..bucket(start, 30)
+            };
+            if start == T0 + 12 * WINDOW {
+                return vec![other];
+            }
+            vec![bucket(start, 30), other]
+        },
+        &[],
+        Some(Supersedes {
+            key_id: tip.header.key_id.clone(),
+            seq: tip.header.seq,
+            entry_hash: tip.entry_hash.clone(),
+        }),
+    );
+    let archive = |upto: usize| {
+        let bundle = build_bundle(
+            &second.key,
+            BundleInput {
+                project_id: PROJECT.into(),
+                chains: vec![
+                    BundleChain {
+                        public_key: first.key.verifying_key().to_hex(),
+                        links: first.links.clone(),
+                    },
+                    BundleChain {
+                        public_key: second.key.verifying_key().to_hex(),
+                        links: second.links[..upto].to_vec(),
+                    },
+                ],
+                work_buckets: first
+                    .buckets
+                    .iter()
+                    .flatten()
+                    .chain(second.buckets[..upto].iter().flatten())
+                    .filter(|bucket| bucket.project_id == PROJECT)
+                    .cloned()
+                    .collect(),
+                commits: vec![],
+                rollups: [&first.rollups[..], &second.rollups[..upto]].concat(),
+                frames: vec![],
+                exported_at_ms: T0 + 13 * WINDOW,
+            },
+        )
+        .unwrap();
+        write_archive(&bundle.to_canonical_bytes(), &[])
+    };
+
+    let allowed = submit(&rig, &token, &archive(1)).await;
+    let d = decision(&rig, &allowed).await;
+    assert_eq!(d.failure, None);
+    assert_eq!(d.input["flags"]["unanchored_tail_links"], 2);
+    assert!(d.reasons.contains(&"unanchored_tail".to_owned()));
+    let refused = upload(&rig, &token, &archive(2)).await;
+    assert_tail_refused(&rig, &token, &refused).await;
 }
 
 #[tokio::test]
@@ -1184,11 +1357,8 @@ async fn verified_frames_reach_jev_with_the_danger_zone_header_and_none_on_red()
     jev.enabled = true;
     jev.base_url = fake.base.clone();
     jev.max_frames = 3;
-    jev.spend_ledger_file = ledger
-        .path()
-        .join("spend.json")
-        .to_string_lossy()
-        .into_owned();
+    let spend_path = ledger.path().join("spend.json");
+    jev.spend_ledger_file = spend_path.to_string_lossy().into_owned();
     let engine = traction_server::jev::JevEngine::new(
         jev,
         traction_server::config::Heuristic::default(),
@@ -1225,6 +1395,15 @@ async fn verified_frames_reach_jev_with_the_danger_zone_header_and_none_on_red()
         before,
         "nothing sent for a failed bundle"
     );
+
+    let (key, token, _) = rig.paired(2).await;
+    let chain = seal_chain(key, 7, honest_buckets);
+    rig.anchor(&token, &chain, 0..1, 30_000, 0).await;
+    let id = upload(&rig, &token, &bundle_bytes(&chain, 7, None)).await;
+    let spent = std::fs::read(&spend_path).unwrap();
+    assert_tail_refused(&rig, &token, &id).await;
+    assert_eq!(fake.seen().len(), before);
+    assert_eq!(std::fs::read(spend_path).unwrap(), spent);
 }
 
 // ---- Submission Eligibility at complete and after (ADR 0002, 5a-1) ---------

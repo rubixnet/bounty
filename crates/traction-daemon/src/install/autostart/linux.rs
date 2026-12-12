@@ -109,7 +109,7 @@ pub fn install(
     if cfg.load {
         // Idempotent: enabling an enabled unit and starting a running one
         // are no-ops.
-        if let Err(why) = run_tool("systemctl", &["--user", "enable", "--now", UNIT_NAME]) {
+        if let Err(why) = enable(true) {
             report.warnings.push(format!(
                 "{why}; the unit is on disk, run `systemctl --user enable --now {UNIT_NAME}` \
                  from your session"
@@ -117,6 +117,15 @@ pub fn install(
         }
     }
     Ok(())
+}
+
+pub(crate) fn enable(start: bool) -> Result<(), String> {
+    let mut args = vec!["--user", "enable"];
+    if start {
+        args.push("--now");
+    }
+    args.push(UNIT_NAME);
+    run_tool("systemctl", &args)
 }
 
 pub fn uninstall(cfg: &AutostartInstall, report: &mut AutostartReport) -> Result<(), InstallError> {

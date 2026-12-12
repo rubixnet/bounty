@@ -33,33 +33,35 @@ pub fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn plist(label: &str, program: &Path, rest: &str) -> String {
+fn plist(label: &str, program: &Path, rest: &str, environment: &str) -> String {
     format!(
         "{HEAD}\t<key>Label</key>\n\t<string>{label}</string>\n\
 \t<key>{MARKER}</key>\n\t<true/>\n\
 \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t</array>\n\
-\t<key>RunAtLoad</key>\n\t<true/>\n{rest}</dict>\n</plist>\n",
+\t<key>RunAtLoad</key>\n\t<true/>\n{rest}{environment}</dict>\n</plist>\n",
         xml_escape(&program.to_string_lossy())
     )
 }
 
 /// The daemon's agent: start at login, restart on crash only.
-pub fn daemon_plist(program: &Path) -> String {
+fn daemon_plist(program: &Path, environment: &str) -> String {
     plist(
         DAEMON_LABEL,
         program,
         "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\
 \t<key>ProcessType</key>\n\t<string>Background</string>\n",
+        environment,
     )
 }
 
 /// The tray's agent: start at login, GUI session only.
-pub fn tray_plist(program: &Path) -> String {
+fn tray_plist(program: &Path, environment: &str) -> String {
     plist(
         TRAY_LABEL,
         program,
         "\t<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>\n\
 \t<key>ProcessType</key>\n\t<string>Interactive</string>\n",
+        environment,
     )
 }
 
@@ -79,6 +81,64 @@ pub fn install(
     plan: &Plan,
     report: &mut AutostartReport,
 ) -> Result<(), InstallError> {
+    install_with_env(cfg, plan, report, "")
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn install_release_agents(
+    cfg: &AutostartInstall,
+    plan: &Plan,
+    report: &mut AutostartReport,
+    config: &crate::config::DaemonConfig,
+) -> Result<(), InstallError> {
+    use std::fmt::Write;
+
+    // launchd does not inherit the shell's environment. Pass only the
+    // settings that locate the data folder, Harness logs, and local socket.
+    let mut environment = String::from("\t<key>EnvironmentVariables</key>\n\t<dict>\n");
+    let home = config.home_dir.as_deref();
+    let opencode_db = config
+        .opencode_db
+        .as_deref()
+        .or(Some(Path::new(":memory:")));
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let values = [
+        ("HOME", home),
+        ("CLAUDE_CONFIG_DIR", config.claude_config_dir.as_deref()),
+        ("CODEX_HOME", config.codex_home.as_deref()),
+        ("OPENCODE_DB", opencode_db),
+        ("XDG_RUNTIME_DIR", runtime_dir.as_deref().map(Path::new)),
+    ];
+    for (key, path) in values {
+        if let Some(path) = path {
+            let value = path
+                .to_str()
+                .filter(|value| !value.chars().any(char::is_control))
+                .ok_or_else(|| InstallError::Write {
+                    path: path.to_path_buf(),
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid LaunchAgent environment path",
+                    ),
+                })?;
+            writeln!(
+                environment,
+                "\t\t<key>{key}</key>\n\t\t<string>{}</string>",
+                xml_escape(value)
+            )
+            .expect("writing to a string");
+        }
+    }
+    environment.push_str("\t</dict>\n");
+    install_with_env(cfg, plan, report, &environment)
+}
+
+fn install_with_env(
+    cfg: &AutostartInstall,
+    plan: &Plan,
+    report: &mut AutostartReport,
+    environment: &str,
+) -> Result<(), InstallError> {
     let dir = &cfg.launch_agents_dir;
     let daemon_path = dir.join(format!("{DAEMON_LABEL}.plist"));
     let tray_path = dir.join(format!("{TRAY_LABEL}.plist"));
@@ -88,9 +148,9 @@ pub fn install(
     }
     refuse_foreign(&entries)?;
 
-    let mut agents = vec![(daemon_path.clone(), daemon_plist(&plan.daemon))];
+    let mut agents = vec![(daemon_path, daemon_plist(&plan.daemon, environment))];
     if let Some(tray) = &plan.tray {
-        agents.push((tray_path.clone(), tray_plist(tray)));
+        agents.push((tray_path, tray_plist(tray, environment)));
     }
     for (path, content) in agents {
         let changed = write_if_changed(&path, &content).map_err(|error| InstallError::Write {
@@ -115,6 +175,42 @@ pub fn install(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn gui_domain() -> Option<String> {
+    let domain = domain().ok()?;
+    run_tool("/bin/launchctl", &["print", &domain]).ok()?;
+    Some(domain)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start_agent(domain: &str, label: &str, plist: &Path) -> Result<(), String> {
+    const LAUNCHCTL: &str = "/bin/launchctl";
+    let service = format!("{domain}/{label}");
+    let output = std::process::Command::new(LAUNCHCTL)
+        .args(["print", &service])
+        .output()
+        .map_err(|error| format!("could not inspect LaunchAgent {label}: {error}"))?;
+    if !output.status.success() {
+        let path = plist.to_str().ok_or("LaunchAgent path is not UTF-8")?;
+        return run_tool(LAUNCHCTL, &["bootstrap", domain, path]);
+    }
+    // A label may belong to an agent loaded from somewhere else. Require
+    // the registered plist path before asking launchd to start it.
+    let description = String::from_utf8_lossy(&output.stdout);
+    let registered = description
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("path = "));
+    if !registered.is_some_and(|path| {
+        crate::paths::canonicalize(Path::new(path))
+            .is_some_and(|path| Some(path) == crate::paths::canonicalize(plist))
+    }) {
+        return Err(format!(
+            "LaunchAgent {label} is loaded from a different plist"
+        ));
+    }
+    run_tool(LAUNCHCTL, &["kickstart", &service])
 }
 
 fn reload(plist: &Path) -> Result<(), String> {
@@ -149,7 +245,7 @@ mod tests {
 
     #[test]
     fn program_paths_are_xml_escaped() {
-        let text = daemon_plist(Path::new("/Apps/A&B <x>/traction-daemon"));
+        let text = daemon_plist(Path::new("/Apps/A&B <x>/traction-daemon"), "");
         assert!(text.contains("<string>/Apps/A&amp;B &lt;x&gt;/traction-daemon</string>"));
     }
 }

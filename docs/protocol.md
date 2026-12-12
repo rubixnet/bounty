@@ -600,7 +600,7 @@ Vectors, cross-checked against Python `hmac`/`hashlib`: `crates/traction-core/te
   - `GET /submit/api/frames/<frame_id>`: that Frame's WebP, decrypted and verified against its record for this request only (`image/webp`, `no-store`), or `404 no_pixels`. The daemon caches no decrypted Frame.
   - `POST /submit/api/redact` `{"frame_ids": [...], "confirm": true}`: the user Redaction above, applied on the single writer and answered only once committed (`200 {"redacted": n}`). If that commit fails or takes over 30 s the answer is `503 redaction_pending`: the Redaction stays queued and still lands (asking again is harmless). Without `confirm: true` it is `400 confirmation_required`; an id that names no Frame redacts nothing (`422 unknown_frame`); at most 4096 ids.
   - `POST /submit/api/export`: writes `<data-dir>/exports/<export_id>.traction-bundle`, where `export_id` is `<project_id>-<exported_at_ms>` with every non-alphanumeric character turned into `-` (a valid file name on every OS), and answers the figures plus `export_id`. The page shows the full path.
-  - `POST /submit/api/submit` `{"export_id": "..."}`: runs the `submit` flow (section 5) on that archive, which must be one of this session's Project's exports (`404 unknown_export` otherwise); `200 {"bundle_id"}` or `502 submit_failed`.
+  - `POST /submit/api/submit` `{"export_id": "..."}`: runs the `submit` flow (section 5) on that archive, which must be one of this session's Project's exports (`404 unknown_export` otherwise). Returns `200 {"bundle_id"}`, `409 unanchored_tail_too_large`, or `502 submit_failed`.
 
 ## 5. Audit Bundle and `.traction-bundle` Archive (Step 3a export / Step 3c archive / Step 4)
 
@@ -657,6 +657,12 @@ A path ending in `.json` gets the bare JSON instead (`.traction-bundle.json`: th
 | `github_unavailable` | 502 at start, 503 with `Retry-After` at `complete` | GitHub could not answer (or a `github_rate_limited` / `github_not_configured` variant). The check fails closed: never a silent pass. At `complete` the bundle stays `pending`. |
 
 `POST /v1/bundles/{id}/complete` always re-asks GitHub (the stored check is not trusted there) and refuses `repo_not_public` when the repo has since gone private. A later `sync` that finds the repo private after a submission was accepted stamps `bundles.repo_visibility_changed_at_ms` and sets `flags.repo_visibility_changed = true` on the submission's audit row: a reviewer flag only. Nothing is revoked, the Triage colour and pins are unchanged, and the owner never sees it. The daemon `submit` command prints the codes as readable messages.
+
+### Post-Anchor submission allowance (Step 6)
+
+After deterministic verification passes, `POST /v1/bundles/{id}/complete` counts signed 120-second Sealed Windows after the device's newest matching Anchor. Each window counts once across all Projects and Successor Chains. Idle gaps consume no allowance. Set the maximum with `[anchor_policy] max_unanchored_tail_windows` (default 5, with 0 requiring a fully anchored bundle).
+
+A nonempty tail within the limit contributes Yellow `unanchored_tail` and a reviewer pin. A larger tail returns HTTP 409 `unanchored_tail_too_large` and leaves the upload pending without Triage, a submission audit or a Jev charge. Existing verification failures still take precedence. To recover, reconnect and leave the daemon running to sync its backlog. Open Review & Redact, review the Frames, export a fresh bundle, then submit. Committed Redactions carry over to the fresh export.
 
 ### Audit report and Anomaly Pins (Step 5a)
 

@@ -31,6 +31,15 @@
     if (value && value.error === "redaction_pending") {
       throw new Error("The Redaction is queued and will still be applied. Reload in a moment.");
     }
+    if (response.status === 409 && value && value.error === "unanchored_tail_too_large") {
+      exportId = null;
+      renderStats();
+      throw new Error(
+        "Too many Sealed Windows are waiting to sync. Reconnect and keep Traction running until " +
+        "it syncs. Reload this page, review the Frames, export a fresh bundle, and submit it. " +
+        "Your previous Redactions are saved."
+      );
+    }
     if (!response.ok) {
       throw new Error((value && value.error) || ("request failed (" + response.status + ")"));
     }

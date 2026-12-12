@@ -1,0 +1,343 @@
+import base64
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import release_signing
+from release import (
+    ARTIFACT_PREFIX,
+    TARGETS,
+    archive_names,
+    assemble,
+    build,
+    package_release,
+    sha256,
+    shipped_executables,
+    verify_and_unpack,
+    write_archive,
+)
+
+SUBMISSION = "84d2136e-6bfc-4d4e-9d94-427612f84bb5"
+CANARY = "synthetic-private-value"
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.identity = {
+            "version": "0.1.0",
+            "tag": "v0.1.0",
+            "git_commit": "a" * 40,
+            "worktree_dirty": False,
+        }
+
+    def test_changed_archive_is_rejected_before_unpacking(self):
+        payload = self.root / "payload"
+        payload.write_bytes(b"original")
+        for extension in ("tar.gz", "zip"):
+            with self.subTest(extension=extension):
+                archive = self.root / f"release.{extension}"
+                write_archive(archive, {"payload": payload})
+                checksum = sha256(archive)
+                unpacked = self.root / f"unpacked-{extension}"
+                verify_and_unpack(archive, checksum, unpacked)
+                self.assertEqual((unpacked / "payload").read_bytes(), b"original")
+
+                with archive.open("ab") as stream:
+                    stream.write(b"changed")
+                rejected = self.root / f"rejected-{extension}"
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    verify_and_unpack(archive, checksum, rejected)
+                self.assertFalse(rejected.exists())
+
+    def target_evidence(self):
+        downloads = self.root / "downloads"
+        for target, (system, arch) in TARGETS.items():
+            folder = downloads / f"{ARTIFACT_PREFIX}{target}"
+            folder.mkdir(parents=True)
+            checksums = {}
+            for name in archive_names(self.identity["version"], target):
+                artifact = folder / name
+                artifact.write_bytes(name.encode("ascii"))
+                checksums[name] = sha256(artifact)
+            (folder / "evidence.json").write_text(json.dumps({
+                **self.identity,
+                "target": target,
+                "os": system,
+                "architecture": arch,
+                "authenticated_cli_smoke": "passed",
+                "platform_signing": "not_applicable" if system == "Linux" else "not_performed",
+                "sha256": checksums,
+            }), encoding="utf-8")
+        return downloads
+
+    def test_manifest_covers_the_exact_archives_and_release_identity(self):
+        output = self.root / "release"
+        assemble(self.identity, self.target_evidence(), output)
+        manifest = output / "release.json"
+        identity = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(identity["git_commit"], self.identity["git_commit"])
+        self.assertEqual(identity["tag"], self.identity["tag"])
+        self.assertEqual({entry["target"] for entry in identity["targets"]}, set(TARGETS))
+        sums = dict(line.split("  ")[::-1]
+                    for line in (output / "SHA256SUMS").read_text().splitlines())
+        self.assertEqual(len(sums), 11)
+        self.assertIn("install-linux.sh", sums)
+        self.assertIn("install-macos.sh", sums)
+        self.assertEqual(
+            sums, {path.name: sha256(path) for path in output.iterdir() if path.name != "SHA256SUMS"}
+        )
+
+    def test_assembly_refuses_evidence_from_another_revision(self):
+        downloads = self.target_evidence()
+        with self.assertRaisesRegex(ValueError, "release identity mismatch"):
+            assemble(self.identity | {"git_commit": "b" * 40}, downloads, self.root / "release")
+
+    def test_assembly_refuses_bytes_that_differ_from_the_smoke_tested_release(self):
+        downloads = self.target_evidence()
+        target = next(iter(TARGETS))
+        archive, _ = archive_names(self.identity["version"], target)
+        (downloads / f"{ARTIFACT_PREFIX}{target}" / archive).write_bytes(b"changed in transit")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            assemble(self.identity, downloads, self.root / "release")
+
+    def test_assembly_requires_complete_and_platform_specific_signing_evidence(self):
+        downloads = self.target_evidence()
+        target = next(iter(TARGETS))
+        record_path = downloads / f"{ARTIFACT_PREFIX}{target}" / "evidence.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["platform_signing"] = "developer_id_notarized"
+        record["platform_verification"] = {
+            "tool": "codesign", "result": "passed", "executables": shipped_executables("Darwin"),
+        }
+        record["notarization"] = {"status": "Accepted", "submission_id": SUBMISSION}
+        for bad_fields in (
+            {"platform_signing": "authenticode_verified"},
+            {"platform_signing": None},
+            {"platform_verification": record["platform_verification"] | {"executables": ["traction"]}},
+            {"notarization": record["notarization"] | {"status": "Invalid"}},
+            {"notarization": {"status": "Accepted"}},
+        ):
+            with self.subTest(bad_fields=bad_fields), tempfile.TemporaryDirectory(dir=self.root) as work:
+                record_path.write_text(json.dumps(record | bad_fields), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "invalid platform signing evidence"):
+                    assemble(self.identity, downloads, Path(work) / "release")
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        assemble(self.identity, downloads, self.root / "release")
+
+
+class ReleaseSigningTests(unittest.TestCase):
+    def package_fixture(self, system, credentials):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.bin_dir = self.root / "cargo"
+        self.bin_dir.mkdir()
+        self.output = self.root / "output"
+        self.output.mkdir()
+        for name in shipped_executables(system)[1:]:
+            (self.bin_dir / name).write_bytes(name.encode("ascii"))
+        target = next(target for target, (os_name, _) in TARGETS.items() if os_name == system)
+        self.archive_names = archive_names("0.1.0", target)
+        return package_release(system, credentials, self.bin_dir, self.output, *self.archive_names)
+
+    def check_packaged_bytes(self, system, checksums, suffix):
+        cli, daemon, tray, server = shipped_executables(system)
+        unpacked = self.root / "unpacked"
+        for archive, members in zip(self.archive_names, ((cli, daemon, tray), (server,)), strict=True):
+            self.assertEqual(checksums[archive], sha256(self.output / archive))
+            verify_and_unpack(self.output / archive, checksums[archive], unpacked / archive)
+            self.assertEqual({f.name for f in (unpacked / archive).iterdir()}, {*members, "LICENSE"})
+            for name in members:
+                source = self.bin_dir / (daemon if name == cli else name)
+                self.assertEqual((unpacked / archive / name).read_bytes(), source.read_bytes() + suffix)
+
+    def test_platforms_with_no_credentials_package_and_verify_both_archives(self):
+        for system, state in (("Darwin", "not_performed"), ("Windows", "not_performed"), ("Linux", "not_applicable")):
+            with self.subTest(system=system), patch.dict(os.environ, {}, clear=True), patch("release_signing.subprocess.run") as native:
+                checksums, evidence = self.package_fixture(system, release_signing.take_credentials(system))
+                self.assertEqual(evidence, {"platform_signing": state})
+                self.check_packaged_bytes(system, checksums, b"")
+                native.assert_not_called()
+
+    def test_credentials_are_independent_and_removed_from_the_child_environment(self):
+        for system, names, other in (
+            ("Darwin", release_signing.MAC_SECRETS, release_signing.WINDOWS_SECRETS),
+            ("Windows", release_signing.WINDOWS_SECRETS, release_signing.MAC_SECRETS),
+        ):
+            credentials = dict.fromkeys(names, CANARY)
+            with self.subTest(system=system), patch.dict(os.environ, credentials | {other[0]: CANARY}, clear=True):
+                self.assertEqual(release_signing.take_credentials(system), credentials)
+                self.assertFalse(set(os.environ) & set((*names, *other)))
+
+    def test_partial_credentials_stop_before_building(self):
+        for target, (system, arch) in TARGETS.items():
+            if system == "Linux":
+                continue
+            names = release_signing.MAC_SECRETS if system == "Darwin" else release_signing.WINDOWS_SECRETS
+            with (
+                self.subTest(target=target),
+                patch.dict(os.environ, {names[0]: CANARY}, clear=True),
+                patch("release.platform.system", return_value=system),
+                patch("release.platform.machine", return_value=arch),
+                patch("release.release_identity") as identity,
+            ):
+                with self.assertRaisesRegex(release_signing.SigningError, names[1]) as error:
+                    build(target, Path("unused"))
+                self.assertNotIn(CANARY, str(error.exception))
+                identity.assert_not_called()
+
+    @contextmanager
+    def fake_native_tools(self, system, fail=None, notary=None):
+        self.verified = []
+        self.keychain_deleted = False
+        signtool = Path("signtool.exe")
+
+        def sign(binary):
+            self.assertNotEqual(binary.parent, self.bin_dir)
+            binary.write_bytes(binary.read_bytes() + b"|signed")
+
+        def verify(binary):
+            self.assertTrue(binary.parent.name.startswith("unpacked-"))
+            self.assertTrue(binary.read_bytes().endswith(b"|signed"))
+            self.verified.append(binary.name)
+
+        def run(args, **kwargs):
+            stdout = b""
+            command = args[:2]
+            stage = None
+            if command == ["security", "find-identity"]:
+                stdout = f'  1) {"F" * 40} "Developer ID Application: Example (TEAM)"\n'.encode()
+            elif command == ["security", "delete-keychain"]:
+                self.keychain_deleted = True
+            elif command == ["/usr/bin/codesign", "--force"]:
+                stage = "sign"
+                self.assertIn("--timestamp", args)
+                self.assertIn("runtime", args)
+                sign(args[-1])
+            elif args[:3] == ["xcrun", "notarytool", "submit"]:
+                stage = "notarize"
+                with zipfile.ZipFile(args[3]) as upload:
+                    self.assertCountEqual(upload.namelist(), shipped_executables(system))
+                    self.assertTrue(all(upload.read(name).endswith(b"|signed") for name in upload.namelist()))
+                stdout = notary if notary is not None else json.dumps({"status": "Accepted", "id": SUBMISSION}).encode()
+            elif command == ["/usr/bin/codesign", "--verify"]:
+                stage = "verify"
+                self.assertIn("--check-notarization", args)
+                self.assertIn(f"={release_signing.DEVELOPER_ID} and notarized", args)
+                verify(args[-1])
+            elif command == [signtool, "sign"]:
+                stage = "sign"
+                self.assertEqual(kwargs["env"]["AZURE_CLIENT_SECRET"], CANARY)
+                self.assertIn("/td", args)
+                for binary in args[-3:]:
+                    sign(binary)
+            elif command == [signtool, "verify"]:
+                stage = "verify"
+                self.assertEqual(args[2:5], ["/pa", "/all", "/tw"])
+                self.assertIsNone(kwargs["env"])
+                verify(args[-1])
+            self.assertTrue(kwargs["capture_output"] and kwargs["check"])
+            if stage and stage == fail:
+                # SignTool returns 2 for warnings, including a missing timestamp.
+                code = 2 if system == "Windows" and stage == "verify" else 1
+                raise subprocess.CalledProcessError(code, [*args, CANARY], CANARY.encode(), CANARY.encode())
+            return subprocess.CompletedProcess(args, 0, stdout)
+
+        with (
+            patch("release_signing.windows_signtool", return_value=signtool),
+            patch("release_signing.subprocess.run", side_effect=run),
+        ):
+            yield
+
+    def fixture_credentials(self, system):
+        if system == "Darwin":
+            credentials = dict.fromkeys(release_signing.MAC_SECRETS, CANARY)
+            for name in ("TRACTION_MACOS_CERT_P12_BASE64", "TRACTION_MACOS_NOTARY_KEY_P8_BASE64"):
+                credentials[name] = base64.b64encode(CANARY.encode()).decode()
+            return credentials
+        return dict.fromkeys(release_signing.WINDOWS_SECRETS, CANARY)
+
+    def test_configured_signing_verifies_the_exact_packaged_executables(self):
+        for system, state, verifier in (
+            ("Darwin", "developer_id_notarized", "codesign"), ("Windows", "authenticode_verified", "signtool"),
+        ):
+            with self.subTest(system=system), self.fake_native_tools(system):
+                checksums, evidence = self.package_fixture(system, self.fixture_credentials(system))
+                self.check_packaged_bytes(system, checksums, b"|signed")
+                self.assertEqual(evidence["platform_signing"], state)
+                self.assertEqual(evidence["platform_verification"], {
+                    "tool": verifier, "result": "passed", "executables": self.verified,
+                })
+                self.assertEqual(self.verified, shipped_executables(system))
+                self.assertNotIn(CANARY, json.dumps(evidence))
+                if system == "Darwin":
+                    self.assertTrue(self.keychain_deleted)
+                    self.assertEqual(evidence["notarization"], {"status": "Accepted", "submission_id": SUBMISSION})
+                else:
+                    self.assertNotIn("notarization", evidence)
+
+    def test_signing_notarization_and_verification_failures_leave_no_archives(self):
+        for system, stage, message in (
+            ("Darwin", "sign", "Developer ID signing"),
+            ("Darwin", "notarize", "Apple notarization submission"),
+            ("Darwin", "verify", "Developer ID and notarization verification"),
+            ("Windows", "sign", "Authenticode signing"),
+            ("Windows", "verify", "Authenticode verification"),
+        ):
+            with self.subTest(system=system, stage=stage), self.fake_native_tools(system, fail=stage):
+                with self.assertRaisesRegex(release_signing.SigningError, message) as error:
+                    self.package_fixture(system, self.fixture_credentials(system))
+                self.assertEqual(list(self.output.iterdir()), [])
+                self.assertNotIn(CANARY, str(error.exception))
+                if system == "Darwin":
+                    self.assertTrue(self.keychain_deleted)
+
+    def test_notarization_requires_an_accepted_submission_even_if_the_tool_succeeds(self):
+        for response in (b"not json", b'{"status":"Accepted"}', json.dumps({"status": "Invalid", "id": SUBMISSION}).encode()):
+            with self.subTest(response=response), self.fake_native_tools("Darwin", notary=response):
+                with self.assertRaisesRegex(release_signing.SigningError, "Apple notarization"):
+                    self.package_fixture("Darwin", self.fixture_credentials("Darwin"))
+                self.assertEqual(self.verified, [])
+                self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_invalid_base64_does_not_fall_back_to_unsigned_packaging(self):
+        credentials = self.fixture_credentials("Darwin")
+        name = "TRACTION_MACOS_CERT_P12_BASE64"
+        credentials[name] = CANARY
+        with patch("release_signing.subprocess.run") as native:
+            with self.assertRaisesRegex(release_signing.SigningError, name) as error:
+                self.package_fixture("Darwin", credentials)
+            self.assertNotIn(CANARY, str(error.exception))
+            self.assertEqual(list(self.output.iterdir()), [])
+            native.assert_not_called()
+
+    @unittest.skipUnless(platform.system() == "Darwin", "requires native codesign")
+    def test_native_codesign_rejects_a_binary_without_a_developer_id_signature(self):
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / "traction"
+            shutil.copyfile("/usr/bin/true", binary)
+            with self.assertRaisesRegex(release_signing.SigningError, "Developer ID and notarization verification"):
+                release_signing.verify_macos(binary)
+
+    @unittest.skipUnless(platform.system() == "Windows", "requires native SignTool")
+    def test_native_signtool_rejects_an_unsigned_file(self):
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / "traction.exe"
+            binary.write_bytes(b"unsigned fixture")
+            with self.assertRaisesRegex(release_signing.SigningError, "Authenticode verification"):
+                release_signing.verify_windows(release_signing.windows_signtool(), binary)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -46,7 +46,7 @@ const COMMAND_MARKER: &str =
 const MARKER_BYTES: usize = 4096;
 /// The largest `opencode.json(c)` scanned for a duplicate registration.
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
-const PLUGIN_FILE: &str = "traction.ts";
+pub(super) const PLUGIN_FILE: &str = "traction.ts";
 /// The OpenCode majors the plugin supports.
 const SUPPORTED_MAJORS: [u32; 2] = [1, 2];
 
@@ -200,7 +200,7 @@ impl OpenCodeInstall {
         })
     }
 
-    fn plugins_dir(&self) -> PathBuf {
+    pub(super) fn plugins_dir(&self) -> PathBuf {
         self.config_dir.join("plugins")
     }
 

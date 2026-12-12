@@ -43,4 +43,6 @@ pub mod codes {
     pub const ANCHOR_CONFLICT: &str = "anchor_conflict";
     /// The tip's key is not pinned for the calling device.
     pub const KEY_NOT_PINNED: &str = "key_not_pinned";
+    /// A verified bundle exceeds the device's post-Anchor submission allowance.
+    pub const UNANCHORED_TAIL_TOO_LARGE: &str = "unanchored_tail_too_large";
 }

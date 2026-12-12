@@ -226,13 +226,34 @@ fn send(invocation: &Invocation, token: &str) -> Result<Reply, Failure> {
             .map_err(|_| Failure::Unreachable)?;
         return exchange(stream, invocation, token);
     }
+    send_tcp(invocation, token, IO_TIMEOUT)
+}
+
+fn send_tcp(invocation: &Invocation, token: &str, timeout: Duration) -> Result<Reply, Failure> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, invocation.port));
-    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|_| Failure::Unreachable)?;
+    let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| Failure::Unreachable)?;
     stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|_| Failure::Unreachable)?;
     exchange(stream, invocation, token)
+}
+
+/// Check the authenticated HTTP bus used by the Harnesses during setup.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn release_install_ready(config: &DaemonConfig) -> bool {
+    let request = Invocation {
+        method: "GET",
+        path: PAUSE_PATH,
+        body: "",
+        data_dir: config.data_dir.clone(),
+        port: config.http_port,
+        socket_path: config.socket_path.clone(),
+    };
+    read_token(&config.data_dir).is_ok_and(|token| {
+        send_tcp(&request, &token, Duration::from_millis(250))
+            .is_ok_and(|reply| reply.status == 200 && describe(&reply.body).is_some())
+    })
 }
 
 #[cfg(unix)]

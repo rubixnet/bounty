@@ -129,6 +129,11 @@ pub use finalizer::finalize_settled;
 pub use install::autostart::{AutostartInstall, AutostartReport};
 pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
 pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};
+#[cfg(target_os = "linux")]
+pub use install::unix_release::run as install_linux_release;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use install::unix_release::run as install_macos_release;
 pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
 pub use lock::LOCK_FILE;
 pub use login::{LoginOptions, login, run_login};

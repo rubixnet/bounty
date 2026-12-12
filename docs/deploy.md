@@ -161,7 +161,7 @@ Restore with `pg_restore --clean --dbname=traction <file>`. Test a restore befor
 
 ## 7. Build provenance (soft)
 
-Release CI signs `{version, git_commit, target_triple}` with a CI Ed25519 key. The signed statement is compiled into the daemon (`TRACTION_BUILD_STATEMENT`), sent at pairing and on the first heartbeat after each start, and the server tags the device `ci_signed` or `self_built`.
+When `TRACTION_CI_SIGNING_SEED` is configured, release CI signs `{version, git_commit, target_triple}` with a CI Ed25519 key. The signed statement is compiled into the daemon (`TRACTION_BUILD_STATEMENT`) and sent at pairing and on the first heartbeat after each start. The server tags the device `ci_signed` when it recognizes and verifies the statement. With an empty seed the daemon sends no statement and is tagged `self_built`. Both configurations produce release archives with checksums. [Release archives and verification](releases.md)
 
 1. Generate a 32-byte seed: `openssl rand -hex 32`. Store it only as the repository secret `TRACTION_CI_SIGNING_SEED`.
 2. Print the public key with the same helper the workflow uses: `TRACTION_CI_SIGNING_SEED=<seed> cargo run -p traction-core --bin traction-sign-build -- --public-key`. Put it in `[provenance] ci_public_keys`. A rotation lists both keys for a while.

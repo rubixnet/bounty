@@ -29,7 +29,9 @@
 //! Rows are compared only below the newest Anchor's window, so a daemon that
 //! sealed (but has not yet synced) newer windows between export and submit
 //! is not mistaken for tampering; those links are reported as
-//! `unanchored_tail_links` (Yellow). Rows older than `MAX_BACKLOG_AGE` were
+//! `unanchored_tail_links` (Yellow) up to the configured submission limit.
+//! A verified bundle over that limit stays pending and receives HTTP 409.
+//! Rows older than `MAX_BACKLOG_AGE` were
 //! terminally rejected at sync and are protected by the chain and Anchors
 //! instead, so they are not compared either.
 
@@ -43,6 +45,7 @@ use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use traction_core::sync::codes::UNANCHORED_TAIL_TOO_LARGE;
 use traction_core::sync::{
     BundleCompleteResponse, BundleStartRequest, BundleStartResponse, validate_project_id,
     validate_rollup, validate_work_bucket,
@@ -390,58 +393,56 @@ async fn evaluate(
         return Ok(failed("invalid_bundle_rows", submission_ref));
     }
 
+    // Anchors and live rows come from the same snapshot of heartbeat writes.
+    let mut snapshot = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     // 2. Every stored Anchor must be a link of the bundle.
     let anchors: Vec<(String, i64, String, i64)> = sqlx::query_as(
         "SELECT key_id, seq, entry_hash, window_start_ms FROM anchors WHERE device_id = $1",
     )
     .bind(&device.id)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     if anchors.is_empty() {
         return Ok(failed("no_anchors", submission_ref));
     }
-    let mut links: HashMap<(String, u64), &str> = HashMap::new();
-    for chain in &bundle.chains {
-        for link in &chain.links {
-            links.insert(
-                (link.header.key_id.as_str().to_owned(), link.header.seq),
-                link.entry_hash.as_str(),
-            );
-        }
-    }
-    let mut boundary: u64 = 0;
-    for (key_id, seq, entry_hash, window) in &anchors {
-        let found = links.get(&(key_id.clone(), u64::try_from(*seq).unwrap_or(u64::MAX)));
-        match found {
-            None => return Ok(failed("anchor_missing", submission_ref)),
-            Some(hash) if *hash != entry_hash => {
-                return Ok(failed("anchor_mismatch", submission_ref));
-            }
-            Some(_) => {}
-        }
-        boundary = boundary.max(u64::try_from(*window).unwrap_or(0) + width);
-    }
-    let unanchored_tail_links = bundle
+    let links: HashMap<_, _> = bundle
         .chains
         .iter()
-        .flat_map(|c| &c.links)
-        .filter(|l| l.header.window_start_ms >= boundary)
-        .count();
+        .flat_map(|chain| &chain.links)
+        .map(|link| ((link.header.key_id.as_str(), link.header.seq), link))
+        .collect();
+    let mut boundary: u64 = 0;
+    for (key_id, seq, entry_hash, window) in &anchors {
+        let found = links.get(&(key_id.as_str(), u64::try_from(*seq).unwrap_or(u64::MAX)));
+        match found {
+            None => return Ok(failed("anchor_missing", submission_ref)),
+            Some(link)
+                if link.entry_hash != *entry_hash
+                    || Some(link.header.window_start_ms) != u64::try_from(*window).ok() =>
+            {
+                return Ok(failed("anchor_mismatch", submission_ref));
+            }
+            Some(link) => boundary = boundary.max(link.header.window_start_ms + width),
+        }
+    }
 
     // 3. The bundle's rows equal the rows synced live (as structs).
     let cutoff = now_ms.saturating_sub(state.config.anchor_policy.max_backlog_age_ms());
     let comparable = |minute: u64| minute >= cutoff && minute < boundary;
-    let mut conn = state.pool.acquire().await?;
-    let live_buckets: Vec<WorkBucket> = store::fetch_buckets(&mut conn, &device.id)
+    let live_buckets: Vec<WorkBucket> = store::fetch_buckets(&mut snapshot, &device.id)
         .await
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
         .into_iter()
         .filter(|b| b.project_id == project_id)
         .collect();
-    let live_rollups: Vec<ActivityRollup> = store::fetch_rollups(&mut conn, &device.id)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
-    drop(conn);
+    let live_rollups: Vec<ActivityRollup> =
+        store::fetch_rollups(&mut snapshot, &device.id)
+            .await
+            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+    snapshot.commit().await?;
     let key_of = |b: &WorkBucket| (b.minute_start_ms, b.ruleset_id.clone());
     let mut bundle_buckets: Vec<WorkBucket> = bundle
         .project_rows
@@ -472,6 +473,17 @@ async fn evaluate(
     live_rollups_compared.sort_by_key(|r| (r.window_start_ms, r.ruleset_id.clone()));
     if bundle_buckets != live_compared || bundle_rollups != live_rollups_compared {
         return Ok(failed("rows_mismatch", submission_ref));
+    }
+
+    let unanchored_tail_links = links
+        .values()
+        .filter(|link| link.header.window_start_ms >= boundary)
+        .count();
+    if unanchored_tail_links > state.config.anchor_policy.max_unanchored_tail_windows {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            UNANCHORED_TAIL_TOO_LARGE,
+        ));
     }
 
     // Timing and overlap are evaluated only for signed minutes in this submission.

@@ -148,7 +148,7 @@ fn canonical(path: &Path) -> String {
 #[test]
 fn autostart_sources_never_reference_capture() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/install");
-    let mut files = vec![root.join("autostart.rs")];
+    let mut files = vec![root.join("autostart.rs"), root.join("unix_release.rs")];
     for entry in fs::read_dir(root.join("autostart")).unwrap() {
         files.push(entry.unwrap().path());
     }
