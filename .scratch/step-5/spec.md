@@ -11,7 +11,7 @@ Source: `docs/steps.md` (Step 5 Build 1-4 and Exit Gate; Step 3 and Step 4 scope
 ## Gate items this spec owns
 
 - [ ] **Gate 1** (Step 5 Exit Gate 1): all 4 red-team attacks are detected automatically and surfaced prominently in the reviewer view. *(5c; attack 1 [needs 1d])*
-- [ ] **Gate 2** (Step 5 Exit Gate 2): an unfamiliar reviewer audits a multi-hour test Project and distinguishes real struggle from a scripted LLM loop in under 2 minutes. *(5b builds the fixtures and walkthrough; the human times it; 5c records the result in `docs/`. The automated proxy test is in 5b.)*
+- [x] The maintainer approved moving **Gate 2** to [Step 6 Ticket 30](../step-6/issues/30-readable-anomaly-pins.md) on 2026-12-13. A fresh reviewer must identify the scripted Project and cite evidence in under 120 seconds for the final sign-off.
 - [ ] Build 1 (Submission Eligibility) and Build 2 (audit verification pipeline) are met by 5a; Build 3 (reviewer view, verdict, export) by 5b; Build 4 (red team) by 5c.
 
 ### Step 5 scope deviations (recorded in `docs/steps.md` by 5a, at the top of the Step 5 section)

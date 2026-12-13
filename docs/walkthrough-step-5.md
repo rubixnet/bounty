@@ -49,8 +49,8 @@ scripted LLM loop; find it."
 
 ## Result table
 
-Filled in by the human who ran it. Leave blank until then.
+The maintainer deferred the qualifying run to [Step 6 Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md) on 2026-12-13. The assisted attempt below records the UI feedback. A fresh reviewer and a timed pass are required for final sign-off.
 
 | Date | Reviewer (anonymous id) | Unfamiliar? | First shown | Named Project | Correct? | Reason given | Seconds | Pass (< 120 s)? |
 |------|-------------------------|-------------|-------------|---------------|----------|--------------|---------|-----------------|
-|      |                         |             |             |               |          |              |         |                 |
+| 2026-12-13 | R1 | Unconfirmed | B | B | Yes | The facilitator recalled file-change velocity and friction. The reviewer needed extra context about Traction and found Anomaly Pins and Friction Arcs unclear. | About 60 after extra context. Time from the first review URL is unknown. | No. Assisted attempt. |

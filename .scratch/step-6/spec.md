@@ -2,7 +2,7 @@
 
 Status: ready-for-agent
 
-**Execution gate.** The human records a passing Step 5 Gate 2 walkthrough and signs off before ticket 01 starts. The unfamiliar reviewer must identify the scripted Project and cite Anomaly Pin or Flamegraph evidence in under 120 seconds. The two seeded four-hour Projects are the agreed fixtures. Step 5 Gate 1 already has human sign-off. [Walkthrough](../../docs/walkthrough-step-5.md) · [Step 5 dispositions](../../docs/redteam-step-5.md#human-dispositions-of-the-open-items-2026-12-06)
+**Execution gate.** Step 5 Gate 1 has human sign-off. On 2026-12-13 the maintainer approved proceeding with Step 6 and deferring the Step 5 Gate 2 walkthrough to [Ticket 30](issues/30-readable-anomaly-pins.md). Before final bounty sign-off, a fresh reviewer must identify the scripted Project and cite Anomaly Pin or Flamegraph evidence in under 120 seconds using the two seeded four-hour Projects. [Walkthrough](../../docs/walkthrough-step-5.md) · [Step 5 dispositions](../../docs/redteam-step-5.md#human-dispositions-of-the-open-items-2026-12-06)
 
 **Execution order.** Use one checkout, one ticket at a time, in numerical order. Complete and verify a ticket before starting its successor. Run Cargo build, lint and test invocations serially, including Step 6 release verification across platforms. Each ticket fits one fresh session. The status label describes specification readiness. Gate evidence and human sign-off are recorded separately.
 
@@ -97,7 +97,7 @@ Step 5 disposition (b) accepts the honest-exporter Vault swap as the existing re
 
 ## Further Notes
 
-The final sign-off has three open boxes. The first requires zero design-seam violations, AGPLv3 compliance evidence and verified Windows, macOS and Linux artifacts. The second requires the two measured cost projections above. The third requires evidence against every numbered bounty criterion. The operator records links, results, limits and the release revision, then requests human sign-off. [Step 6 exit gates](../../docs/steps.md#exit-gate-bounty-win-condition) · [Bounty criteria](../../docs/criteria.md) · [Design seam](../../docs/design-tokens.md)
+The final sign-off has three open boxes. The first requires zero design-seam violations, AGPLv3 compliance evidence and verified Windows, macOS and Linux artifacts. The second requires the two measured cost projections above. The third requires evidence against every numbered bounty criterion, including the signed-off walkthrough from Ticket 30. The operator records links, results, limits and the release revision, then requests human sign-off. [Step 6 exit gates](../../docs/steps.md#exit-gate-bounty-win-condition) · [Bounty criteria](../../docs/criteria.md) · [Design seam](../../docs/design-tokens.md)
 
 ### Serial tickets
 
@@ -130,3 +130,4 @@ The final sign-off has three open boxes. The first requires zero design-seam vio
 27. [Measure ingest, web and SSE together](issues/27-mixed-load.md)
 28. [Verify both monthly cost ceilings](issues/28-monthly-cost.md)
 29. [Assemble the bounty sign-off ledger](issues/29-criteria-ledger.md)
+30. [Explain Anomaly Pins and complete the timed reviewer walkthrough](issues/30-readable-anomaly-pins.md)

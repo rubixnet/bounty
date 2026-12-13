@@ -93,12 +93,12 @@ tamper was already caught with a stable code leading the page (attack 4
 
 ## Walkthrough result (Exit Gate 2)
 
-The timed walkthrough is run by a human; its script and result table are in
-[`walkthrough-step-5.md`](walkthrough-step-5.md). **Not yet run.** The result
-table is empty and no pass or fail is claimed here. The automated proxy
-(`crates/traction-server/tests/review_proxy.rs`) only checks that the scripted
-loop's top pin is on screen at first load. Project B' (the live OpenCode loop
-as the walkthrough fixture) was not built.
+The [walkthrough log](walkthrough-step-5.md#result-table) records the 2026-12-13
+assisted attempt and reviewer feedback. The maintainer approved completing the
+qualifying run under [Step 6 Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md).
+The automated proxy (`crates/traction-server/tests/review_proxy.rs`) checks that
+the scripted loop's top pin is on screen at first load. The final timed run uses
+the two seeded Projects.
 
 ## Sign-off status
 
@@ -117,7 +117,8 @@ as the walkthrough fixture) was not built.
     macos|windows): reason=no_prompt_free_injector`. The reduced-tier attack 2
     signals and `attack2_the_real_macos_and_windows_sensor_never_claims_injection`
     ran and passed.
-- Gate 2 (timed walkthrough): not run; stays unticked.
+- Gate 2 (timed walkthrough) was deferred by the maintainer on 2026-12-13. The
+  qualifying result and human sign-off are pending in Step 6 Ticket 30.
 
 ## Human dispositions of the open items (2026-12-06)
 

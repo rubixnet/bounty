@@ -236,7 +236,7 @@
 ### Exit Gate (Must Pass Before Step 6)
 > Evidence summary (attack table, gaps fixed, limitations, walkthrough slot): `docs/redteam-step-5.md`. Boxes are ticked only after CI on all 3 OSes and human sign-off.
 - [x] All 4 red-team attack tests are automatically detected and surfaced prominently in the Fraud Squad view. *(Ticked at human sign-off, 2026-12-06, CI run 47615860046 (`step-1e-controls` @ `7195279`, 11/11 jobs green): Linux ran attack 1 against a real OpenCode (`TRACTION_REQUIRE_OPENCODE=1`) and attack 2 with a real X11 `xdotool` jiggler under Xvfb (`TRACTION_REQUIRE_X11=1`), the Postgres-backed server halves in `Postgres 17`; macOS and Windows ran every attack test with the declared reason-coded skips. Evidence and the human dispositions of the open items: `docs/redteam-step-5.md`.)*
-- [ ] End-to-end timed walkthrough confirms an unfamiliar reviewer can audit a multi-hour test project and distinguish real struggle from a scripted LLM loop in under 2 minutes.
+- [x] On 2026-12-13, the maintainer approved proceeding with Step 6 and moved the timed walkthrough to [Step 6 Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md). The assisted attempt is recorded in the [walkthrough log](walkthrough-step-5.md#result-table). A fresh reviewer must still identify the scripted Project and explain the evidence in under 120 seconds before final bounty sign-off.
 
 ---
 
@@ -259,4 +259,4 @@
 ### Exit Gate (Bounty Win Condition)
 - [ ] CI passes with zero design-seam violations, full AGPLv3 compliance, and verified cross-platform builds (Windows/macOS/Linux).
 - [ ] Production hosting verified at ≤$300/month all-in at Hackatime scale and never above $500/month at peak.
-- [ ] Every technical requirement in `docs/criteria.md` is demonstrably met (this is the definition of done).
+- [ ] Every technical requirement in `docs/criteria.md` is demonstrably met, including the passing human walkthrough and recorded sign-off from [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md).
