@@ -20,9 +20,13 @@ import sys
 import tempfile
 import threading
 import time
-import winreg
 
 from test_release_upgrade import exercise_upgrade
+
+if sys.platform == "win32":
+    import winreg
+
+    POWERSHELL = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
 
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -30,7 +34,6 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ENV_KEY = "Environment"
 PROGRAMS = ("traction.exe", "traction-daemon.exe", "traction-tray.exe")
 LOGIN_NAMES = ("Traction Daemon", "Traction Tray")
-POWERSHELL = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
 CANARY = "original-configuration-value"
 BOOTSTRAP = (
     '$tag = $env:TRACTION_TEST_TAG; '
@@ -87,7 +90,9 @@ def registry_value(key, name):
         return winreg.QueryValueEx(handle, name)
 
 
-def set_registry(key, name, value, value_type=winreg.REG_SZ):
+def set_registry(key, name, value, value_type=None):
+    if value_type is None:
+        value_type = winreg.REG_SZ
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
         winreg.SetValueEx(handle, name, 0, value_type, value)
 

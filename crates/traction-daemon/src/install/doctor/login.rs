@@ -112,7 +112,7 @@ pub(super) fn inspect(cfg: &AutostartInstall, tray_expected: bool) -> (EntryStat
             match fs::read_link(&wants) {
                 Ok(target)
                     if same_file(
-                        &wants.parent().expect("wants has a parent").join(target),
+                        &wants.parent().expect("wants has a parent").join(&target),
                         &unit,
                     ) =>
                 {

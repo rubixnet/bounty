@@ -265,7 +265,6 @@ mod transaction {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(in crate::install) fn journal(data: &Path) -> PathBuf {
         data.join(JOURNAL)
     }
@@ -555,13 +554,15 @@ mod transaction {
     }
 
     fn create_private_dir(path: &Path) -> io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(path)
         }
-        builder.create(path)
+        #[cfg(windows)]
+        {
+            fs::create_dir(path)
+        }
     }
 
     fn remove_tree(path: &Path) -> io::Result<()> {
