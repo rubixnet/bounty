@@ -95,7 +95,14 @@ for ($attempt = 0; ; $attempt++) {
     if ([IO.File]::GetAttributes($d).HasFlag($reparse) -or
         [IO.File]::GetAttributes($p).HasFlag($reparse)) { throw 'Retired executable path was redirected' }
     try {
-        if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $env:TRACTION_RETIRED_HASH) {
+        $stream = [IO.File]::OpenRead($p)
+        try {
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            try { $digest = $sha256.ComputeHash($stream) }
+            finally { $sha256.Dispose() }
+        } finally { $stream.Dispose() }
+        $hash = [BitConverter]::ToString($digest).Replace('-', '')
+        if ($hash -ne $env:TRACTION_RETIRED_HASH) {
             throw 'Retired executable hash changed'
         }
         [IO.File]::Delete($p)
@@ -103,7 +110,7 @@ for ($attempt = 0; ; $attempt++) {
     } catch {
         $code = $_.Exception.GetBaseException().HResult -band 0xffff
         if ($attempt -ge 19 -or $code -notin (5, 32)) { throw }
-        Start-Sleep -Milliseconds 100
+        [Threading.Thread]::Sleep(100)
     }
 }
 [IO.Directory]::Delete($d)
