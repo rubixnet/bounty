@@ -88,22 +88,40 @@ pub(super) fn remove_binary(fingerprint: &Fingerprint, path: &Path) -> io::Resul
     const CLEANUP: &str = r#"
 $ErrorActionPreference = 'Stop'
 $p = $env:TRACTION_RETIRED_BINARY
-$d = Split-Path -LiteralPath $p
+$d = [IO.Path]::GetDirectoryName($p)
 Wait-Process -Id ([int]$env:TRACTION_UNINSTALL_PID) -Timeout 30 -ErrorAction SilentlyContinue
-if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -or
-    ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
-if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $env:TRACTION_RETIRED_HASH) { exit 1 }
-[IO.File]::Delete($p)
+$reparse = [IO.FileAttributes]::ReparsePoint
+for ($attempt = 0; ; $attempt++) {
+    if ([IO.File]::GetAttributes($d).HasFlag($reparse) -or
+        [IO.File]::GetAttributes($p).HasFlag($reparse)) { throw 'Retired executable path was redirected' }
+    try {
+        if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ne $env:TRACTION_RETIRED_HASH) {
+            throw 'Retired executable hash changed'
+        }
+        [IO.File]::Delete($p)
+        break
+    } catch {
+        $code = $_.Exception.GetBaseException().HResult -band 0xffff
+        if ($attempt -ge 19 -or $code -notin (5, 32)) { throw }
+        Start-Sleep -Milliseconds 100
+    }
+}
 [IO.Directory]::Delete($d)
 "#;
     if let Err(error) = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", CLEANUP])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([scriptblock]::Create($env:TRACTION_UNINSTALL_CLEANUP))",
+        ])
+        .env("TRACTION_UNINSTALL_CLEANUP", CLEANUP)
         .env("TRACTION_UNINSTALL_PID", std::process::id().to_string())
         .env("TRACTION_RETIRED_BINARY", &retired)
         .env("TRACTION_RETIRED_HASH", hash)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .spawn()
     {

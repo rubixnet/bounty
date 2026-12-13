@@ -217,7 +217,10 @@ fn preview_flush_and_retry_preserve_a_custom_installation() {
     );
     // The compatible daemon entry point can also uninstall, even when a
     // distinct process is actively serving from that same executable.
-    let result = success(uninstall(&daemon, &data, bus.port()).output().unwrap());
+    let output = uninstall(&daemon, &data, bus.port()).output().unwrap();
+    #[cfg(windows)]
+    let cleanup_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let result = success(output);
     assert!(result.contains("removal complete"));
     assert!(child.0.wait().unwrap().success());
     assert!(
@@ -266,7 +269,7 @@ fn preview_flush_and_retry_preserve_a_custom_installation() {
     #[cfg(windows)]
     common::poll_until(
         std::time::Duration::from_secs(10),
-        "Windows executable cleanup",
+        &format!("Windows executable cleanup (stderr: {cleanup_stderr:?})"),
         || {
             let staged = fs::read_dir(&bin).unwrap().flatten().any(|entry| {
                 entry
