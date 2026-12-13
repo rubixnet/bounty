@@ -25,7 +25,7 @@ pub fn install(
     profiles: &[PathBuf],
     token_file: &Path,
     data_dir: &Path,
-    #[cfg(windows)] windows_env_key: &str,
+    #[cfg(windows)] windows_env_key: Option<&str>,
 ) -> TokenSetup {
     let mut setup = TokenSetup::default();
     for path in profiles {
@@ -43,17 +43,13 @@ pub fn install(
         }
     }
     #[cfg(windows)]
-    match super::user_env::set_token(data_dir, windows_env_key) {
-        Ok(()) => {
-            setup.user_env = Some(format!(
-                "HKCU\\{}\\{}",
-                windows_env_key,
-                super::user_env::TOKEN_VAR
-            ))
+    if let Some(key) = windows_env_key {
+        match super::user_env::set_token(data_dir, key) {
+            Ok(()) => setup.user_env = Some(format!("HKCU\\{key}\\{}", super::user_env::TOKEN_VAR)),
+            Err(error) => setup.warnings.push(format!(
+                "cannot set TRACTION_TOKEN under HKCU\\{key}: {error}"
+            )),
         }
-        Err(error) => setup.warnings.push(format!(
-            "cannot set TRACTION_TOKEN under HKCU\\{windows_env_key}: {error}"
-        )),
     }
     setup
 }

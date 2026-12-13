@@ -46,18 +46,66 @@ pub fn is_traction_value(data: &str, exe_name: &str) -> bool {
 }
 
 #[cfg(windows)]
-mod registry {
+pub(in crate::install) mod registry {
     use std::io;
 
+    use windows_sys::Win32::Foundation::ERROR_UNSUPPORTED_TYPE;
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
 
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_PATH_NOT_FOUND: u32 = 3;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ValueState {
+        Missing,
+        Matching,
+        Different,
+    }
+
+    /// Check an exact value without treating a differently typed value as absent.
+    pub fn state(key: &str, name: &str, expected: &str) -> io::Result<ValueState> {
+        match get(key, name) {
+            Ok(None) => Ok(ValueState::Missing),
+            Ok(Some(value)) if value == expected => Ok(ValueState::Matching),
+            Ok(Some(_)) => Ok(ValueState::Different),
+            Err(error) if error.raw_os_error() == Some(ERROR_UNSUPPORTED_TYPE as i32) => {
+                Ok(ValueState::Different)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
+    }
+
+    /// Windows may keep a Run value while disabling its startup approval.
+    pub fn startup_disabled(name: &str) -> io::Result<bool> {
+        let key =
+            wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+        let name = wide(name);
+        let mut value = [0u8; 12];
+        let mut size = value.len() as u32;
+        // SAFETY: the strings are NUL-terminated and the output fits `size`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_BINARY,
+                std::ptr::null_mut(),
+                value.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        match status {
+            0 => Ok(matches!(value[0], 3 | 7)),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+            other => Err(io::Error::from_raw_os_error(other as i32)),
+        }
     }
 
     /// The string value `name` under `HKCU\<key>`, or `None` if absent.
@@ -71,7 +119,7 @@ mod registry {
                 HKEY_CURRENT_USER,
                 key_w.as_ptr(),
                 name_w.as_ptr(),
-                RRF_RT_REG_SZ,
+                RRF_RT_REG_SZ | RRF_NOEXPAND,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut size,
@@ -90,7 +138,7 @@ mod registry {
                 HKEY_CURRENT_USER,
                 key_w.as_ptr(),
                 name_w.as_ptr(),
-                RRF_RT_REG_SZ,
+                RRF_RT_REG_SZ | RRF_NOEXPAND,
                 std::ptr::null_mut(),
                 buffer.as_mut_ptr().cast(),
                 &mut size,

@@ -113,6 +113,8 @@ pub const EVENT_PATH: &str = "/v1/event";
 /// Registers a Project path (`docs/protocol.md` section 2a).
 pub const PROJECT_PATH: &str = "/v1/project";
 /// Starts or replaces the Device Pause, or (`GET`) reads it.
+pub(crate) const RELEASE_STOP_PATH: &str = "/v1/internal/release-stop";
+pub(crate) const DOCTOR_PATH: &str = "/v1/internal/doctor";
 pub const PAUSE_PATH: &str = "/v1/pause";
 /// Ends the Device Pause (idempotent).
 pub const RESUME_PATH: &str = "/v1/resume";
@@ -151,6 +153,12 @@ pub struct Bus {
     /// The Review & Redact page (absent: `/submit` and `/v1/review` are
     /// `404`).
     review: Option<Arc<Review>>,
+    release_stop: Option<(
+        std::path::PathBuf,
+        tokio::sync::watch::Sender<Option<String>>,
+    )>,
+    release_pending: Option<std::path::PathBuf>,
+    diagnostics: Option<tokio::sync::watch::Receiver<Option<crate::doctor::RuntimeChecks>>>,
 }
 
 /// Which listener a request arrived on. Only loopback HTTP checks `Host`: a
@@ -182,6 +190,10 @@ impl Rejection {
         Self::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
     const METHOD_NOT_ALLOWED_GET_POST: Self = Self {
         allow: "GET, POST",
+        ..Self::METHOD_NOT_ALLOWED
+    };
+    const METHOD_NOT_ALLOWED_GET: Self = Self {
+        allow: "GET",
         ..Self::METHOD_NOT_ALLOWED
     };
     const BODY_TOO_LARGE: Self = Self::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
@@ -259,7 +271,34 @@ impl Bus {
             transcript_hints: None,
             symbols: SymbolIndexes::default(),
             review: None,
+            release_stop: None,
+            release_pending: None,
+            diagnostics: None,
         }
+    }
+
+    pub(crate) fn with_diagnostics(
+        mut self,
+        diagnostics: tokio::sync::watch::Receiver<Option<crate::doctor::RuntimeChecks>>,
+    ) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
+    pub(crate) fn with_release_control(
+        mut self,
+        data: &std::path::Path,
+        stop: tokio::sync::watch::Sender<Option<String>>,
+        pending: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.release_stop = Some((
+            data.join(crate::install::release_upgrade::stop_request(
+                std::process::id(),
+            )),
+            stop,
+        ));
+        self.release_pending = pending;
+        self
     }
 
     /// Serves the Review & Redact page and its code route.
@@ -322,7 +361,7 @@ impl Bus {
         let result = self
             .check_parts(&parts, &mut body, &mut read, transport)
             .await;
-        // A review route may answer without reading its body.
+        // Review and doctor routes may answer without reading their body.
         let unread = result.is_err() || matches!(result, Ok(Reply::Raw(_)));
         if unread && !body.is_end_stream() && !expects_continue(&parts) {
             discard_body(&mut body, read).await;
@@ -342,6 +381,16 @@ impl Bus {
             self.check_host(parts)?;
         }
         let path = parts.uri.path();
+        if self
+            .release_pending
+            .as_ref()
+            .is_some_and(|path| path.exists())
+            && !(path == PAUSE_PATH && parts.method == Method::GET)
+            && path != RELEASE_STOP_PATH
+            && path != DOCTOR_PATH
+        {
+            return Err(Rejection::BUSY);
+        }
         if is_page_path(path) {
             return match (&self.review, transport) {
                 (Some(review), Transport::Http) => Ok(Reply::Raw(
@@ -354,6 +403,34 @@ impl Bus {
         }
         self.check_origin(parts)?;
         self.authorize(parts)?;
+        if path == DOCTOR_PATH {
+            if parts.method != Method::GET {
+                return Err(Rejection::METHOD_NOT_ALLOWED_GET);
+            }
+            let diagnostics = self.diagnostics.as_ref().ok_or(Rejection::NOT_FOUND)?;
+            let diagnostics = diagnostics.borrow();
+            let status = diagnostics.as_ref().ok_or(Rejection::BUSY)?.snapshot();
+            return Ok(Reply::Raw(respond_json(
+                StatusCode::OK,
+                serde_json::to_string(&status).expect("diagnostic status serializes"),
+            )));
+        }
+        if path == RELEASE_STOP_PATH {
+            if parts.headers.contains_key(ORIGIN) {
+                return Err(Rejection::FORBIDDEN_ORIGIN);
+            }
+            if parts.method != Method::POST {
+                return Err(Rejection::METHOD_NOT_ALLOWED);
+            }
+            let (request, stop) = self.release_stop.as_ref().ok_or(Rejection::NOT_FOUND)?;
+            let body = read_capped_body(body, read, 32).await?;
+            let permit = std::fs::read_to_string(request).map_err(|_| Rejection::NOT_FOUND)?;
+            if permit.len() != 32 || body != permit.as_bytes() {
+                return Err(Rejection::NOT_FOUND);
+            }
+            stop.send_replace(Some(permit));
+            return Ok(Reply::Accepted);
+        }
         let review = (path == REVIEW_CODE_PATH)
             .then_some(self.review.as_ref())
             .flatten();

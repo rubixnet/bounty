@@ -59,7 +59,7 @@ pub fn set_token(data_dir: &Path, key: &str) -> io::Result<()> {
 
 /// `WM_SETTINGCHANGE` with `"Environment"`, so Explorer (and anything it
 /// launches next) reloads the user's variables. Best effort.
-fn broadcast_environment_change() {
+pub(super) fn broadcast_environment_change() {
     let area = wide(ENVIRONMENT_KEY);
     let mut result = 0usize;
     // SAFETY: `area` is a live NUL-terminated UTF-16 string for the call's

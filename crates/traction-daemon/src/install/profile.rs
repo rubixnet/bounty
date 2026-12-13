@@ -7,6 +7,7 @@
 //! `*.fish` is fish, anything else is POSIX `sh` (zsh, bash). Rerunning the
 //! installer replaces the block in place instead of adding another.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,17 +82,84 @@ pub enum ProfileError {
 /// Adds (or replaces) the block reading `token_file` in the profile at
 /// `path`, creating the profile if missing. Returns whether it changed.
 pub fn install(path: &Path, token_file: &Path) -> Result<bool, ProfileError> {
-    let original = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(ProfileError::Io(e)),
     };
+    let (original, encoding) = decode(&bytes).map_err(ProfileError::Io)?;
     let updated = with_block(&original, &block(Syntax::of(path), token_file))?;
     if updated == original {
         return Ok(false);
     }
-    replace_file(path, updated.as_bytes()).map_err(ProfileError::Io)?;
+    replace_file(path, &encoding.encode(&updated)).map_err(ProfileError::Io)?;
     Ok(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn uninstall(path: &Path) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    let (original, encoding) = decode(&bytes)?;
+    let mut updated = String::new();
+    let mut inside = false;
+    for line in original.split_inclusive('\n') {
+        inside |= line.trim() == BLOCK_START;
+        if !inside {
+            updated.push_str(line);
+        } else if line.trim() == BLOCK_END {
+            inside = false;
+        }
+    }
+    if inside {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unclosed Traction block",
+        ));
+    }
+    replace_file(path, &encoding.encode(&updated))
+}
+
+pub(super) enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+}
+
+/// Windows PowerShell can create profiles as UTF-16LE with a BOM.
+pub(super) fn decode(bytes: &[u8]) -> io::Result<(Cow<'_, str>, Encoding)> {
+    if let Some(bytes) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete UTF-16 profile",
+            ));
+        }
+        let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        let text = String::from_utf16(&units)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        return Ok((Cow::Owned(text), Encoding::Utf16Le));
+    }
+    let (text, encoding) = match bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        Some(text) => (text, Encoding::Utf8Bom),
+        None => (bytes, Encoding::Utf8),
+    };
+    std::str::from_utf8(text)
+        .map(|text| (Cow::Borrowed(text), encoding))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+impl Encoding {
+    fn encode(&self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf8Bom => [0xef, 0xbb, 0xbf].into_iter().chain(text.bytes()).collect(),
+            Self::Utf16Le => [0xff, 0xfe]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect(),
+        }
+    }
 }
 
 /// The block for `shell`, one line per entry, without line endings.
@@ -227,5 +295,21 @@ mod tests {
         assert!(out.starts_with("Set-Alias g git\r\n\r\n# >>> traction >>>\r\n"));
         assert!(!out.replace("\r\n", "").contains('\n'));
         assert_eq!(with_block(&out, &block).unwrap(), out);
+    }
+
+    #[test]
+    fn powershell_profile_retains_its_utf16_encoding_and_user_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("Microsoft.PowerShell_profile.ps1");
+        let original = "# café\r\nSet-Alias g git\r\n";
+        fs::write(&profile, Encoding::Utf16Le.encode(original)).unwrap();
+        let token_file = Path::new(r"C:\Users\User With Space\.traction\daemon.token");
+        assert!(install(&profile, token_file).unwrap());
+        let patched = fs::read(&profile).unwrap();
+        let (text, encoding) = decode(&patched).unwrap();
+        assert!(matches!(encoding, Encoding::Utf16Le));
+        assert!(text.starts_with(original));
+        assert!(text.contains("User With Space"));
+        assert!(!install(&profile, token_file).unwrap());
     }
 }

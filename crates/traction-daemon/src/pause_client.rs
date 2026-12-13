@@ -48,10 +48,10 @@ pub enum PauseCommand {
 
 /// What a parsed invocation asks for.
 #[derive(Debug, PartialEq, Eq)]
-struct Invocation {
+struct Invocation<'a> {
     method: &'static str,
     path: &'static str,
-    body: &'static str,
+    body: &'a str,
     data_dir: PathBuf,
     port: u16,
     #[cfg(unix)]
@@ -61,7 +61,7 @@ struct Invocation {
 fn parse(
     command: PauseCommand,
     mut args: impl Iterator<Item = OsString>,
-) -> Result<Invocation, String> {
+) -> Result<Invocation<'static>, String> {
     let (mut data_dir, mut port) = (None::<PathBuf>, None::<u16>);
     #[cfg(unix)]
     let mut socket_path = None::<PathBuf>;
@@ -211,13 +211,13 @@ enum Failure {
     NotAnswering,
 }
 
-struct Reply {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 /// Socket first where there is one; loopback HTTP when it cannot connect.
-fn send(invocation: &Invocation, token: &str) -> Result<Reply, Failure> {
+fn send(invocation: &Invocation<'_>, token: &str) -> Result<Reply, Failure> {
     #[cfg(unix)]
     if let Ok(stream) = connect_unix(&invocation.socket_path) {
         stream
@@ -229,7 +229,7 @@ fn send(invocation: &Invocation, token: &str) -> Result<Reply, Failure> {
     send_tcp(invocation, token, IO_TIMEOUT)
 }
 
-fn send_tcp(invocation: &Invocation, token: &str, timeout: Duration) -> Result<Reply, Failure> {
+fn send_tcp(invocation: &Invocation<'_>, token: &str, timeout: Duration) -> Result<Reply, Failure> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, invocation.port));
     let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| Failure::Unreachable)?;
     stream
@@ -240,7 +240,7 @@ fn send_tcp(invocation: &Invocation, token: &str, timeout: Duration) -> Result<R
 }
 
 /// Check the authenticated HTTP bus used by the Harnesses during setup.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn release_install_ready(config: &DaemonConfig) -> bool {
     let request = Invocation {
         method: "GET",
@@ -248,11 +248,28 @@ pub(crate) fn release_install_ready(config: &DaemonConfig) -> bool {
         body: "",
         data_dir: config.data_dir.clone(),
         port: config.http_port,
+        #[cfg(unix)]
         socket_path: config.socket_path.clone(),
     };
     read_token(&config.data_dir).is_ok_and(|token| {
         send_tcp(&request, &token, Duration::from_millis(250))
             .is_ok_and(|reply| reply.status == 200 && describe(&reply.body).is_some())
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn request_release_stop(config: &DaemonConfig, nonce: &str) -> bool {
+    let request = Invocation {
+        method: "POST",
+        path: crate::bus::RELEASE_STOP_PATH,
+        body: nonce,
+        data_dir: config.data_dir.clone(),
+        port: config.http_port,
+        #[cfg(unix)]
+        socket_path: config.socket_path.clone(),
+    };
+    read_token(&config.data_dir).is_ok_and(|token| {
+        send_tcp(&request, &token, Duration::from_secs(1)).is_ok_and(|reply| reply.status == 202)
     })
 }
 
@@ -272,17 +289,15 @@ fn connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::U
 /// One HTTP/1.1 request on `stream`, read to the daemon's close.
 fn exchange(
     mut stream: impl Read + Write,
-    invocation: &Invocation,
+    invocation: &Invocation<'_>,
     token: &str,
 ) -> Result<Reply, Failure> {
-    let request = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    let request = bus_request(
         invocation.method,
         invocation.path,
         invocation.port,
-        invocation.body.len(),
-        invocation.body
+        token,
+        invocation.body,
     );
     stream
         .write_all(request.as_bytes())
@@ -302,7 +317,19 @@ fn exchange(
     parse_reply(&raw).ok_or(Failure::Unreachable)
 }
 
-fn parse_reply(raw: &[u8]) -> Option<Reply> {
+pub(crate) fn bus_request(method: &str, path: &str, port: u16, token: &str, body: &str) -> String {
+    format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method,
+        path,
+        port,
+        body.len(),
+        body,
+    )
+}
+
+pub(crate) fn parse_reply(raw: &[u8]) -> Option<Reply> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&raw[..split]).ok()?;
     let status = head.split_whitespace().nth(1)?.parse().ok()?;

@@ -58,7 +58,7 @@ The installer places `traction`, `traction-daemon`, and `traction-tray` in `~/.l
 
 Reopen your terminal and restart any detected Claude Code or OpenCode sessions to pick up their integration. Codex rollouts are discovered by the daemon. Check startup with `~/.local/bin/traction pause-status`. A clean installation starts unpaired and leaves Visual Proof Mode off. Use `~/.local/bin/traction login` when you want to pair.
 
-The owner-only receipt at `~/.traction/install-linux.json` records installed binaries, login entries, and managed configuration fragments. It stores fingerprints of the managed fragments and tracks whether each was created, pre-existing, or modified. The Claude settings backup is recorded by path without its contents or fingerprint. Re-running the same archive leaves the configured entries in place. A different archive that conflicts with an existing executable is refused.
+The owner-only receipt at `~/.traction/install-linux.json` records installed binaries, login entries, and managed configuration fragments. It stores fingerprints of the managed fragments and tracks whether each was created, pre-existing, or modified. The Claude settings backup is recorded by path without its contents or fingerprint. Re-running the same archive leaves the configured entries in place. Use the same installer command with the newer version tag to upgrade a packaged install.
 
 The release workflow runs the same shell pipeline for a fresh Linux x64 user against the exact assembled artifacts. Its `linux-install-<revision>` artifact records elapsed time from invocation to authenticated HTTP health, the 15-second target, and download conditions. The test measures a cold client fetching from a loopback mirror. Public GitHub download latency depends on the user's network.
 
@@ -76,13 +76,74 @@ Reopen your terminal and restart detected Claude Code and OpenCode sessions to p
 
 macOS can show a background-item notification when LaunchAgents are registered. Gatekeeper can display an approval or block when opening downloaded software, depending on quarantine, native signing and local policy. Releases with `platform_signing: not_performed` have passed checksum verification and may carry ad hoc signatures. The installer leaves macOS security settings and quarantine controls in place. [Login items and background tasks](https://support.apple.com/en-mn/guide/deployment/depdca572563/1/web/1.0) · [Gatekeeper alerts](https://support.apple.com/en-us/102445)
 
-The owner-only receipt at `~/.traction/install-macos.json` records the binaries, LaunchAgents and managed Harness and shell fragments. Rerunning the same release preserves the existing device identity and reuses running LaunchAgents. Existing binaries with different contents cause installation to stop.
+The owner-only receipt at `~/.traction/install-macos.json` records the binaries, LaunchAgents and managed Harness and shell fragments. Rerunning the same release preserves the existing device identity and reuses running LaunchAgents. Use the same installer command with the newer version tag to upgrade a packaged install.
 
 The release workflow runs the published shell pipeline twice in an isolated home on each native macOS architecture before publication. The `macos-install-<target>-<revision>` artifacts report elapsed time from invocation to authenticated HTTP health, the 15-second target, signing state and download conditions. These measurements use fresh client staging and a loopback mirror of the assembled assets on a warm runner disk. They exclude GitHub network latency and interactive Gatekeeper approval time. The same check can be run on a logged-in Mac with no Traction jobs loaded.
 
 ```sh
 python3 scripts/test_macos_install.py /path/to/assembled-release /tmp/macos-install.json
 ```
+
+## Install with Homebrew on macOS
+
+With Homebrew already installed and on your PATH, run this as your regular user on Apple Silicon or Intel. Use the same published tag in both places.
+
+```sh
+curl -fsSL https://github.com/rubixnet/bounty/releases/download/v0.1.0/install-homebrew.sh | sh -s -- v0.1.0
+```
+
+The installer verifies the release's cask against `SHA256SUMS` and registers it in the local `rubixnet/traction` tap. The cask pins the version and both archive checksums. Homebrew chooses the archive for its architecture, verifies it before installing and links `traction`, `traction-daemon` and `traction-tray` into its prefix. The installer then runs the per-user setup and checks authenticated daemon health. The LaunchAgents, Harness support, Pairing and Visual Proof Mode behave as described for the macOS shell installer. Run `traction pause-status` to check tracking. Gatekeeper may pause or block first launch of checksum-only executables. [Gatekeeper alerts](https://support.apple.com/en-us/102445)
+
+The owner-only receipt at `~/.traction/install-homebrew.json` records the Homebrew package and Traction's per-user additions. The standard [uninstall command](#remove-traction) cleans up the user's setup and delegates package removal to Homebrew. With the local tap still registered, you can reinstall with `brew install --cask rubixnet/traction/traction` followed by `traction install homebrew`. To remove the local cask definition, run `brew untap rubixnet/traction` after uninstalling.
+
+The release workflow exercises the published command and removal sequence in an isolated Homebrew prefix on each native architecture. The `homebrew-install-<target>-<revision>` artifacts record seconds from invocation to authenticated HTTP health and compare them with the 15-second target. Homebrew is already available, its API metadata is warm and the package cache is cold. The loopback mirror excludes GitHub network latency. For checksum-only builds the test clears quarantine on the verified executables inside the isolated prefix so that timing excludes interactive Gatekeeper approval. The published installer follows normal macOS Gatekeeper policy. To reproduce on a logged-in Mac with Homebrew and no Traction jobs loaded, run the lifecycle test against assembled assets.
+
+```sh
+python3 scripts/test_homebrew_install.py /path/to/assembled-release /tmp/homebrew-install.json
+```
+
+## Install on Windows x64
+
+Run this in PowerShell as your regular user. Set `$tag` to the published release you want to install.
+
+```powershell
+$tag = 'v0.1.0'; $setup = Invoke-WebRequest -UseBasicParsing "https://github.com/rubixnet/bounty/releases/download/$tag/install-windows.ps1" -ErrorAction Stop; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($setup.RawContentStream.ToArray()))) $tag
+```
+
+The bootstrap checks the versioned ZIP against `SHA256SUMS` before extracting or running the executables. It installs `traction.exe`, `traction-daemon.exe` and `traction-tray.exe` under `%USERPROFILE%\.local\bin`. It registers the daemon and Tray Helper under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, starts the daemon immediately and waits for authenticated loopback health. The Tray Helper starts in a session with a Windows desktop shell. In a headless session its login item makes it available at the next desktop login.
+
+Reopen your terminal and restart detected Claude Code and OpenCode sessions to pick up the per-user `TRACTION_TOKEN` environment setting. The daemon discovers Codex rollouts through its existing tailer. Check tracking with `& "$env:USERPROFILE\.local\bin\traction.exe" pause-status`. A fresh install is unpaired and leaves Visual Proof Mode off. Pair with `& "$env:USERPROFILE\.local\bin\traction.exe" login --server <url>`.
+
+The owner-only receipt at `%USERPROFILE%\.traction\install-windows.json` records the three binaries, the named HKCU values, Claude's Traction hooks and backup, OpenCode's plugin file, the Harness command files and any token blocks in existing shell profiles. It fingerprints the managed fragments and records whether each was created, pre-existing or modified. The receipt contains the backup path and omits its contents. A rerun reuses a healthy daemon and preserves user registry values and edited configuration. Use the same installer command with the newer version tag to upgrade a packaged install.
+
+The release workflow uses a new standard Windows account with spaces in its profile path and publishes a `windows-install-<revision>` timing report. It measures the one-liner from PowerShell launch to authenticated HTTP health with fresh download staging, the exact assembled assets on a loopback HTTP mirror and a warm runner disk. The report compares the elapsed time with 15 seconds and records whether a desktop shell was available for the Tray Helper. Public download time also depends on the user's connection. For desktop evidence, run the same test on a disposable standard account with a space in its profile path, signed into the Windows desktop.
+
+```powershell
+python scripts/test_windows_install.py C:\path\to\assembled-release C:\path\to\windows-install.json
+```
+
+## Upgrade and recovery
+
+Rerun the versioned shell, PowerShell or Homebrew installer from the channel that owns your current package. Supply the new release tag in both the download URL and the command argument. The Homebrew bootstrap coordinates the upgrade and asks Homebrew to switch the cask and its links.
+
+The installer verifies the incoming package before shutting down the daemon. It waits for the writer and daemon lock, stops the Tray Helper, and saves a recovery point before the incoming daemon can migrate SQLite. The snapshot includes SQLite and WAL, the Device Signing Key, Pairing, and the encrypted Vault. Exports and the user's Harness and shell configuration stay in place. Existing installs with no receipt can be adopted when the package and login entries establish ownership.
+
+A failed authenticated health check restores the previous package and local state, then starts it again. If the installer is interrupted, rerun the same channel's installer to recover and retry. The owner-only recovery state in `~/.traction/release-upgrade` (or `%USERPROFILE%\.traction\release-upgrade` on Windows) contains private device data. Keep it in place until recovery finishes.
+
+Early Windows builds without cooperative shutdown must already be stopped gracefully before their executables can be replaced. During an upgrade the installer waits for a confirmed flush and leaves an older headless daemon running if it cannot request that shutdown.
+
+## Remove Traction
+
+Run these commands as the user who installed Traction.
+
+```sh
+traction uninstall --dry-run
+traction uninstall
+```
+
+The preview lists what the installer receipt proves Traction owns and what needs manual review. Removal waits for the running daemon to confirm its writer flushed, stops the Tray Helper, disables owned login entries and removes verified software and integrations. If an older daemon cannot confirm a flush, stop it gracefully before retrying. For a custom installation, pass `--data-dir <path>` to both commands and add `--port <n>` if its daemon uses a custom port.
+
+The command keeps SQLite history, the Vault, device keys, Pairing, exports and the Claude Code settings backup. It keeps edited or pre-existing entries, including manually configured OpenCode JSON registrations. Earlier standalone installers did not record ownership, so review any legacy entries reported by the preview. Rerun the same command after an interruption. If the installed command has already disappeared, you can run it from a verified unpacked release archive. Reinstall to resume with the same identity and history.
 
 ## Release evidence
 
@@ -164,3 +225,11 @@ python3 scripts/release.py build aarch64-apple-darwin /tmp/traction-target-relea
 ```
 
 Local evidence marks a dirty checkout explicitly. CI requires a clean checkout to report the exact corresponding revision.
+
+## Diagnose an installation
+
+Run `traction doctor` for a shareable report or `traction doctor --json` for the same checks in a versioned JSON report. Both formats include a status, a reason code and guidance for each check. Exit status 0 means the checks are healthy or informational, 1 means a check needs attention, and 2 means the command arguments are invalid.
+
+Doctor checks the authenticated Local Ingestion Bus, per-user login entries, the configured Tray Helper, Claude Code hooks, the OpenCode plugin, and the Codex and fallback workers. It also reports the Telemetry Tier, Visual Proof Mode and capture capability, local Pairing credentials, and the daemon's most recent local sync state. An unpaired device, absent optional Harnesses, Visual Proof Mode being off, supported reductions in telemetry, and a locally buffered upload are informational.
+
+The command works offline and leaves the profile untouched. It queries only the local daemon, and its report contains no paths, account names, tokens or activity. If the daemon cannot answer, doctor still checks the local installation files and reports live worker state as unchecked. Use `traction doctor --help` for overrides when diagnosing a non-default profile or listener.

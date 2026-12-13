@@ -11,6 +11,7 @@ import platform
 import plistlib
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -18,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from test_release_upgrade import bus_stop, exercise_upgrade, wait_for as wait_for_upgrade
 
 
 DAEMON = "dev.traction.daemon"
@@ -144,7 +147,15 @@ def assert_harnesses_record(data, token, project, rollout):
     wait_for(harness_events)
 
 
-def exercise(base, tag, archive, target, home, domain):
+def process_ids(program):
+    if not program.exists():
+        return ()
+    proc = subprocess.run(["/usr/sbin/lsof", "-t", str(program.resolve())],
+                          capture_output=True, text=True, timeout=5)
+    return tuple(sorted({int(line) for line in proc.stdout.splitlines()}))
+
+
+def exercise(base, tag, archive, target, home, domain, fixtures):
     data = home / ".traction"
     bin_dir = home / ".local/bin"
     agents = home / "Library/LaunchAgents"
@@ -218,6 +229,42 @@ def exercise(base, tag, archive, target, home, domain):
     assert agent_pid(domain, TRAY, agents) == tray_pid
     assert [path.read_bytes() for path in installed] == original
     assert foreign.read_bytes() == foreign_bytes
+    if fixtures.is_dir():
+        def command(version):
+            return ["/bin/bash", "-o", "pipefail", "-c",
+                    'curl -fsSL "$TRACTION_RELEASE_BASE_URL/$1/install-macos.sh" | sh -s -- "$1"',
+                    "upgrade-test", version]
+
+        exercise_upgrade(
+            fixtures, archive.parent.parent, tag, command,
+            lambda _: env | {"TRACTION_RELEASE_BASE_URL": base}, data, cli,
+            lambda: process_ids(bin_dir / "traction-daemon"),
+            [claude, profile, opencode, plugin, *jobs], receipt_file,
+        )
+        assert len(wait_for(lambda: process_ids(bin_dir / "traction-tray"))) == 1
+
+    later = json.loads(claude.read_text())
+    later["env"]["LATER_EDIT"] = "preserved"
+    claude.write_text(json.dumps(later))
+    daemon_pids = process_ids(bin_dir / "traction-daemon")
+    tray_pids = process_ids(bin_dir / "traction-tray")
+    preview = run(cli, "uninstall", "--dry-run", env=env)
+    assert all(str(path) in preview for path in (cli, *jobs, claude, profile, plugin))
+    assert process_ids(bin_dir / "traction-daemon") == daemon_pids
+    assert process_ids(bin_dir / "traction-tray") == tray_pids
+    state = {path: path.read_bytes() for path in (data / "signing.key", data / "daemon.token")}
+    run(cli, "uninstall", env=env)
+    assert not process_ids(bin_dir / "traction-daemon") and not process_ids(bin_dir / "traction-tray")
+    assert all(launchctl("print", f"{domain}/{label}").returncode != 0 for label in (DAEMON, TRAY))
+    assert not any(path.exists() for path in [*jobs, receipt_file, plugin, cli])
+    assert json.loads(claude.read_text()) == {
+        "env": {"USER_SETTING": CANARY, "LATER_EDIT": "preserved"}, "hooks": {"SessionStart": [existing_hook]},
+    }
+    assert profile.read_text().rstrip() == shell_entry.rstrip()
+    assert foreign.read_bytes() == foreign_bytes
+    install(base, tag, env)
+    assert all(path.read_bytes() == contents for path, contents in state.items())
+    assert bus_request("GET", "/v1/pause", token)[0] == 200
     return cold
 
 
@@ -225,6 +272,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--require-upgrade", action="store_true")
     args = parser.parse_args()
     assert os.geteuid() != 0 and platform.system() == "Darwin"
     domain = f"gui/{os.getuid()}"
@@ -239,6 +287,9 @@ def main():
     target = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}[platform.machine()]
     record = next(entry for entry in manifest["targets"] if entry["target"] == target)
     name = f"traction-{tag}-{target}.tar.gz"
+    fixtures = args.release / "upgrade-fixtures" / target
+    if args.require_upgrade:
+        assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
     # macOS Unix sockets have a 103-byte path limit. The system's per-user
     # temporary folder can already consume most of that with a nested home.
     with tempfile.TemporaryDirectory(prefix="tr-install-", dir="/tmp") as tmp:
@@ -257,9 +308,18 @@ def main():
                 match = re.search(r"port (\d+)", server.stdout.readline())
                 assert match, "loopback release mirror did not start"
                 base = f"http://127.0.0.1:{match[1]}"
-                cold = exercise(base, tag, assets / name, target, home, domain)
+                cold = exercise(base, tag, assets / name, target, home, domain, fixtures)
             finally:
                 server.terminate()
+                bin_dir = home / ".local/bin"
+                for pid in process_ids(bin_dir / "traction-daemon"):
+                    if (home / ".traction/release-upgrade").exists():
+                        os.kill(pid, signal.SIGKILL)
+                    else:
+                        bus_stop(home / ".traction", pid)
+                for pid in process_ids(bin_dir / "traction-tray"):
+                    os.kill(pid, signal.SIGTERM)
+                wait_for_upgrade(lambda: not process_ids(bin_dir / "traction-daemon"))
                 for label in (TRAY, DAEMON):
                     if launchctl("print", f"{domain}/{label}").returncode == 0:
                         agent_pid(domain, label, home / "Library/LaunchAgents")
@@ -277,8 +337,10 @@ def main():
         "checks": ["altered archive refused", "matching executable architecture", "authenticated HTTP health",
                    "running daemon and Aqua Tray Helper", "real Claude, OpenCode and Codex ingestion",
                    "visual proof off and unpaired", "preserved shell, Harness and login entries",
-                   "idempotent rerun and owner-only receipt"],
+                   "idempotent rerun and owner-only receipt", "preview, uninstall and reinstall"],
     }
+    if fixtures.is_dir():
+        report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(args.report.read_text(), end="")
 

@@ -27,6 +27,7 @@ TARGETS = {
     "x86_64-pc-windows-msvc": ("Windows", "x86_64"),
 }
 ARTIFACT_PREFIX = "release-target-"
+RELEASE_DOWNLOADS = "https://github.com/rubixnet/bounty/releases/download"
 SIGNED_PLATFORMS = {
     "Darwin": ("developer_id_notarized", "codesign"),
     "Windows": ("authenticode_verified", "signtool"),
@@ -309,6 +310,32 @@ def verify_signing_evidence(record, system, target):
     raise ValueError(f"invalid platform signing evidence for {target}")
 
 
+def homebrew_cask(version, checksums):
+    targets = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+    arm, intel = (archive_names(version, target)[0] for target in targets)
+    return f'''cask "traction" do
+  version "{version}"
+  on_arm do
+    sha256 "{checksums[arm]}"
+    url "{RELEASE_DOWNLOADS}/v{version}/{arm}"
+  end
+  on_intel do
+    sha256 "{checksums[intel]}"
+    url "{RELEASE_DOWNLOADS}/v{version}/{intel}"
+  end
+  name "Traction"
+  desc "Passive time tracking for AI-assisted work"
+  homepage "https://github.com/rubixnet/bounty"
+
+  binary "traction"
+  binary "traction-daemon"
+  binary "traction-tray"
+
+  caveats "Run traction install homebrew to set up this user. Run traction uninstall homebrew before brew uninstall."
+end
+'''
+
+
 def assemble(identity, downloads, output):
     output.mkdir(parents=True)
     records = []
@@ -335,10 +362,13 @@ def assemble(identity, downloads, output):
     manifest = output / "release.json"
     manifest.write_text(json.dumps({**identity, "targets": records}, indent=2) + "\n", encoding="utf-8")
     checksums[manifest.name] = sha256(manifest)
-    for name in ("install-linux.sh", "install-macos.sh"):
+    for name in ("install-linux.sh", "install-macos.sh", "install-homebrew.sh", "install-windows.ps1"):
         installer = output / name
         shutil.copyfile(ROOT / "scripts" / name, installer)
         checksums[name] = sha256(installer)
+    cask = output / "traction.rb"
+    cask.write_text(homebrew_cask(identity["version"], checksums), encoding="ascii", newline="\n")
+    checksums[cask.name] = sha256(cask)
     (output / "SHA256SUMS").write_text(
         "".join(f"{checksum}  {name}\n" for name, checksum in sorted(checksums.items())),
         encoding="ascii", newline="\n",

@@ -29,12 +29,14 @@ pub struct CommandsOutcome {
     pub foreign: Vec<PathBuf>,
 }
 
-/// Writes both command files into `dir`. A file is (re)written only when it
-/// is missing or carries [`COMMAND_MARKER`].
-pub fn install(dir: &Path) -> io::Result<CommandsOutcome> {
+/// Writes allowed command files into `dir` when missing or Traction-marked.
+pub fn install(dir: &Path, may_change: impl Fn(&Path) -> bool) -> io::Result<CommandsOutcome> {
     let mut outcome = CommandsOutcome::default();
     for command in Command::ALL {
         let path = dir.join(command.file_name);
+        if !may_change(&path) {
+            continue;
+        }
         let contents = file_contents(command);
         match fs::read_to_string(&path) {
             Ok(existing) if existing == contents => {}

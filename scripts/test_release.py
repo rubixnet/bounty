@@ -14,6 +14,7 @@ import zipfile
 import release_signing
 from release import (
     ARTIFACT_PREFIX,
+    RELEASE_DOWNLOADS,
     TARGETS,
     archive_names,
     assemble,
@@ -91,12 +92,24 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual({entry["target"] for entry in identity["targets"]}, set(TARGETS))
         sums = dict(line.split("  ")[::-1]
                     for line in (output / "SHA256SUMS").read_text().splitlines())
-        self.assertEqual(len(sums), 11)
+        self.assertEqual(len(sums), 14)
         self.assertIn("install-linux.sh", sums)
         self.assertIn("install-macos.sh", sums)
+        self.assertIn("install-homebrew.sh", sums)
+        self.assertIn("install-windows.ps1", sums)
+        self.assertIn("traction.rb", sums)
         self.assertEqual(
             sums, {path.name: sha256(path) for path in output.iterdir() if path.name != "SHA256SUMS"}
         )
+        cask = (output / "traction.rb").read_text()
+        self.assertIn('version "0.1.0"', cask)
+        for arch, target in (("arm", "aarch64-apple-darwin"), ("intel", "x86_64-apple-darwin")):
+            archive = archive_names(self.identity["version"], target)[0]
+            self.assertIn(
+                f'on_{arch} do\n    sha256 "{sums[archive]}"\n'
+                f'    url "{RELEASE_DOWNLOADS}/v0.1.0/{archive}"\n  end',
+                cask,
+            )
 
     def test_assembly_refuses_evidence_from_another_revision(self):
         downloads = self.target_evidence()

@@ -1,16 +1,12 @@
 //! Per-user setup from a verified Unix release archive.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "linux")]
 use super::autostart::linux;
@@ -19,25 +15,36 @@ use super::autostart::macos;
 use super::autostart::{AutostartInstall, TRAY_FILE};
 use super::claude_code::ClaudeCodeInstall;
 use super::opencode::{OpenCodeInstall, PLUGIN_FILE};
-use super::{profile, settings};
-use crate::claude_code::pause::Command as HarnessCommand;
+use super::release_receipt::{Kind, Receipt, harness_files, snapshot};
+use super::release_upgrade::{self, Programs, Upgrade, install_lock};
+use super::settings;
 use crate::config::DaemonConfig;
-use crate::fsutil::{write_executable, write_owner_only};
+use crate::fsutil::write_executable;
 use crate::pause_client::release_install_ready;
+
+#[cfg(target_os = "macos")]
+pub mod homebrew;
 
 const EXECUTABLES: [&str; 3] = ["traction", "traction-daemon", TRAY_FILE];
 #[cfg(target_os = "linux")]
 const INSTALLER: &str = "install-linux";
 #[cfg(target_os = "macos")]
 const INSTALLER: &str = "install-macos";
-const SCHEMA: u32 = 1;
 
 pub fn run() -> Result<(), String> {
-    // SAFETY: geteuid has no arguments and only reads the process credentials.
-    if unsafe { libc::geteuid() } == 0 {
-        return Err("run the installer as your regular user".into());
+    let config = user_config()?;
+    let _lock = install_lock(&config.data_dir)?;
+    #[cfg(target_os = "macos")]
+    if config
+        .data_dir
+        .join(homebrew::RECEIPT)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return Err(
+            "Traction's per-user setup belongs to Homebrew; use the Homebrew installer".into(),
+        );
     }
-    let config = DaemonConfig::default_for_user().map_err(|e| e.to_string())?;
     let home = config
         .data_dir
         .parent()
@@ -45,35 +52,105 @@ pub fn run() -> Result<(), String> {
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     let source = program.parent().ok_or("cannot find the unpacked archive")?;
     let bin = home.join(".local/bin");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&config.data_dir)
-        .map_err(|e| format!("cannot create Traction's data folder: {e}"))?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(config.data_dir.join(format!("{INSTALLER}.lock")))
-        .map_err(|e| e.to_string())?;
-    lock.try_lock()
-        .map_err(|e| format!("cannot take the release install lock: {e}"))?;
-
+    let programs = Programs {
+        bin: &bin,
+        names: EXECUTABLES,
+    };
+    let log = if cfg!(target_os = "linux") {
+        "install-linux.log"
+    } else {
+        "install-macos.log"
+    };
+    let restart = |permit: Option<&str>| {
+        let mut child = release_upgrade::launch(&programs.daemon(), &config.data_dir, log, permit)?;
+        release_upgrade::health(&config, &mut child)?;
+        start_upgraded_tray(programs, &config);
+        Ok(())
+    };
+    if release_upgrade::shell(
+        Upgrade {
+            config: &config,
+            channel: INSTALLER,
+            receipt_file: Receipt::FILE,
+            log,
+        },
+        source,
+        programs,
+        || legacy_login(programs),
+        restart,
+        || start_upgraded_tray(programs, &config),
+    )? {
+        println!("Traction upgraded at {}", bin.display());
+        return Ok(());
+    }
     let mut receipt = Receipt::load(&config.data_dir)?;
     install_binaries(source, &bin, &mut receipt)?;
+    setup_user(&bin, &config, &mut receipt)
+}
 
+fn user_config() -> Result<DaemonConfig, String> {
+    // SAFETY: geteuid has no arguments and only reads the process credentials.
+    if unsafe { libc::geteuid() } == 0 {
+        return Err("run the installer as your regular user".into());
+    }
+    DaemonConfig::default_for_user().map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn legacy_login(programs: Programs<'_>) -> Result<bool, String> {
+    let login = AutostartInstall::for_user().map_err(|e| e.to_string())?;
+    Ok(fs::read_to_string(
+        login
+            .config_home
+            .join("systemd/user")
+            .join(linux::UNIT_NAME),
+    )
+    .is_ok_and(|rule| rule == linux::unit_file(&programs.daemon()))
+        && fs::read_to_string(
+            login
+                .config_home
+                .join("autostart")
+                .join(linux::DESKTOP_NAME),
+        )
+        .is_ok_and(|rule| rule == linux::desktop_file(&programs.tray())))
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_login(programs: Programs<'_>) -> Result<bool, String> {
+    let login = AutostartInstall::for_user().map_err(|e| e.to_string())?;
+    Ok([
+        (macos::DAEMON_LABEL, programs.daemon()),
+        (macos::TRAY_LABEL, programs.tray()),
+    ]
+    .into_iter()
+    .all(|(label, target)| {
+        macos::agent_points_to(
+            &login.launch_agents_dir.join(format!("{label}.plist")),
+            &target,
+        )
+    }))
+}
+
+fn start_upgraded_tray(programs: Programs<'_>, config: &DaemonConfig) {
+    #[cfg(target_os = "linux")]
+    start_linux_tray(&programs.tray(), config);
+    #[cfg(target_os = "macos")]
+    if macos::gui_domain().is_some() {
+        let _ = launch(&programs.tray(), &config.data_dir);
+    }
+}
+
+fn setup_user(bin: &Path, config: &DaemonConfig, receipt: &mut Receipt) -> Result<(), String> {
     let mut autostart = AutostartInstall::for_user().map_err(|e| e.to_string())?;
     autostart.daemon_program = bin.join("traction-daemon");
     autostart.tray_program = bin.join(TRAY_FILE);
     autostart.load = false;
-    register_and_start(&autostart, &config, &mut receipt)?;
+    register_and_start(&autostart, config, receipt)?;
 
     // Codex uses the daemon's rollout tailer, including for sessions created
     // after setup. There is no Codex configuration step.
-    let claude = install_claude(&mut receipt);
-    let opencode = install_opencode(&mut receipt);
+    let claude = install_claude(receipt);
+    let opencode = install_opencode(receipt);
     for result in [&claude, &opencode] {
         if let Err(why) = result {
             eprintln!("Traction install: {why}");
@@ -134,7 +211,7 @@ fn register_and_start(
         None
     };
     wait_for_health(config, child)?;
-    start_linux_tray(autostart, config);
+    start_linux_tray(&autostart.tray_program, config);
     Ok(())
 }
 
@@ -151,10 +228,9 @@ fn register_and_start(
         (Kind::LoginFile, tray.clone()),
     ];
     let before = snapshot(&login)?;
-    let report = autostart
-        .install_release_agents(config)
-        .map_err(|e| e.to_string())?;
+    let report = autostart.install_release_agents(config);
     receipt.record(&login, before)?;
+    let report = report.map_err(|e| e.to_string())?;
     print!("{report}");
     warnings(&report.warnings);
 
@@ -200,12 +276,12 @@ fn wait_for_health(config: &DaemonConfig, mut child: Option<Child>) -> Result<()
 }
 
 #[cfg(target_os = "linux")]
-fn start_linux_tray(autostart: &AutostartInstall, config: &DaemonConfig) {
+fn start_linux_tray(program: &Path, config: &DaemonConfig) {
     if ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
     {
-        let tray = launch(&autostart.tray_program, &config.data_dir).and_then(|mut process| {
+        let tray = launch(program, &config.data_dir).and_then(|mut process| {
             thread::sleep(Duration::from_millis(100));
             match process.try_wait().map_err(|e| e.to_string())? {
                 Some(status) if !status.success() => Err(format!("Tray Helper exited ({status})")),
@@ -252,21 +328,12 @@ fn install_binaries(source: &Path, bin: &Path, receipt: &mut Receipt) -> Result<
 }
 
 fn launch(program: &Path, data: &Path) -> Result<Child, String> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(data.join(format!("{INSTALLER}.log")))
-        .map_err(|e| e.to_string())?;
-    Command::new(program)
-        .current_dir(data)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log)
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", program.display()))
+    let log = if cfg!(target_os = "linux") {
+        "install-linux.log"
+    } else {
+        "install-macos.log"
+    };
+    release_upgrade::launch(program, data, log, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -312,7 +379,7 @@ fn install_claude(receipt: &mut Receipt) -> Result<(), String> {
     let backup = config_dir.join(format!("settings.json{}", settings::BACKUP_SUFFIX));
     files.push((Kind::ClaudeBackup, backup));
     let before = snapshot(&files)?;
-    let report = install.run();
+    let report = install.run_with(receipt.allowed_changes(&files, &before));
     receipt.record(&files, before)?;
     print!("{}", report.map_err(|e| e.to_string())?);
     Ok(())
@@ -330,7 +397,7 @@ fn install_opencode(receipt: &mut Receipt) -> Result<(), String> {
         install.plugins_dir().join(PLUGIN_FILE),
     ));
     let before = snapshot(&files)?;
-    let report = install.run();
+    let report = install.run_with(receipt.allowed_changes(&files, &before));
     receipt.record(&files, before)?;
     print!("{}", report.map_err(|e| e.to_string())?);
     Ok(())
@@ -380,228 +447,15 @@ fn use_login_profile(profiles: &mut Vec<PathBuf>, data_dir: &Path) {
     }
 }
 
-fn harness_files(commands: &Path, profiles: &[PathBuf]) -> Vec<Candidate> {
-    HarnessCommand::ALL
-        .iter()
-        .map(|command| (Kind::Command, commands.join(command.file_name)))
-        .chain(
-            profiles
-                .iter()
-                .cloned()
-                .map(|path| (Kind::TokenBlock, path)),
-        )
-        .collect()
-}
-
 fn warnings(warnings: &[String]) {
     for warning in warnings {
         eprintln!("Traction install: {warning}");
     }
 }
 
-type Candidate = (Kind, PathBuf);
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    Binary,
-    LoginFile,
-    LoginLink,
-    ClaudeHooks,
-    ClaudeBackup,
-    Command,
-    #[serde(rename = "opencode_plugin", alias = "open_code_plugin")]
-    OpenCodePlugin,
-    TokenBlock,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Origin {
-    Created,
-    PreExisting,
-    Modified,
-}
-
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-struct Fingerprint {
-    target: PathBuf,
-    sha256: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Entry {
-    kind: Kind,
-    path: PathBuf,
-    origin: Origin,
-    fingerprint: Fingerprint,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Receipt {
-    #[serde(skip)]
-    dir: PathBuf,
-    schema: u32,
-    version: String,
-    entries: Vec<Entry>,
-}
-
-impl Receipt {
-    #[cfg(target_os = "linux")]
-    const FILE: &str = "install-linux.json";
-    #[cfg(target_os = "macos")]
-    const FILE: &str = "install-macos.json";
-
-    fn load(dir: &Path) -> Result<Self, String> {
-        let version = env!("CARGO_PKG_VERSION");
-        let mut receipt = match fs::read(dir.join(Self::FILE)) {
-            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
-                .map_err(|e| format!("invalid {}: {e}", Self::FILE))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self {
-                dir: dir.to_owned(),
-                schema: SCHEMA,
-                version: version.to_owned(),
-                entries: Vec::new(),
-            },
-            Err(e) => return Err(format!("cannot read {}: {e}", Self::FILE)),
-        };
-        if receipt.schema != SCHEMA || receipt.version != version {
-            return Err(format!(
-                "existing {} is for a different installer or release version",
-                Self::FILE
-            ));
-        }
-        receipt.dir = dir.to_owned();
-        Ok(receipt)
-    }
-
-    fn record(
-        &mut self,
-        files: &[Candidate],
-        before: Vec<Option<Fingerprint>>,
-    ) -> Result<(), String> {
-        for (((kind, path), before), after) in files.iter().zip(before).zip(snapshot(files)?) {
-            let index = self
-                .entries
-                .iter()
-                .position(|entry| entry.kind == *kind && entry.path == *path);
-            let previous = index.map(|index| self.entries.remove(index));
-            if let Some(fingerprint) = after {
-                let origin = match before {
-                    Some(old)
-                        if previous
-                            .as_ref()
-                            .is_some_and(|entry| entry.fingerprint == old) =>
-                    {
-                        previous.expect("matching receipt entry").origin
-                    }
-                    None => Origin::Created,
-                    Some(old) if old == fingerprint && previous.is_none() => Origin::PreExisting,
-                    Some(_) => Origin::Modified,
-                };
-                let entry = Entry {
-                    kind: *kind,
-                    path: path.clone(),
-                    origin,
-                    fingerprint,
-                };
-                self.entries
-                    .insert(index.unwrap_or(self.entries.len()), entry);
-            }
-        }
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        write_owner_only(&self.dir, Self::FILE, &bytes)
-            .map_err(|e| format!("cannot write {}: {e}", Self::FILE))
-    }
-}
-
-fn snapshot(files: &[Candidate]) -> Result<Vec<Option<Fingerprint>>, String> {
-    files
-        .iter()
-        .map(|(kind, path)| {
-            fingerprint(*kind, path).map_err(|e| format!("cannot inspect {}: {e}", path.display()))
-        })
-        .collect()
-}
-
-fn fingerprint(kind: Kind, path: &Path) -> io::Result<Option<Fingerprint>> {
-    if kind == Kind::LoginLink {
-        return match fs::read_link(path) {
-            Ok(target) => Ok(Some(Fingerprint {
-                target,
-                sha256: None,
-            })),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        };
-    }
-    let target = match fs::canonicalize(path) {
-        Ok(target) if target.is_file() => target,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a regular file",
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if kind == Kind::ClaudeBackup {
-        // The existing backup can hold the user's original credentials.
-        return Ok(Some(Fingerprint {
-            target,
-            sha256: None,
-        }));
-    }
-    let bytes = fs::read(&target)?;
-    let fragment = match kind {
-        Kind::TokenBlock => token_blocks(&bytes),
-        Kind::ClaudeHooks => claude_hooks(&bytes),
-        _ => Some(bytes),
-    };
-    Ok(fragment.map(|bytes| Fingerprint {
-        target,
-        sha256: Some(
-            Sha256::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        ),
-    }))
-}
-
-fn token_blocks(bytes: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut inside = false;
-    let mut block = Vec::new();
-    for line in text.lines() {
-        inside |= line.trim() == profile::BLOCK_START;
-        if inside {
-            block.extend_from_slice(line.as_bytes());
-            block.push(b'\n');
-            inside = line.trim() != profile::BLOCK_END;
-        }
-    }
-    (!block.is_empty()).then_some(block)
-}
-
-fn claude_hooks(bytes: &[u8]) -> Option<Vec<u8>> {
-    let settings = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    let mut hooks = Vec::new();
-    for (event, groups) in settings.get("hooks")?.as_object()? {
-        for group in groups.as_array().into_iter().flatten() {
-            for hook in group["hooks"].as_array().into_iter().flatten() {
-                if hook["url"].as_str().is_some_and(settings::is_traction_url) {
-                    hooks.push((event, &group["matcher"], hook));
-                }
-            }
-        }
-    }
-    (!hooks.is_empty()).then(|| serde_json::to_vec(&hooks).expect("hooks serialize"))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::release_receipt::Origin;
     use super::*;
 
     #[test]

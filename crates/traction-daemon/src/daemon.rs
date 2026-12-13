@@ -54,6 +54,8 @@ use crate::{http, log, storage};
 /// A running daemon. Dropping it performs the same graceful shutdown.
 pub struct DaemonHandle {
     local_addr: SocketAddr,
+    release_stop: tokio::sync::watch::Receiver<Option<String>>,
+    data_dir: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     server: Option<JoinHandle<()>>,
     /// The Claude transcript tailer (absent without a Claude config dir).
@@ -95,6 +97,9 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         LockError::AlreadyRunning => StartError::AlreadyRunning,
         LockError::Io(error) => StartError::Lock(error),
     })?;
+    let release_pending =
+        crate::install::release_upgrade::pending(&config.data_dir).map_err(StartError::Upgrade)?;
+    let (release_stop, release_stop_requested) = tokio::sync::watch::channel(None);
     let token = BusToken::load_or_create(&config.data_dir).map_err(StartError::Token)?;
     let device_secret =
         DeviceSecret::load_or_create(&config.data_dir).map_err(StartError::DeviceSecret)?;
@@ -288,6 +293,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     };
 
     let hints = tailer_thread.as_ref().map(tailer::hints);
+    let (diagnostics, diagnostic_status) = tokio::sync::watch::channel(None);
     let control = router_sender.clone();
     let review = Arc::new(crate::review::Review::new(
         config.data_dir.clone(),
@@ -296,6 +302,8 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     ));
     let bus = Arc::new(
         Bus::new(token, router_sender, local_addr.port())
+            .with_release_control(&config.data_dir, release_stop, release_pending.clone())
+            .with_diagnostics(diagnostic_status)
             .with_transcript_hints(hints)
             .with_symbols(symbols)
             .with_review(review),
@@ -403,6 +411,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             writer_sender,
             config.sync.clone(),
             device_pause,
+            release_pending,
         ) {
             Ok(thread) => Some(thread),
             Err(error) => {
@@ -414,8 +423,19 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         None
     };
 
+    diagnostics.send_replace(Some(crate::doctor::RuntimeChecks {
+        claude_tail: tailer_thread.as_ref().map(|thread| thread.health.clone()),
+        codex_tail: codex_thread.as_ref().map(|thread| thread.health.clone()),
+        opencode_poll: opencode_thread.as_ref().map(|thread| thread.health.clone()),
+        presence: presence.as_ref().map(|sensor| sensor.tier.clone()),
+        sync: sync_thread.as_ref().map(|thread| thread.health.clone()),
+        capture: capture.is_some(),
+    }));
+
     Ok(DaemonHandle {
         local_addr,
+        release_stop: release_stop_requested,
+        data_dir: config.data_dir,
         shutdown: Some(shutdown_tx),
         server: Some(server),
         tailer: tailer_thread,
@@ -545,6 +565,25 @@ impl DaemonHandle {
         answer.blocking_recv().ok()?.ok()
     }
 
+    #[doc(hidden)]
+    pub async fn release_stop_requested(&mut self) -> String {
+        if let Ok(permit) = self.release_stop.wait_for(Option::is_some).await {
+            return permit.as_ref().expect("checked permit").clone();
+        }
+        std::future::pending().await
+    }
+
+    #[doc(hidden)]
+    pub fn shutdown_for_release(mut self, permit: &str) -> Result<(), String> {
+        self.stop().map_err(|error| error.to_string())?;
+        crate::fsutil::write_owner_only(
+            &self.data_dir,
+            &crate::install::release_upgrade::stop_receipt(std::process::id()),
+            permit.as_bytes(),
+        )
+        .map_err(|error| format!("cannot confirm the daemon flushed: {error}"))
+    }
+
     /// Stops accepting requests, commits every accepted Traction Event and
     /// waits for all daemon threads to finish.
     pub fn shutdown(mut self) -> Result<(), ShutdownError> {
@@ -644,6 +683,7 @@ pub enum StartError {
     AlreadyRunning,
     /// The single-instance lock could not be created or checked.
     Lock(io::Error),
+    Upgrade(io::Error),
     Token(io::Error),
     /// `device.secret` could not be read or created, or is malformed (it is
     /// never replaced, since that would change every `dir:` Project ID).
@@ -681,6 +721,7 @@ impl fmt::Display for StartError {
             Self::AlreadyRunning => {
                 f.write_str("another Traction daemon is already running for this data folder")
             }
+            Self::Upgrade(e) => write!(f, "{e}"),
             Self::Lock(e) => write!(f, "cannot take the single-instance lock: {e}"),
             Self::Token(e) => write!(f, "cannot read or create daemon.token: {e}"),
             Self::DeviceSecret(e) => write!(f, "cannot read or create device.secret: {e}"),
@@ -713,6 +754,7 @@ impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::DataDir(e)
+            | Self::Upgrade(e)
             | Self::Lock(e)
             | Self::Token(e)
             | Self::DeviceSecret(e)

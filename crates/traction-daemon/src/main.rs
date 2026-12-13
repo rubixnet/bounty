@@ -13,6 +13,9 @@
 //!
 //! Subcommands:
 //! - `--version` prints the packaged version without starting the daemon.
+//! - `doctor [--json]` reports local installation health without making changes.
+//! - `uninstall [--dry-run] [--data-dir <path>] [--port <n>]` removes the
+//!   per-user installation and keeps local history, Pairing and exports.
 //! - `pause [30m|2h]`, `resume` and `pause-status` (each with the usual
 //!   `--data-dir`, `--port` and, on macOS/Linux, `--socket-path`) drive the
 //!   running daemon's Device Pause over its bus (Unix socket first, else
@@ -108,14 +111,29 @@ fn run() -> Result<(), String> {
         }
         Some("uninstall") => {
             args.next();
-            if args.next().as_ref().and_then(|arg| arg.to_str()) != Some("autostart") {
-                return Err(INSTALL_USAGE.to_owned());
+            match args.peek().and_then(|arg| arg.to_str()) {
+                Some("autostart") => {
+                    args.next();
+                    return autostart(false, args);
+                }
+                #[cfg(target_os = "macos")]
+                Some("homebrew") => {
+                    args.next();
+                    if args.next().is_some() {
+                        return Err("usage: traction uninstall homebrew".into());
+                    }
+                    return traction_daemon::uninstall_homebrew();
+                }
+                _ => return uninstall(args),
             }
-            return autostart(false, args);
         }
         Some("login") => {
             args.next();
             return traction_daemon::run_login(args);
+        }
+        Some("doctor") => {
+            args.next();
+            return finish(traction_daemon::run_doctor(args));
         }
         Some(name @ ("pause" | "resume" | "pause-status")) => {
             let command = match name {
@@ -165,11 +183,20 @@ fn run() -> Result<(), String> {
         .block_on(async { ShutdownSignals::register() })
         .map_err(|e| format!("cannot register shutdown signals: {e}"))?;
 
-    let daemon = traction_daemon::start(config).map_err(|e| e.to_string())?;
+    let mut daemon = traction_daemon::start(config).map_err(|e| e.to_string())?;
     eprintln!("traction-daemon: listening on {}", daemon.local_addr());
 
-    runtime.block_on(signals.recv());
-    daemon.shutdown().map_err(|e| e.to_string())
+    let release_stop = runtime.block_on(async {
+        tokio::select! {
+            () = signals.recv() => None,
+            permit = daemon.release_stop_requested() => Some(permit),
+        }
+    });
+    if let Some(permit) = release_stop {
+        daemon.shutdown_for_release(&permit)
+    } else {
+        daemon.shutdown().map_err(|e| e.to_string())
+    }
 }
 
 fn config_from_args(mut args: impl Iterator<Item = OsString>) -> Result<DaemonConfig, String> {
@@ -213,6 +240,39 @@ fn config_from_args(mut args: impl Iterator<Item = OsString>) -> Result<DaemonCo
     Ok(config)
 }
 
+fn uninstall(args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut dry_run = false;
+        let mut options = Vec::new();
+        let mut args = args;
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--dry-run") if !dry_run => dry_run = true,
+                Some("--data-dir" | "--port") => {
+                    options.push(arg);
+                    options.push(args.next().ok_or(UNINSTALL_USAGE)?);
+                }
+                _ => return Err(UNINSTALL_USAGE.into()),
+            }
+        }
+        let config = config_from_args(options.into_iter())?;
+        if config.http_port == 0 {
+            return Err(UNINSTALL_USAGE.into());
+        }
+        traction_daemon::run_uninstall(config, dry_run)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = args;
+        Err("packaged uninstall is unavailable on this platform".into())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+const UNINSTALL_USAGE: &str =
+    "usage: traction uninstall [--dry-run] [--data-dir <path>] [--port <n>]";
+
 /// Prints a finished `export-bundle`/`verify` run. A non-zero code travels as
 /// the internal `exit:<n>` error so `main` returns it without printing more.
 fn finish(outcome: traction_daemon::Outcome) -> Result<(), String> {
@@ -227,6 +287,10 @@ fn finish(outcome: traction_daemon::Outcome) -> Result<(), String> {
 fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let harness = match args.next().as_ref().and_then(|arg| arg.to_str()) {
         Some("autostart") => return autostart(true, args),
+        #[cfg(windows)]
+        Some("windows-release") if args.next().is_none() => {
+            return traction_daemon::install_windows_release();
+        }
         #[cfg(target_os = "linux")]
         Some("linux-release") if args.next().is_none() => {
             return traction_daemon::install_linux_release();
@@ -234,6 +298,18 @@ fn install(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         Some("macos-release") if args.next().is_none() => {
             return traction_daemon::install_macos_release();
+        }
+        #[cfg(target_os = "macos")]
+        Some("homebrew-upgrade") => {
+            let cask = args.next().map(PathBuf::from).ok_or(INSTALL_USAGE)?;
+            if args.next().is_some() {
+                return Err(INSTALL_USAGE.into());
+            }
+            return traction_daemon::upgrade_homebrew(&cask);
+        }
+        #[cfg(target_os = "macos")]
+        Some("homebrew") if args.next().is_none() => {
+            return traction_daemon::install_homebrew();
         }
         Some("claude-code") => Harness::ClaudeCode,
         Some("opencode") => Harness::OpenCode,

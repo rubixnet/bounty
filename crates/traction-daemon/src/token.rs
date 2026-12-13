@@ -51,7 +51,7 @@ impl BusToken {
         &self.0
     }
 
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         let bytes = bytes.trim_ascii();
         let token: [u8; TOKEN_HEX_LEN] = bytes.try_into().ok()?;
         token

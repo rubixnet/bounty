@@ -67,23 +67,37 @@ impl ClaudeCodeInstall {
 
     /// Runs every install step.
     pub fn run(&self) -> Result<InstallReport, InstallError> {
+        self.run_with(
+            |_| true,
+            #[cfg(windows)]
+            Some(&self.windows_env_key),
+        )
+    }
+
+    pub(super) fn run_with(
+        &self,
+        may_change: impl Fn(&Path) -> bool,
+        #[cfg(windows)] windows_env_key: Option<&str>,
+    ) -> Result<InstallReport, InstallError> {
         // Checked first, so a bad path writes nothing.
         #[cfg_attr(not(windows), allow(unused_variables))]
         let data_dir = self.data_dir()?;
         let version = version::check(&self.claude_program);
-        let outcome = settings::install(&self.settings, self.port).map_err(|error| {
-            InstallError::Settings {
+        let outcome = may_change(&self.settings)
+            .then(|| settings::install(&self.settings, self.port))
+            .transpose()
+            .map_err(|error| InstallError::Settings {
                 path: self.settings.clone(),
                 error,
-            }
-        })?;
+            })?;
         let mut warnings: Vec<String> = version.warning().into_iter().collect();
 
         let commands_dir = self.commands_dir();
-        let commands = commands::install(&commands_dir).map_err(|error| InstallError::Write {
-            path: commands_dir.clone(),
-            error,
-        })?;
+        let commands =
+            commands::install(&commands_dir, &may_change).map_err(|error| InstallError::Write {
+                path: commands_dir.clone(),
+                error,
+            })?;
         for path in &commands.foreign {
             let command = path.file_stem().unwrap_or_default().to_string_lossy();
             warnings.push(format!(
@@ -94,19 +108,27 @@ impl ClaudeCodeInstall {
         }
 
         let token = token::install(
-            &self.profiles,
+            &self
+                .profiles
+                .iter()
+                .filter(|path| may_change(path))
+                .cloned()
+                .collect::<Vec<_>>(),
             &self.token_file,
             data_dir,
             #[cfg(windows)]
-            &self.windows_env_key,
+            windows_env_key,
         );
         warnings.extend(token.warnings);
 
         Ok(InstallReport {
             settings: self.settings.clone(),
-            settings_changed: outcome.changed,
-            backup: outcome.backup_written,
-            hooks: Hook::ALL.iter().map(|hook| hook.name()).collect(),
+            settings_changed: outcome.as_ref().is_some_and(|outcome| outcome.changed),
+            hooks: outcome
+                .iter()
+                .flat_map(|_| Hook::ALL.iter().map(|hook| hook.name()))
+                .collect(),
+            backup: outcome.and_then(|outcome| outcome.backup_written),
             commands: commands.installed,
             profiles: token.profiles,
             user_env: token.user_env,
@@ -154,7 +176,9 @@ pub struct InstallReport {
 
 impl fmt::Display for InstallReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = if self.settings_changed {
+        let state = if self.hooks.is_empty() {
+            "kept existing hooks"
+        } else if self.settings_changed {
             "updated"
         } else {
             "already up to date"
@@ -163,7 +187,9 @@ impl fmt::Display for InstallReport {
         if let Some(backup) = &self.backup {
             writeln!(f, "backup of the original: {}", backup.display())?;
         }
-        writeln!(f, "hooks installed: {}", self.hooks.join(", "))?;
+        if !self.hooks.is_empty() {
+            writeln!(f, "hooks installed: {}", self.hooks.join(", "))?;
+        }
         for command in &self.commands {
             writeln!(f, "command: {}", command.display())?;
         }

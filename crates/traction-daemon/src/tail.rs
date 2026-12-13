@@ -142,6 +142,7 @@ enum Message {
 pub struct TailThread {
     tx: Sender<Message>,
     handle: JoinHandle<()>,
+    pub(crate) health: tokio::sync::watch::Receiver<crate::doctor::WatchState>,
 }
 
 /// Where other components send paths they saw reported. Cheap to clone;
@@ -230,6 +231,7 @@ pub fn start<S: Source>(
     let queued = Arc::new(AtomicUsize::new(0));
     let overflowed = Arc::new(AtomicBool::new(false));
     let backend = start_backend::<S>(tx.clone(), Arc::clone(&queued), Arc::clone(&overflowed));
+    let (health_tx, health) = tokio::sync::watch::channel(crate::doctor::WatchState::Unavailable);
     let mut worker = Worker {
         source,
         root: std::path::absolute(root)?,
@@ -242,6 +244,7 @@ pub fn start<S: Source>(
         overflowed,
         malformed: 0,
         router_gone: false,
+        health: health_tx,
     };
     worker.watch();
     for stored in state.offsets {
@@ -258,7 +261,7 @@ pub fn start<S: Source>(
     let handle = thread::Builder::new()
         .name(S::THREAD.to_owned())
         .spawn(move || worker.run(&rx))?;
-    Ok(TailThread { tx, handle })
+    Ok(TailThread { tx, handle, health })
 }
 
 fn start_backend<S: Source>(
@@ -316,6 +319,7 @@ struct Worker<S: Source> {
     overflowed: Arc<AtomicBool>,
     malformed: u64,
     router_gone: bool,
+    health: tokio::sync::watch::Sender<crate::doctor::WatchState>,
 }
 
 impl<S: Source> Worker<S> {
@@ -362,6 +366,18 @@ impl<S: Source> Worker<S> {
     /// sends no event to it, so without the re-check the engine would wait
     /// on an ancestor forever.
     fn watch(&mut self) {
+        use crate::doctor::WatchState;
+        self.update_watch();
+        self.health.send_replace(if self.root_watched {
+            WatchState::Ready
+        } else if self.ancestor_watched.is_some() {
+            WatchState::Waiting
+        } else {
+            WatchState::Unavailable
+        });
+    }
+
+    fn update_watch(&mut self) {
         if self.root_watched {
             return;
         }

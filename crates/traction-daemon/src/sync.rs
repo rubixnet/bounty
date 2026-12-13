@@ -30,6 +30,7 @@ use traction_core::sync::{
     codes,
 };
 
+use crate::doctor::SyncState;
 use crate::log;
 use crate::storage::{self, SyncCursorRow, WriteOp};
 use crate::writer::WriterSender;
@@ -359,6 +360,7 @@ struct Client {
     rejected_logs: u64,
     /// Whether the server acknowledged the build statement this run.
     build_sent: bool,
+    health: tokio::sync::watch::Sender<SyncState>,
 }
 
 impl Client {
@@ -384,14 +386,17 @@ impl Client {
 
     fn pass(&mut self) -> Result<Pass, Retry> {
         let Some(epoch) = self.device_pause.tracking_epoch(crate::clock::now_ms_i64()) else {
+            self.health.send_replace(SyncState::Paused);
             return Ok(Pass::Idle);
         };
         let (Some(url), Some(token)) = (self.server_url(), self.token()) else {
+            self.health.send_replace(SyncState::WaitingForPairing);
             return Ok(Pass::Idle);
         };
         let conn = match storage::open_read_only(&self.data_dir) {
             Ok(conn) => conn,
             Err(error) => {
+                self.health.send_replace(SyncState::LocalError);
                 log::error("sync cannot open the database", &error);
                 return Err(Retry::After(None));
             }
@@ -400,6 +405,7 @@ impl Client {
             Some(cursor) => cursor,
             None => {
                 let cursor = read_cursor(&conn).map_err(|error| {
+                    self.health.send_replace(SyncState::LocalError);
                     log::error("sync cannot read its cursor", &error);
                     Retry::After(None)
                 })?;
@@ -410,22 +416,42 @@ impl Client {
         let now = now_ms();
         let chunk = build_chunk(&conn, cursor, now, &self.settings, &self.os_username).map_err(
             |error| {
+                self.health.send_replace(SyncState::LocalError);
                 log::error("sync cannot read sealed rows", &error);
                 Retry::After(None)
             },
         )?;
         let Some(mut chunk) = chunk else {
+            self.health.send_replace(if cursor.terminal_rejections > 0 {
+                SyncState::Expired
+            } else {
+                SyncState::Current
+            });
             return Ok(Pass::Idle);
         };
         let sending_build = !self.build_sent && self.settings.build.is_some();
         if sending_build {
             chunk.request.build = self.settings.build.clone();
         }
-        let body = serde_json::to_vec(&chunk.request).map_err(|_| Retry::After(None))?;
+        let body = serde_json::to_vec(&chunk.request).map_err(|_| {
+            self.health.send_replace(SyncState::LocalError);
+            Retry::After(None)
+        })?;
         let reply = {
             let _upload = self.device_pause.upload_guard();
             if self.device_pause.tracking_epoch(crate::clock::now_ms_i64()) != Some(epoch) {
+                self.health.send_replace(SyncState::Paused);
                 return Ok(Pass::Idle);
+            }
+            if matches!(
+                *self.health.borrow(),
+                SyncState::Checking
+                    | SyncState::Current
+                    | SyncState::Expired
+                    | SyncState::WaitingForPairing
+                    | SyncState::Paused
+            ) {
+                self.health.send_replace(SyncState::Pending);
             }
             post_json(
                 &format!("{url}/v1/anchors"),
@@ -435,6 +461,7 @@ impl Client {
             )
         }
         .map_err(|error| {
+            self.health.send_replace(SyncState::Buffered);
             log::error("sync request failed", &error);
             Retry::After(None)
         })?;
@@ -443,6 +470,7 @@ impl Client {
                 self.build_sent |= sending_build;
                 let response: HeartbeatResponse =
                     serde_json::from_slice(&reply.body).map_err(|_| {
+                        self.health.send_replace(SyncState::ServerRejected);
                         log::warn("the server's heartbeat answer was not understood");
                         Retry::After(None)
                     })?;
@@ -466,6 +494,7 @@ impl Client {
                     .filter(|r| r.code == codes::WINDOW_TOO_OLD)
                     .count() as u64;
                 if rejected.len() as u64 > terminal {
+                    self.health.send_replace(SyncState::ServerRejected);
                     self.rejected_logs += 1;
                     log::warn_counted(
                         "the server rejected synced rows; will retry them",
@@ -481,8 +510,16 @@ impl Client {
                 self.advance(&chunk, chunk.items);
                 Ok(Pass::Progressed)
             }
-            429 => Err(Retry::After(reply.retry_after)),
+            429 => {
+                self.health.send_replace(SyncState::Buffered);
+                Err(Retry::After(reply.retry_after))
+            }
             _ => {
+                self.health.send_replace(match reply.status {
+                    401 | 403 => SyncState::CredentialsRejected,
+                    500..=599 => SyncState::Buffered,
+                    _ => SyncState::ServerRejected,
+                });
                 self.rejected_logs += 1;
                 log::warn_counted(
                     "the server did not accept a sync request",
@@ -494,6 +531,7 @@ impl Client {
     }
 
     fn advance(&mut self, chunk: &Chunk, terminal: u64) {
+        self.health.send_replace(SyncState::Pending);
         let total = self.cursor.map_or(0, |c| c.terminal_rejections) + terminal;
         self.cursor = Some(Cursor {
             window_start_ms: Some(chunk.last_window_ms),
@@ -526,6 +564,7 @@ fn os_username() -> String {
 pub struct SyncThread {
     stop: Sender<()>,
     handle: JoinHandle<()>,
+    pub(crate) health: tokio::sync::watch::Receiver<SyncState>,
 }
 
 impl SyncThread {
@@ -541,8 +580,10 @@ pub fn spawn(
     writer: WriterSender,
     settings: SyncSettings,
     device_pause: crate::device_pause::DevicePauseHandle,
+    release_pending: Option<PathBuf>,
 ) -> io::Result<SyncThread> {
     let (stop, rx) = mpsc::channel();
+    let (health_tx, health) = tokio::sync::watch::channel(SyncState::Checking);
     let mut client = Client {
         data_dir: data_dir.to_path_buf(),
         settings,
@@ -552,6 +593,7 @@ pub fn spawn(
         os_username: os_username(),
         rejected_logs: 0,
         build_sent: false,
+        health: health_tx,
     };
     let handle = thread::Builder::new()
         .name("traction-sync".to_owned())
@@ -562,6 +604,10 @@ pub fn spawn(
                 match rx.recv_timeout(wait) {
                     Err(RecvTimeoutError::Timeout) => {}
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                }
+                if release_pending.as_ref().is_some_and(|path| path.exists()) {
+                    wait = Duration::from_millis(250);
+                    continue;
                 }
                 match client.pass() {
                     Ok(Pass::Progressed) => {
@@ -585,7 +631,11 @@ pub fn spawn(
                 }
             }
         })?;
-    Ok(SyncThread { stop, handle })
+    Ok(SyncThread {
+        stop,
+        handle,
+        health,
+    })
 }
 
 #[cfg(test)]

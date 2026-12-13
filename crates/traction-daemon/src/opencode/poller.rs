@@ -62,6 +62,7 @@ enum Message {
 pub struct PollerThread {
     tx: Sender<Message>,
     handle: JoinHandle<()>,
+    pub(crate) health: tokio::sync::watch::Receiver<crate::doctor::WatchState>,
 }
 
 impl PollerThread {
@@ -83,6 +84,7 @@ pub fn start(
     let woke = Arc::new(AtomicBool::new(false));
     let ancestor_mode = Arc::new(AtomicBool::new(false));
     let db = lexical_db_path(db_path);
+    let (health_tx, health) = tokio::sync::watch::channel(crate::doctor::WatchState::Unavailable);
     let backend = start_backend(
         tx.clone(),
         Arc::clone(&woke),
@@ -138,12 +140,15 @@ pub fn start(
         trailing: None,
         skipped: 0,
         router_gone: false,
+        health: health_tx,
+        read_failed: false,
     };
     worker.watch();
+    worker.publish_health();
     let handle = thread::Builder::new()
         .name("traction-opencode-poller".to_owned())
         .spawn(move || worker.run(&rx))?;
-    Ok(PollerThread { tx, handle })
+    Ok(PollerThread { tx, handle, health })
 }
 
 /// The database path with its folder canonicalized when it exists, so the
@@ -241,9 +246,24 @@ struct Worker {
     trailing: Option<Instant>,
     skipped: u64,
     router_gone: bool,
+    health: tokio::sync::watch::Sender<crate::doctor::WatchState>,
+    read_failed: bool,
 }
 
 impl Worker {
+    fn publish_health(&self) {
+        use crate::doctor::WatchState;
+        self.health.send_replace(if self.watched.is_none() {
+            WatchState::Unavailable
+        } else if !self.db.is_file() {
+            WatchState::Waiting
+        } else if self.read_failed {
+            WatchState::ReadFailed
+        } else {
+            WatchState::Ready
+        });
+    }
+
     fn run(mut self, rx: &Receiver<Message>) {
         // Every set already in the database gets its first cursor now, so
         // what OpenCode writes from here on is never mistaken for history,
@@ -330,6 +350,7 @@ impl Worker {
         }
         let was_ancestor = self.watched.as_deref() != self.db.parent();
         self.watch();
+        self.publish_health();
         if was_ancestor && self.watched.as_deref() != self.db.parent() {
             // Still waiting for the folder: nothing to read yet.
             return;
@@ -378,6 +399,8 @@ impl Worker {
         self.last_query = Some(Instant::now());
         if catch_unwind(AssertUnwindSafe(|| self.query())).is_err() {
             log::warn("the OpenCode poller failed (reason: panic)");
+            self.read_failed = true;
+            self.publish_health();
         }
     }
 
@@ -410,6 +433,8 @@ impl Worker {
             Ok(conn) => conn,
             Err(_) => {
                 self.skip("master_query_failed");
+                self.read_failed = true;
+                self.publish_health();
                 return;
             }
         };
@@ -425,6 +450,11 @@ impl Worker {
         });
         // Closed before anything is handed on.
         drop(conn);
+        self.read_failed = reads.is_err()
+            || reasons
+                .iter()
+                .any(|reason| matches!(*reason, "master_query_failed" | "set_query_failed"));
+        self.publish_health();
         for reason in reasons {
             self.skip(reason);
         }

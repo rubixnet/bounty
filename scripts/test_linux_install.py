@@ -18,6 +18,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from test_release_upgrade import exercise_upgrade
+
 
 UNIT = "traction-daemon.service"
 HOME = Path.home()
@@ -143,7 +145,7 @@ def assert_harnesses_record(token, project, rollout):
     wait_for(tracked)
 
 
-def exercise(base, tag, env, archive_path):
+def exercise(base, tag, env, archive_path, fixtures):
     # A changed download is refused before executable, state or login files exist.
     with archive_path.open("ab") as archive:
         archive.write(b"changed release bytes")
@@ -199,6 +201,43 @@ def exercise(base, tag, env, archive_path):
             assert process_ids(BIN / "traction-tray") == tray
             assert len(process_ids(BIN / "traction-daemon")) == 1
             assert [path.read_bytes() for path in installed] == original
+            if fixtures.is_dir():
+                def command(version):
+                    return ["bash", "-o", "pipefail", "-c",
+                            'curl -fsSL "$TRACTION_RELEASE_BASE_URL/$1/install-linux.sh" | sh -s -- "$1"',
+                            "upgrade-test", version]
+
+                exercise_upgrade(
+                    fixtures, archive_path.parent.parent, tag, command,
+                    lambda _: graphical | {"TRACTION_RELEASE_BASE_URL": base},
+                    DATA, BIN / "traction", lambda: process_ids(BIN / "traction-daemon"),
+                    [claude, profile, opencode, plugin, desktop], receipt_file,
+                )
+                assert len(wait_for(lambda: process_ids(BIN / "traction-tray"))) == 1
+
+            cli = BIN / "traction"
+            daemon = BIN / "traction-daemon"
+            tray_program = BIN / "traction-tray"
+            unit = CONFIG / "systemd/user" / UNIT
+            wants = unit.parent / "default.target.wants" / UNIT
+            preview = run(cli, "uninstall", "--dry-run", env=graphical)
+            assert all(str(path) in preview for path in (cli, unit, wants, desktop, plugin))
+            assert process_ids(daemon) and process_ids(tray_program)
+            key = (DATA / "signing.key").read_bytes()
+            run(cli, "uninstall", env=graphical)
+            assert not process_ids(daemon) and not process_ids(tray_program)
+            assert not any(path.exists() or path.is_symlink() for path in (
+                cli, daemon, tray_program, unit, wants, desktop, plugin, receipt_file,
+            ))
+            for state in ("is-enabled", "is-active"):
+                assert subprocess.run(["systemctl", "--user", state, UNIT], env=env,
+                                      capture_output=True).returncode != 0
+            assert json.loads(claude.read_text()) == {"env": {"USER_SETTING": CANARY}}
+            assert json.loads(opencode.read_text()) == {"plugin": ["unrelated-plugin"]}
+            assert "existing profile content" in profile.read_text() and ">>> traction >>>" not in profile.read_text()
+            install(base, tag, graphical)
+            assert bus_request("GET", "/v1/pause", token)[0] == 200
+            assert (DATA / "signing.key").read_bytes() == key
         finally:
             for pid in process_ids(BIN / "traction-tray"):
                 os.kill(pid, signal.SIGTERM)
@@ -210,12 +249,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--require-upgrade", action="store_true")
     args = parser.parse_args()
     assert os.geteuid() != 0 and platform.system() == "Linux" and platform.machine() == "x86_64"
     assert not (DATA.exists() or BIN.exists()), "use a fresh, isolated Linux user profile"
     manifest = json.loads((args.release / "release.json").read_text())
     tag = f"v{manifest['version']}"
-    name = f"traction-{tag}-x86_64-unknown-linux-gnu.tar.gz"
+    target = "x86_64-unknown-linux-gnu"
+    name = f"traction-{tag}-{target}.tar.gz"
+    fixtures = args.release / "upgrade-fixtures" / target
+    if args.require_upgrade:
+        assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
     env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
     env |= {"PATH": f"{BIN}:{env['PATH']}", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
     with tempfile.TemporaryDirectory() as tmp:
@@ -230,7 +274,7 @@ def main():
                 match = re.search(r"port (\d+)", server.stdout.readline())
                 assert match, "loopback release mirror did not start"
                 base = f"http://127.0.0.1:{match[1]}"
-                cold = exercise(base, tag, env, archive)
+                cold = exercise(base, tag, env, archive, fixtures)
             finally:
                 server.terminate()
     report = {
@@ -242,8 +286,10 @@ def main():
         "archive_bytes": (args.release / name).stat().st_size,
         "checks": ["altered archive refused", "systemd user unit active and enabled", "authenticated HTTP health",
                    "headless Harness tracking", "visual proof off and unpaired", "X11 Tray Helper",
-                   "idempotent reinstall and receipt"],
+                   "idempotent reinstall and receipt", "preview, uninstall and reinstall"],
     }
+    if fixtures.is_dir():
+        report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(args.report.read_text(), end="")
 

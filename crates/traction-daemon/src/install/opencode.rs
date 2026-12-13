@@ -36,9 +36,11 @@ use crate::fsutil::replace_file;
 use crate::token::TOKEN_FILE;
 
 /// The plugin file, embedded from the package so the two never drift.
-const PLUGIN_SOURCE: &str = include_str!("../../../../packages/opencode-plugin/src/traction.ts");
+pub(super) const PLUGIN_SOURCE: &str =
+    include_str!("../../../../packages/opencode-plugin/src/traction.ts");
 /// Text on the plugin's first line that marks the file as Traction's.
-const PLUGIN_MARKER: &str = "traction-opencode-plugin: managed by traction-daemon install opencode";
+pub(super) const PLUGIN_MARKER: &str =
+    "traction-opencode-plugin: managed by traction-daemon install opencode";
 /// The marker inside the command files' front matter.
 const COMMAND_MARKER: &str =
     "# traction: managed by `traction-daemon install opencode`; rerunning it rewrites this file";
@@ -94,6 +96,18 @@ impl OpenCodeInstall {
 
     /// Runs every install step.
     pub fn run(&self) -> Result<OpenCodeInstallReport, InstallError> {
+        self.run_with(
+            |_| true,
+            #[cfg(windows)]
+            Some(&self.windows_env_key),
+        )
+    }
+
+    pub(super) fn run_with(
+        &self,
+        may_change: impl Fn(&Path) -> bool,
+        #[cfg(windows)] windows_env_key: Option<&str>,
+    ) -> Result<OpenCodeInstallReport, InstallError> {
         let data_dir = self
             .token_file
             .parent()
@@ -123,6 +137,8 @@ impl OpenCodeInstall {
                 stale_commands.push(path);
             }
         }
+        files.retain(|(path, _, _)| may_change(path));
+        stale_commands.retain(|path| may_change(path));
         // Checked for all files before the first write.
         for (path, _, marker) in &files {
             if is_foreign(path, *marker).map_err(|error| InstallError::Write {
@@ -176,19 +192,26 @@ impl OpenCodeInstall {
         }
         let mut installed = Vec::new();
         for (path, contents, _) in &files {
-            replace_file(path, contents.as_bytes()).map_err(|error| InstallError::Write {
-                path: path.clone(),
-                error,
-            })?;
+            if !fs::read(path).is_ok_and(|bytes| bytes == contents.as_bytes()) {
+                replace_file(path, contents.as_bytes()).map_err(|error| InstallError::Write {
+                    path: path.clone(),
+                    error,
+                })?;
+            }
             installed.push(path.clone());
         }
 
         let token = token::install(
-            &self.profiles,
+            &self
+                .profiles
+                .iter()
+                .filter(|path| may_change(path))
+                .cloned()
+                .collect::<Vec<_>>(),
             &self.token_file,
             data_dir,
             #[cfg(windows)]
-            &self.windows_env_key,
+            windows_env_key,
         );
         warnings.extend(token.warnings);
 
@@ -207,7 +230,7 @@ impl OpenCodeInstall {
     /// Warnings for other Traction registrations: a `plugin`/`plugins` entry
     /// in `opencode.json(c)` mentioning traction, or another file under
     /// `plugin/` or `plugins/` carrying the plugin marker.
-    fn duplicate_registrations(&self, ours: &Path) -> Vec<String> {
+    pub(super) fn duplicate_registrations(&self, ours: &Path) -> Vec<String> {
         let mut found = Vec::new();
         for name in ["opencode.json", "opencode.jsonc"] {
             let path = self.config_dir.join(name);
@@ -352,6 +375,12 @@ fn is_foreign(path: &Path, marker: Marker) -> io::Result<bool> {
 /// Up to `max` bytes of `path`, and whether the file held more than `max`
 /// (in which case `max + 1` bytes are returned).
 fn read_prefix(path: &Path, max: usize) -> io::Result<(Vec<u8>, bool)> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(max as u64 + 1)
@@ -363,66 +392,72 @@ fn read_prefix(path: &Path, max: usize) -> io::Result<(Vec<u8>, bool)> {
     Ok((bytes, more))
 }
 
-/// Whether a `"plugin"` or `"plugins"` value in this JSON(C) text mentions
-/// traction (case-insensitive). A light scan: it finds the key, takes the
-/// bracket-balanced value after it (string-aware) and searches that.
+/// The package name or file identified by a top-level plugin entry. Both
+/// OpenCode keys accept strings and tuples with an options object.
+pub(super) fn traction_registrations(bytes: &[u8]) -> Option<Vec<String>> {
+    let json = json_without_comments(bytes)?;
+    let config: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    Some(
+        ["plugin", "plugins"]
+            .into_iter()
+            .filter_map(|key| config.get(key)?.as_array())
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .as_str()
+                    .or_else(|| entry.as_array()?.first()?.as_str())
+            })
+            .filter(|name| name.to_ascii_lowercase().contains("traction"))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 fn registration_mentions_traction(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    traction_registrations(text.as_bytes()).is_some_and(|names| !names.is_empty())
+}
+
+/// Strip JSONC comments and trailing commas while preserving quoted text.
+fn json_without_comments(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut json = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let end = string_end(bytes, i);
-        let key = &bytes[i + 1..end.saturating_sub(1).max(i + 1)];
-        i = end;
-        if key != b"plugin" && key != b"plugins" {
-            continue;
-        }
-        let mut j = i;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if bytes.get(j) != Some(&b':') {
-            continue;
-        }
-        j += 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if !matches!(bytes.get(j), Some(b'[' | b'{')) {
-            continue;
-        }
-        let start = j;
-        let mut depth = 0usize;
-        while j < bytes.len() {
-            match bytes[j] {
-                b'"' => {
-                    j = string_end(bytes, j);
-                    continue;
-                }
-                b'[' | b'{' => depth += 1,
-                b']' | b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        j += 1;
-                        break;
-                    }
-                }
-                _ => {}
+        match &bytes[i..] {
+            [b'"', ..] => {
+                let end = string_end(bytes, i);
+                json.extend_from_slice(&bytes[i..end]);
+                i = end;
             }
-            j += 1;
+            [b'/', b'/', rest @ ..] => {
+                let count = rest
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .unwrap_or(rest.len());
+                json.push(b' ');
+                i += count + 2;
+            }
+            [b'/', b'*', rest @ ..] => {
+                let count = rest.windows(2).position(|pair| pair == b"*/")?;
+                json.push(b' ');
+                i += count + 4;
+            }
+            [closing @ (b']' | b'}'), ..] => {
+                if let Some(pos) = json.iter().rposition(|byte| !byte.is_ascii_whitespace())
+                    && json[pos] == b','
+                {
+                    json.truncate(pos);
+                }
+                json.push(*closing);
+                i += 1;
+            }
+            [byte, ..] => {
+                json.push(*byte);
+                i += 1;
+            }
+            [] => break,
         }
-        if text[start..j.min(text.len())]
-            .to_ascii_lowercase()
-            .contains("traction")
-        {
-            return true;
-        }
-        i = j;
     }
-    false
+    Some(json)
 }
 
 /// The index just past the string literal starting at `start` (a `"`).

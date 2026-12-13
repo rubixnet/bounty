@@ -15,9 +15,17 @@
 pub mod autostart;
 pub mod claude_code;
 mod commands;
+pub(crate) mod doctor;
 pub mod opencode;
 mod ordered_json;
 mod profile;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod release_process;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod release_receipt;
+pub(crate) mod release_upgrade;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod removal;
 mod settings;
 mod token;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -25,6 +33,10 @@ pub mod unix_release;
 #[cfg(windows)]
 mod user_env;
 mod version;
+#[cfg(windows)]
+pub mod windows_release;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use removal::run as run_uninstall;
 pub use settings::BACKUP_SUFFIX;
 pub use version::{MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};

@@ -56,6 +56,8 @@ jobs:
           TRACTION_WINDOWS_CERTIFICATE_PROFILE: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CERTIFICATE_PROFILE || '' }}
         run: |
           python scripts/release.py build "${{ matrix.target }}" "${{ runner.temp }}/target-release"
+      - name: Build native upgrade fixtures
+        run: python scripts/test_release_upgrade.py "${{ matrix.target }}" "${{ runner.temp }}/target-release" "${{ runner.temp }}/target-release/upgrade-fixtures"
       - uses: actions/upload-artifact@v4
         with:
           name: release-target-${{ matrix.target }}
@@ -81,6 +83,11 @@ jobs:
           python scripts/release.py assemble "$RUNNER_TEMP/release-inputs" "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/release"
           sha256sum --check SHA256SUMS
+          for package in "$RUNNER_TEMP"/release-inputs/release-target-*; do
+            target=${package##*/release-target-}
+            mkdir -p upgrade-fixtures
+            cp -R "$package/upgrade-fixtures" "upgrade-fixtures/$target"
+          done
           {
             echo '### Verified release and native smoke results'
             echo '```json'
@@ -109,8 +116,8 @@ jobs:
           path: ${{ runner.temp }}/release
       - name: Install Linux smoke dependencies
         run: sudo apt-get update && sudo apt-get install -y dbus-user-session xvfb libgtk-3-0 libayatana-appindicator3-1
-      - name: Time and verify the Linux one-liner as a fresh user
-        timeout-minutes: 5
+      - name: Verify Linux install and upgrade as a fresh user
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
@@ -120,7 +127,7 @@ jobs:
           sudo loginctl enable-linger "$user"
           runtime=/run/user/$(id -u "$user")
           cp -r "$RUNNER_TEMP/release" "$scratch/"
-          cp scripts/test_linux_install.py "$scratch/"
+          cp scripts/test_linux_install.py scripts/test_release_upgrade.py "$scratch/"
           sudo chown -R "$user" "$scratch"
           for attempt in $(seq 1 50); do
             if [ -S "$runtime/bus" ]; then break; fi
@@ -129,7 +136,7 @@ jobs:
           sudo -H -u "$user" env XDG_RUNTIME_DIR="$runtime" \
             DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
             "$(command -v python)" "$scratch/test_linux_install.py" \
-            "$scratch/release" "$scratch/linux-install.json"
+            "$scratch/release" "$scratch/linux-install.json" --require-upgrade
           sudo cat "$scratch/linux-install.json" > "$RUNNER_TEMP/linux-install.json"
           {
             echo '### Linux cold-install evidence'
@@ -144,7 +151,7 @@ jobs:
           if-no-files-found: error
 
   macos-install:
-    name: Verify the macOS shell installer (${{ matrix.target }})
+    name: Verify the macOS shell and Homebrew installers (${{ matrix.target }})
     needs: assemble
     strategy:
       fail-fast: false
@@ -165,10 +172,10 @@ jobs:
         with:
           name: traction-release-${{ github.sha }}
           path: ${{ runner.temp }}/release
-      - name: Time and verify the macOS shell install and rerun
-        timeout-minutes: 5
+      - name: Verify macOS shell install and upgrade
+        timeout-minutes: 12
         run: |
-          python scripts/test_macos_install.py "$RUNNER_TEMP/release" "$RUNNER_TEMP/macos-install.json"
+          python scripts/test_macos_install.py "$RUNNER_TEMP/release" "$RUNNER_TEMP/macos-install.json" --require-upgrade
           {
             echo '### macOS cold-install evidence'
             echo '```json'
@@ -181,10 +188,102 @@ jobs:
           path: ${{ runner.temp }}/macos-install.json
           if-no-files-found: error
 
+      - name: Verify Homebrew install, upgrade and removal
+        timeout-minutes: 12
+        run: |
+          python scripts/test_homebrew_install.py "$RUNNER_TEMP/release" "$RUNNER_TEMP/homebrew-install.json" --require-upgrade
+          {
+            echo '### Homebrew cold-install evidence'
+            echo '```json'
+            cat "$RUNNER_TEMP/homebrew-install.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-install-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/homebrew-install.json
+          if-no-files-found: error
+
+  windows-install:
+    name: Verify the Windows PowerShell installer
+    needs: assemble
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: traction-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Verify Windows install and upgrade as a standard user
+        timeout-minutes: 12
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 6)
+          $username = "Traction $suffix"
+          $task = "Traction smoke $suffix"
+          $password = "Tr1!" + [Guid]::NewGuid().ToString('N')
+          $scratch = Join-Path $env:PUBLIC $task
+          $python = (Get-Command python.exe).Source
+          $account = New-LocalUser -Name $username -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          try {
+            $users = 'S-1-5-32-545'
+            if (-not (Get-LocalGroupMember -SID $users | Where-Object SID -eq $account.SID)) {
+              Add-LocalGroupMember -SID $users -Member $account.SID
+            }
+            New-Item -ItemType Directory -Path $scratch | Out-Null
+            & icacls.exe $scratch /grant ("*{0}:(OI)(CI)M" -f $account.SID.Value) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not grant the test user access to the staged assets' }
+            Copy-Item -Recurse "$env:RUNNER_TEMP/release" $scratch
+            Copy-Item scripts/test_windows_install.py,scripts/test_release_upgrade.py $scratch
+            $command = @'
+          & '{0}' '{1}\test_windows_install.py' '{1}\release' '{1}\windows-install.json' --require-upgrade *> '{1}\install.log'
+          exit $LASTEXITCODE
+          '@ -f $python, $scratch
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
+            $registration = @{
+              TaskName = $task
+              Action = $action
+              User = "$env:COMPUTERNAME\$username"
+              Password = $password
+              RunLevel = 'Limited'
+            }
+            Register-ScheduledTask @registration | Out-Null
+            Start-ScheduledTask -TaskName $task
+            $deadline = (Get-Date).AddMinutes(10)
+            do {
+              Start-Sleep -Seconds 1
+              if ((Get-Date) -ge $deadline) { throw 'Windows installer test did not finish' }
+              $status = Get-ScheduledTask -TaskName $task
+              $info = Get-ScheduledTaskInfo -TaskName $task
+            } while ($status.State -in 'Queued', 'Running' -or $info.LastTaskResult -eq 0x41303)
+            if (Test-Path "$scratch\install.log") { Get-Content "$scratch\install.log" }
+            if ($info.LastTaskResult -ne 0 -or -not (Test-Path "$scratch\windows-install.json")) {
+              throw "Windows installer test failed with task result $($info.LastTaskResult)"
+            }
+            Copy-Item "$scratch\windows-install.json" "$env:RUNNER_TEMP\windows-install.json"
+            @('### Windows cold-install evidence', '~~~json', (Get-Content -Raw "$scratch\windows-install.json"), '~~~') |
+              Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
+          } finally {
+            Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-LocalUser -Name $username
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-install-${{ github.sha }}
+          path: ${{ runner.temp }}/windows-install.json
+          if-no-files-found: error
+
   publish:
     name: Publish verified tag assets
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [assemble, linux-install, macos-install]
+    needs: [assemble, linux-install, macos-install, windows-install]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -202,4 +301,4 @@ jobs:
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" \
             --notes "See release.json for the source revision, signing status and native smoke results. Verify the archives against SHA256SUMS before unpacking." \
-            SHA256SUMS release.json install-linux.sh install-macos.sh *.tar.gz *.zip
+            SHA256SUMS release.json install-linux.sh install-macos.sh install-homebrew.sh install-windows.ps1 traction.rb *.tar.gz *.zip

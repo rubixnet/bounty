@@ -51,9 +51,14 @@ impl VisualProof {
     pub fn load(data_dir: &Path) -> Self {
         std::fs::read(data_dir.join(VISUAL_PROOF_FILE))
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(|s| (0.0..=100.0).contains(&s.webp_quality))
+            .and_then(|bytes| Self::parse(&bytes))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(bytes)
+            .ok()
+            .filter(|settings| (0.0..=100.0).contains(&settings.webp_quality))
     }
 
     fn store(&self, data_dir: &Path) -> io::Result<()> {

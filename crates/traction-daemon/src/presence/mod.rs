@@ -90,6 +90,7 @@ pub trait Backend: Send + 'static {
 pub struct PresenceSensor {
     tx: Sender<Msg>,
     handle: JoinHandle<()>,
+    pub(crate) tier: tokio::sync::watch::Receiver<TelemetryTier>,
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the wakeup-budget test"))]
     wakeups: Arc<AtomicU64>,
 }
@@ -256,6 +257,7 @@ pub fn spawn(
 ) -> io::Result<PresenceSensor> {
     let (tx, rx) = mpsc::channel();
     backend.start_input(tx.clone());
+    let (tier_tx, tier) = tokio::sync::watch::channel(backend.tier());
     let wakeups = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&wakeups);
     let slot_ms = u64::try_from(subslot.as_millis())
@@ -267,6 +269,8 @@ pub fn spawn(
             let mut tracker = Tracker::new(rules, slot_ms, now_ms(), None, backend.as_ref());
             let minute_ms = slot_ms * u64::from(SUBSLOTS_PER_MINUTE);
             let mut ready = Vec::new();
+            let mut last_tier = backend.tier();
+            tier_tx.send_replace(last_tier);
             loop {
                 let now = now_ms();
                 tracker.tick_live(now, backend.as_mut(), &device_pause, &mut ready);
@@ -302,6 +306,11 @@ pub fn spawn(
                         if !send_ready(&mut ready, &writer, &device_pause, minute_ms) {
                             return;
                         }
+                        let tier = backend.tier();
+                        if tier != last_tier {
+                            tier_tx.send_replace(tier);
+                            last_tier = tier;
+                        }
                     }
                 }
             }
@@ -309,6 +318,7 @@ pub fn spawn(
     Ok(PresenceSensor {
         tx,
         handle,
+        tier,
         wakeups,
     })
 }

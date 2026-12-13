@@ -120,7 +120,7 @@ pub fn merge(original: Option<&[u8]>, port: u16) -> Result<Vec<u8>, SettingsErro
         return Err(SettingsError::HooksNotObject);
     };
 
-    remove_traction_entries(events);
+    remove_traction_entries(events, false, |_, _, hook| is_traction_entry(hook));
     for hook in Hook::ALL {
         let group = matcher_group(hook, port);
         match events.iter_mut().find(|(key, _)| key == hook.name()) {
@@ -130,16 +130,67 @@ pub fn merge(original: Option<&[u8]>, port: u16) -> Result<Vec<u8>, SettingsErro
         }
     }
 
-    let mut out = serde_json::to_vec_pretty(&root).expect("JSON values always serialize");
+    Ok(serialize(&root))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn uninstall(
+    path: &Path,
+    expected: &super::release_receipt::Fingerprint,
+    partial: bool,
+) -> Result<(), SettingsError> {
+    let original = fs::read(path).map_err(SettingsError::Io)?;
+    if !unambiguous_hooks(&original) {
+        return Err(SettingsError::Malformed("ambiguous hooks".into()));
+    }
+    let current = super::release_receipt::claude_hooks(path.to_owned(), &original)
+        .ok_or_else(|| SettingsError::Malformed("owned hooks disappeared during removal".into()))?;
+    let matching = expected.unchanged_hooks(&current);
+    if (!partial && !expected.matches_entry(&current, path)) || (partial && matching.is_empty()) {
+        return Err(SettingsError::Malformed(
+            "hooks changed during removal".into(),
+        ));
+    }
+    let mut root = serde_json::from_slice::<Json>(&original)
+        .map_err(|e| SettingsError::Malformed(e.to_string()))?;
+    if let Json::Object(fields) = &mut root
+        && let Some((_, Json::Object(events))) = fields.iter_mut().find(|(key, _)| key == "hooks")
+    {
+        remove_traction_entries(events, true, |event, matcher, hook| {
+            if !is_traction_entry(hook) {
+                return false;
+            }
+            if !partial {
+                return true;
+            }
+            let matcher = serde_json::to_value(matcher).expect("matcher serializes");
+            let hook = serde_json::to_value(hook).expect("hook serializes");
+            let hash = super::release_receipt::hook_hash(event, &matcher, &hook);
+            matching.contains(&hash.as_str())
+        });
+        if events.is_empty() {
+            fields.retain(|(key, _)| key != "hooks");
+        }
+        replace_file(path, &serialize(&root)).map_err(SettingsError::Io)?;
+    }
+    Ok(())
+}
+
+fn serialize(root: &Json) -> Vec<u8> {
+    let mut out = serde_json::to_vec_pretty(root).expect("JSON values always serialize");
     out.push(b'\n');
-    Ok(out)
+    out
 }
 
 /// Drops every Traction entry, then any matcher group or event key that
 /// held only Traction entries. Groups and keys that were already empty, or
 /// that hold anything else, are kept as the user wrote them.
-fn remove_traction_entries(events: &mut Vec<(String, Json)>) {
-    events.retain_mut(|(_, value)| {
+fn remove_traction_entries(
+    events: &mut Vec<(String, Json)>,
+    preserve_group_fields: bool,
+    mut remove: impl FnMut(&str, &Json, &Json) -> bool,
+) {
+    events.retain_mut(|(event, value)| {
         let Json::Array(groups) = value else {
             return true;
         };
@@ -148,16 +199,49 @@ fn remove_traction_entries(events: &mut Vec<(String, Json)>) {
             let Json::Object(fields) = group else {
                 return true;
             };
+            let has_user_fields = preserve_group_fields
+                && fields
+                    .iter()
+                    .any(|(key, _)| key != "hooks" && key != "matcher");
+            let matcher = fields
+                .iter()
+                .find(|(key, _)| key == "matcher")
+                .map(|(_, value)| value.clone())
+                .unwrap_or(Json::Null);
             let Some((_, Json::Array(entries))) = fields.iter_mut().find(|(k, _)| k == "hooks")
             else {
                 return true;
             };
             let had = entries.len();
-            entries.retain(|entry| !is_traction_entry(entry));
-            !(entries.is_empty() && had > 0)
+            entries.retain(|entry| !remove(event, &matcher, entry));
+            has_user_fields || !(entries.is_empty() && had > 0)
         });
         !(groups.is_empty() && before > 0)
     });
+}
+
+/// A legacy receipt hashes the JSON library's view of the hooks. Refuse to
+/// edit files whose duplicate keys could make that view differ from ours.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn unambiguous_hooks(bytes: &[u8]) -> bool {
+    fn unique(value: &Json) -> bool {
+        match value {
+            Json::Object(fields) => {
+                let mut keys = std::collections::HashSet::new();
+                fields
+                    .iter()
+                    .all(|(key, value)| keys.insert(key) && unique(value))
+            }
+            Json::Array(items) => items.iter().all(unique),
+            _ => true,
+        }
+    }
+
+    let Ok(Json::Object(fields)) = serde_json::from_slice(bytes) else {
+        return false;
+    };
+    let mut hooks = fields.iter().filter(|(key, _)| key == "hooks");
+    hooks.next().is_none_or(|(_, value)| unique(value)) && hooks.next().is_none()
 }
 
 fn is_traction_entry(entry: &Json) -> bool {

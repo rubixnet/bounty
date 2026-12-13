@@ -213,6 +213,27 @@ pub(crate) fn start_agent(domain: &str, label: &str, plist: &Path) -> Result<(),
     run_tool(LAUNCHCTL, &["kickstart", &service])
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn agent_points_to(path: &Path, program: &Path) -> bool {
+    let value = |key| {
+        let result = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", key])
+            .arg(path)
+            .output()
+            .ok()?;
+        result.status.success().then(|| {
+            String::from_utf8_lossy(&result.stdout)
+                .trim_end_matches('\n')
+                .to_owned()
+        })
+    };
+    value("Print :dev.traction.managed").as_deref() == Some("true")
+        && value("Print :ProgramArguments:0").is_some_and(|actual| {
+            crate::paths::canonical_or_lexical(Path::new(&actual))
+                == crate::paths::canonical_or_lexical(program)
+        })
+}
+
 fn reload(plist: &Path) -> Result<(), String> {
     let domain = domain()?;
     let path = plist.to_string_lossy();
