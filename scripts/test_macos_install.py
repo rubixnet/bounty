@@ -229,6 +229,42 @@ def exercise(base, tag, archive, target, home, domain, fixtures):
     assert agent_pid(domain, TRAY, agents) == tray_pid
     assert [path.read_bytes() for path in installed] == original
     assert foreign.read_bytes() == foreign_bytes
+
+    later = json.loads(claude.read_text())
+    later["env"]["LATER_EDIT"] = "preserved"
+    claude.write_text(json.dumps(later))
+    preview = run(cli, "uninstall", "--dry-run", env=env)
+    assert all(str(path) in preview for path in (cli, claude, profile, plugin))
+    for job in jobs:
+        assert f"Disable and remove login entry: {job}" in preview.splitlines(), preview
+    assert process_ids(bin_dir / "traction-daemon") == (daemon_pid,)
+    assert process_ids(bin_dir / "traction-tray") == (tray_pid,)
+    state = {path: path.read_bytes() for path in (data / "signing.key", data / "daemon.token")}
+    run(cli, "uninstall", env=env)
+    assert not process_ids(bin_dir / "traction-daemon") and not process_ids(bin_dir / "traction-tray")
+    # lsof can no longer find a process by its executable once that file is gone.
+    for pid in (daemon_pid, tray_pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        raise AssertionError(f"process {pid} survived uninstall")
+    assert launchctl("print", domain).returncode == 0, f"lost GUI domain {domain}"
+    for label in (DAEMON, TRAY):
+        service = f"{domain}/{label}"
+        assert launchctl("print", service).returncode != 0, f"{service} still registered after uninstall"
+    removed = [*jobs, receipt_file, plugin, cli, bin_dir / "traction-daemon", bin_dir / "traction-tray"]
+    assert not any(path.exists() for path in removed)
+    assert json.loads(claude.read_text()) == {
+        "env": {"USER_SETTING": CANARY, "LATER_EDIT": "preserved"}, "hooks": {"SessionStart": [existing_hook]},
+    }
+    assert profile.read_text().rstrip() == shell_entry.rstrip()
+    assert foreign.read_bytes() == foreign_bytes
+    install(base, tag, env)
+    assert all(path.read_bytes() == contents for path, contents in state.items())
+    assert bus_request("GET", "/v1/pause", token)[0] == 200
+
+    # The upgrade fixture deletes the receipt and edits managed hooks. Exercise owned removal first.
     if fixtures.is_dir():
         def command(version):
             return ["/bin/bash", "-o", "pipefail", "-c",
@@ -242,29 +278,9 @@ def exercise(base, tag, archive, target, home, domain, fixtures):
             [claude, profile, opencode, plugin, *jobs], receipt_file,
         )
         assert len(wait_for(lambda: process_ids(bin_dir / "traction-tray"))) == 1
-
-    later = json.loads(claude.read_text())
-    later["env"]["LATER_EDIT"] = "preserved"
-    claude.write_text(json.dumps(later))
-    daemon_pids = process_ids(bin_dir / "traction-daemon")
-    tray_pids = process_ids(bin_dir / "traction-tray")
-    preview = run(cli, "uninstall", "--dry-run", env=env)
-    assert all(str(path) in preview for path in (cli, *jobs, claude, profile, plugin))
-    assert process_ids(bin_dir / "traction-daemon") == daemon_pids
-    assert process_ids(bin_dir / "traction-tray") == tray_pids
-    state = {path: path.read_bytes() for path in (data / "signing.key", data / "daemon.token")}
-    run(cli, "uninstall", env=env)
-    assert not process_ids(bin_dir / "traction-daemon") and not process_ids(bin_dir / "traction-tray")
-    assert all(launchctl("print", f"{domain}/{label}").returncode != 0 for label in (DAEMON, TRAY))
-    assert not any(path.exists() for path in [*jobs, receipt_file, plugin, cli])
-    assert json.loads(claude.read_text()) == {
-        "env": {"USER_SETTING": CANARY, "LATER_EDIT": "preserved"}, "hooks": {"SessionStart": [existing_hook]},
-    }
-    assert profile.read_text().rstrip() == shell_entry.rstrip()
-    assert foreign.read_bytes() == foreign_bytes
-    install(base, tag, env)
-    assert all(path.read_bytes() == contents for path, contents in state.items())
-    assert bus_request("GET", "/v1/pause", token)[0] == 200
+        legacy = run(cli, "uninstall", "--dry-run", env=env)
+        for job in jobs:
+            assert f"Keep (review manually): {job} (no installer ownership record)" in legacy.splitlines(), legacy
     return cold
 
 
@@ -337,7 +353,8 @@ def main():
         "checks": ["altered archive refused", "matching executable architecture", "authenticated HTTP health",
                    "running daemon and Aqua Tray Helper", "real Claude, OpenCode and Codex ingestion",
                    "visual proof off and unpaired", "preserved shell, Harness and login entries",
-                   "idempotent rerun and owner-only receipt", "preview, uninstall and reinstall"],
+                   "idempotent rerun and owner-only receipt", "preview, uninstall and reinstall",
+                   "daemon and Tray Helper exited and both LaunchAgents unloaded"],
     }
     if fixtures.is_dir():
         report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")

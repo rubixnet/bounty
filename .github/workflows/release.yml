@@ -232,7 +232,7 @@ jobs:
           try {
             $users = 'S-1-5-32-545'
             if (-not (Get-LocalGroupMember -SID $users | Where-Object SID -eq $account.SID)) {
-              Add-LocalGroupMember -SID $users -Member $account.SID
+              Add-LocalGroupMember -SID $users -Member $account
             }
             New-Item -ItemType Directory -Path $scratch | Out-Null
             & icacls.exe $scratch /grant ("*{0}:(OI)(CI)M" -f $account.SID.Value) | Out-Null

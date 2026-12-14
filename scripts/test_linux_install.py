@@ -25,6 +25,7 @@ UNIT = "traction-daemon.service"
 HOME = Path.home()
 DATA = HOME / ".traction"
 BIN = HOME / ".local/bin"
+HARNESS_BIN = HOME / "harness-bin"
 CONFIG = HOME / ".config"
 CANARY = "existing-config-value-for-receipt-test"
 
@@ -89,9 +90,15 @@ def process_ids(program):
 
 
 def harness_fixtures():
+    HARNESS_BIN.mkdir()
     for name, version in [("claude", "2.1.295"), ("opencode", "1.2.3")]:
-        program = BIN / name
-        program.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+        program = HARNESS_BIN / name
+        program.write_text(
+            "#!/bin/sh\n"
+            '[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 1\n'
+            ': > "$0.invoked"\n'
+            f"printf '%s\\n' '{version}'\n"
+        )
         program.chmod(0o755)
     profiles = HOME / ".bashrc"
     with profiles.open("a") as file:
@@ -158,7 +165,13 @@ def exercise(base, tag, env, archive_path, fixtures):
 
     profile, claude, opencode = harness_fixtures()
     project, rollout = seed_codex()
+    env = env | {"PATH": f"{HARNESS_BIN}:{env['PATH']}"}
+    markers = [HARNESS_BIN / f"{name}.invoked" for name in ("claude", "opencode")]
+    assert not any(marker.exists() for marker in markers), "unexpected probe before cold install"
+    assert not BIN.exists(), "the cold installer must create ~/.local/bin"
     cold = install(base, tag, env)
+    for marker in markers:
+        assert marker.is_file(), f"cold install did not run {marker.stem} --version"
     token = (DATA / "daemon.token").read_text().strip()
     assert bus_request("GET", "/v1/pause")[0] == 401
     status, body = bus_request("GET", "/v1/pause", token)
@@ -201,19 +214,6 @@ def exercise(base, tag, env, archive_path, fixtures):
             assert process_ids(BIN / "traction-tray") == tray
             assert len(process_ids(BIN / "traction-daemon")) == 1
             assert [path.read_bytes() for path in installed] == original
-            if fixtures.is_dir():
-                def command(version):
-                    return ["bash", "-o", "pipefail", "-c",
-                            'curl -fsSL "$TRACTION_RELEASE_BASE_URL/$1/install-linux.sh" | sh -s -- "$1"',
-                            "upgrade-test", version]
-
-                exercise_upgrade(
-                    fixtures, archive_path.parent.parent, tag, command,
-                    lambda _: graphical | {"TRACTION_RELEASE_BASE_URL": base},
-                    DATA, BIN / "traction", lambda: process_ids(BIN / "traction-daemon"),
-                    [claude, profile, opencode, plugin, desktop], receipt_file,
-                )
-                assert len(wait_for(lambda: process_ids(BIN / "traction-tray"))) == 1
 
             cli = BIN / "traction"
             daemon = BIN / "traction-daemon"
@@ -238,6 +238,21 @@ def exercise(base, tag, env, archive_path, fixtures):
             install(base, tag, graphical)
             assert bus_request("GET", "/v1/pause", token)[0] == 200
             assert (DATA / "signing.key").read_bytes() == key
+
+            # The upgrade fixture deletes the receipt and edits managed hooks. Exercise owned removal first.
+            if fixtures.is_dir():
+                def command(version):
+                    return ["bash", "-o", "pipefail", "-c",
+                            'curl -fsSL "$TRACTION_RELEASE_BASE_URL/$1/install-linux.sh" | sh -s -- "$1"',
+                            "upgrade-test", version]
+
+                exercise_upgrade(
+                    fixtures, archive_path.parent.parent, tag, command,
+                    lambda _: graphical | {"TRACTION_RELEASE_BASE_URL": base},
+                    DATA, BIN / "traction", lambda: process_ids(BIN / "traction-daemon"),
+                    [claude, profile, opencode, plugin, desktop], receipt_file,
+                )
+                assert len(wait_for(lambda: process_ids(BIN / "traction-tray"))) == 1
         finally:
             for pid in process_ids(BIN / "traction-tray"):
                 os.kill(pid, signal.SIGTERM)
@@ -261,7 +276,7 @@ def main():
     if args.require_upgrade:
         assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
     env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
-    env |= {"PATH": f"{BIN}:{env['PATH']}", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+    env |= {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / tag).mkdir()

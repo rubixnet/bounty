@@ -304,19 +304,6 @@ def exercise(base, tag, archive, home, desktop, fixtures):
     assert {entry["kind"] for entry in after if entry["origin"] == "modified"} == {
         "login_value", "token_value", "claude_hooks",
     }
-    if fixtures.is_dir():
-        set_registry(RUN_KEY, LOGIN_NAMES[0], f'"{daemon}"')
-        set_registry(ENV_KEY, "TRACTION_TOKEN", token)
-        exercise_upgrade(
-            fixtures, archive.parent.parent, tag,
-            lambda _: [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", BOOTSTRAP],
-            lambda version: os.environ | {"TRACTION_RELEASE_BASE_URL": base, "TRACTION_TEST_TAG": version},
-            data, cli, lambda: process_ids(daemon), [claude, opencode, profile, plugin], receipt_file,
-        )
-        assert registry_value(RUN_KEY, "Unrelated Startup")[0] == r'"C:\Other User App\app.exe"'
-        assert registry_value(ENV_KEY, "UnrelatedSetting") == (42, winreg.REG_DWORD)
-        if desktop:
-            assert len(wait_for(lambda: process_ids(tray))) == 1
 
     # Re-create the token value under Traction ownership after the edit test.
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ENV_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -343,6 +330,21 @@ def exercise(base, tag, archive, home, desktop, fixtures):
     invoke_installer(base, tag)
     assert bus_request("GET", "/v1/pause", token)[0] == 200
     assert (data / "signing.key").read_bytes() == key_bytes
+
+    # The upgrade fixture deletes the receipt and edits managed hooks. Exercise owned removal first.
+    if fixtures.is_dir():
+        set_registry(RUN_KEY, LOGIN_NAMES[0], f'"{daemon}"')
+        set_registry(ENV_KEY, "TRACTION_TOKEN", token)
+        exercise_upgrade(
+            fixtures, archive.parent.parent, tag,
+            lambda _: [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", BOOTSTRAP],
+            lambda version: os.environ | {"TRACTION_RELEASE_BASE_URL": base, "TRACTION_TEST_TAG": version},
+            data, cli, lambda: process_ids(daemon), [claude, opencode, profile, plugin], receipt_file,
+        )
+        assert registry_value(RUN_KEY, "Unrelated Startup")[0] == r'"C:\Other User App\app.exe"'
+        assert registry_value(ENV_KEY, "UnrelatedSetting") == (42, winreg.REG_DWORD)
+        if desktop:
+            assert len(wait_for(lambda: process_ids(tray))) == 1
     return cold
 
 
