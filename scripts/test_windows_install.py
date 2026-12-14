@@ -2,8 +2,10 @@
 
 import argparse
 from contextlib import closing
+import csv
 import ctypes
 import datetime
+import faulthandler
 from functools import partial
 import hashlib
 import http.client
@@ -48,36 +50,75 @@ def run(*args, env=None):
                           timeout=15).stdout.strip()
 
 
+def terminate_installer_tree(bootstrap):
+    # Keep PowerShell alive until taskkill can identify its descendants.
+    deadline = time.monotonic() + 10
+
+    def remaining():
+        return max(0, deadline - time.monotonic())
+
+    try:
+        taskkill = subprocess.Popen(
+            ["taskkill.exe", "/PID", str(bootstrap.pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+        )
+        try:
+            status = taskkill.wait(timeout=remaining())
+        except subprocess.TimeoutExpired:
+            taskkill.kill()
+            raise
+        if status:
+            raise subprocess.CalledProcessError(status, taskkill.args)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Installer tree cleanup failed: {error}", file=sys.stderr, flush=True)
+
+    try:
+        if bootstrap.poll() is None:
+            bootstrap.kill()
+        bootstrap.wait(timeout=remaining())
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Bootstrap cleanup failed: {error}", file=sys.stderr, flush=True)
+
+
 def invoke_installer(base, tag, *, expect_error=None):
     env = os.environ | {"TRACTION_RELEASE_BASE_URL": base, "TRACTION_TEST_TAG": tag}
+
+    def share_delete(path, flags):
+        # Windows requires delete sharing when reopening a NamedTemporaryFile.
+        return os.open(path, flags | getattr(os, "O_TEMPORARY", 0))
+
+    # A daemon can outlive PowerShell while holding a copy of its stdout handle.
+    # Tail a file with an independent read offset so we never wait for pipe EOF.
     health = None
-    start = time.monotonic()
-    result = subprocess.Popen(
-        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", BOOTSTRAP],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        errors="replace", bufsize=1,
-    )
-
-    def collect():
-        nonlocal health
-        for line in result.stdout:
-            print(line, end="", file=sys.stderr)
-            lines.append(line)
-            if line.strip() == "Authenticated daemon health: ready":
-                health = time.monotonic() - start
-
-    lines = []
-    reader = threading.Thread(target=collect, daemon=True)
-    reader.start()
-    try:
-        code = result.wait(timeout=90)
-    finally:
-        if result.poll() is None:
-            result.kill()
-            result.wait()
-        reader.join(timeout=5)
-        result.stdout.close()
-    output = "".join(lines)
+    output = ""
+    with tempfile.NamedTemporaryFile() as log, open(log.name, "rb", opener=share_delete) as reader:
+        start = time.monotonic()
+        result = subprocess.Popen(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", BOOTSTRAP],
+            env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            while True:
+                code = result.poll()
+                chunk = reader.read().decode(errors="replace")
+                output += chunk
+                if health is None and (chunk or code is not None):
+                    # A read can end partway through a line. Match only complete lines.
+                    complete = output if code is not None else output.rpartition("\n")[0]
+                    if any(line.strip() == "Authenticated daemon health: ready" for line in complete.splitlines()):
+                        health = time.monotonic() - start
+                if chunk:
+                    print(chunk, end="", file=sys.stderr, flush=True)
+                if code is not None:
+                    break
+                elapsed = time.monotonic() - start
+                if elapsed >= 90:
+                    print(f"Installer timed out after {elapsed:.2f}s (PowerShell bootstrap PID {result.pid})",
+                          file=sys.stderr, flush=True)
+                    raise subprocess.TimeoutExpired(result.args, 90)
+                time.sleep(0.025)
+        finally:
+            if result.poll() is None:
+                terminate_installer_tree(result)
     if expect_error:
         assert code != 0 and health is None and expect_error in output, output
     else:
@@ -353,10 +394,18 @@ def main():
     parser.add_argument("release", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--require-upgrade", action="store_true")
+    parser.add_argument("--expected-sid")
     args = parser.parse_args()
     assert platform.system() == "Windows" and platform.machine() == "AMD64"
     assert not ctypes.windll.shell32.IsUserAnAdmin(), "run as a standard user"
     home = Path.home()
+    if args.expected_sid:
+        user, sid = next(csv.reader([run("whoami.exe", "/user", "/fo", "csv", "/nh")]))
+        print(f"Standard user {user} ({sid}), profile {home}, working directory {Path.cwd()}", flush=True)
+        assert sid == args.expected_sid, "scheduled task ran under the wrong account"
+        with winreg.OpenKey(winreg.HKEY_USERS, sid):
+            print("Standard user's registry hive is loaded", flush=True)
+        faulthandler.dump_traceback_later(180, repeat=True)
     assert " " in str(home) and not (home / ".traction").exists(), "use a fresh user profile with spaces"
     assert all(name not in os.environ for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"))
     shell_window = ctypes.windll.user32.GetShellWindow
@@ -372,7 +421,8 @@ def main():
     fixtures = args.release / "upgrade-fixtures" / TARGET
     if args.require_upgrade:
         assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
-    with tempfile.TemporaryDirectory(prefix="traction cold release ") as tmp:
+    # Exercise write access to the new profile without tempfile's fallback to the working directory.
+    with tempfile.TemporaryDirectory(prefix="traction cold release ", dir=home) as tmp:
         assets = Path(tmp) / tag
         assets.mkdir()
         for asset in (name, "install-windows.ps1", "SHA256SUMS"):

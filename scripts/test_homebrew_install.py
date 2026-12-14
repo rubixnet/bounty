@@ -86,7 +86,11 @@ def other_package(prefix, env):
   binary "{program.name}"
 end
 ''')
-    run("brew", "install", "--cask", f"example/control/{program.name}", env=env)
+    # The first cask populates Homebrew metadata, which can be slow on Intel.
+    # Keep this outside the timed install and stream brew's diagnostics to CI.
+    print("Installing Homebrew control cask (120s timeout)", file=sys.stderr, flush=True)
+    subprocess.run(["brew", "install", "--cask", f"example/control/{program.name}"],
+                   env=env, check=True, timeout=120)
     return prefix / "bin" / program.name
 
 

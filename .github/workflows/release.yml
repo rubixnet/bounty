@@ -227,6 +227,7 @@ jobs:
           $task = "Traction smoke $suffix"
           $password = "Tr1!" + [Guid]::NewGuid().ToString('N')
           $scratch = Join-Path $env:PUBLIC $task
+          $log = Join-Path $scratch 'install.log'
           $python = (Get-Command python.exe).Source
           $account = New-LocalUser -Name $username -Password (ConvertTo-SecureString $password -AsPlainText -Force)
           try {
@@ -239,13 +240,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Could not grant the test user access to the staged assets' }
             Copy-Item -Recurse "$env:RUNNER_TEMP/release" $scratch
             Copy-Item scripts/test_windows_install.py,scripts/test_release_upgrade.py $scratch
-            $command = @'
-          & '{0}' '{1}\test_windows_install.py' '{1}\release' '{1}\windows-install.json' --require-upgrade *> '{1}\install.log'
-          exit $LASTEXITCODE
-          '@ -f $python, $scratch
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-            $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
+            # Give Python file handles directly, without a PowerShell pipeline buffering stderr.
+            $command = '/d /s /c ""{0}" -u -X utf8 test_windows_install.py "{1}\release" "{1}\windows-install.json" --require-upgrade --expected-sid {2} > install.log 2>&1"'
+            $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -WorkingDirectory $scratch -Argument (
+              $command -f $python, $scratch, $account.SID.Value
+            )
             $registration = @{
               TaskName = $task
               Action = $action
@@ -254,15 +253,19 @@ jobs:
               RunLevel = 'Limited'
             }
             Register-ScheduledTask @registration | Out-Null
+            Write-Host "Starting $task as $($registration.User) in $scratch with $python"
             Start-ScheduledTask -TaskName $task
+            $launchDeadline = (Get-Date).AddSeconds(60)
             $deadline = (Get-Date).AddMinutes(10)
             do {
               Start-Sleep -Seconds 1
+              if ((Get-Date) -ge $launchDeadline -and -not (Test-Path -LiteralPath $log)) {
+                throw 'Windows task did not open its log within 60s. Check batch logon and staging permissions.'
+              }
               if ((Get-Date) -ge $deadline) { throw 'Windows installer test did not finish' }
               $status = Get-ScheduledTask -TaskName $task
               $info = Get-ScheduledTaskInfo -TaskName $task
             } while ($status.State -in 'Queued', 'Running' -or $info.LastTaskResult -eq 0x41303)
-            if (Test-Path "$scratch\install.log") { Get-Content "$scratch\install.log" }
             if ($info.LastTaskResult -ne 0 -or -not (Test-Path "$scratch\windows-install.json")) {
               throw "Windows installer test failed with task result $($info.LastTaskResult)"
             }
@@ -270,7 +273,16 @@ jobs:
             @('### Windows cold-install evidence', '~~~json', (Get-Content -Raw "$scratch\windows-install.json"), '~~~') |
               Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
           } finally {
+            $status = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+            $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
+            Write-Host ("Task {0}: State={1} LastRunTime={2} LastTaskResult={3} (0x{3:X8})" -f
+              $task, $status.State, $info.LastRunTime, $info.LastTaskResult)
             Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+            if ((Get-Item -LiteralPath $log -ErrorAction SilentlyContinue).Length -gt 0) {
+              Get-Content -LiteralPath $log -Encoding UTF8 -ErrorAction Continue | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Warning "No child output in $log. Check task launch and access to $scratch and $python."
+            }
             Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
             Remove-LocalUser -Name $username
           }
