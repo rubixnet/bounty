@@ -9,7 +9,7 @@ use std::path::Path;
 
 use subtle::ConstantTimeEq;
 
-use crate::fsutil::write_atomically;
+use crate::local_state::write_atomically;
 use crate::log;
 
 pub const TOKEN_FILE: &str = "daemon.token";

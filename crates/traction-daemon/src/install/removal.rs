@@ -12,6 +12,7 @@ use super::release_receipt::{self, Entry, Fingerprint, Kind, Origin, Receipt};
 use super::{profile, release_upgrade, settings};
 use crate::config::DaemonConfig;
 
+mod purge;
 #[cfg(windows)]
 mod windows;
 
@@ -19,6 +20,8 @@ mod windows;
 const BINARIES: [&str; 3] = ["traction.exe", "traction-daemon.exe", TRAY_FILE];
 #[cfg(not(windows))]
 const BINARIES: [&str; 3] = ["traction", "traction-daemon", TRAY_FILE];
+
+pub use purge::run as run_purge;
 
 pub fn run(config: DaemonConfig, dry_run: bool) -> Result<(), String> {
     uninstall(config, dry_run, false)
@@ -44,7 +47,7 @@ fn uninstall(mut config: DaemonConfig, dry_run: bool, setup_only: bool) -> Resul
     let data = config.data_dir.as_path();
     let plan = Plan::inspect(data, setup_only)?;
     if dry_run || plan.receipt.is_none() {
-        plan.describe(dry_run);
+        plan.describe(dry_run, false);
         return Ok(());
     }
 
@@ -52,8 +55,8 @@ fn uninstall(mut config: DaemonConfig, dry_run: bool, setup_only: bool) -> Resul
     // Read again after acquiring the installer's lock, so an upgrade cannot
     // change the receipt or executable out from under this operation.
     let plan = Plan::inspect(data, setup_only)?;
-    plan.describe(false);
-    plan.apply(&config)
+    plan.describe(false, false);
+    plan.apply(&config, None)
 }
 
 struct Plan {
@@ -153,7 +156,7 @@ impl Plan {
         Ok(plan)
     }
 
-    fn describe(&self, dry_run: bool) {
+    fn describe(&self, dry_run: bool, purge: bool) {
         if dry_run {
             println!("Traction uninstall preview");
         }
@@ -196,7 +199,9 @@ impl Plan {
         for item in &self.keep {
             println!("Keep (review manually): {item}");
         }
-        println!("Keep local history, Vault, device identity, Pairing and exports.");
+        if !purge {
+            println!("Keep local history, Vault, device identity, Pairing and exports.");
+        }
     }
 
     fn entries(&self) -> impl Iterator<Item = &Entry> {
@@ -207,17 +212,14 @@ impl Plan {
         })
     }
 
-    fn apply(&self, config: &DaemonConfig) -> Result<(), String> {
-        let Some(receipt) = &self.receipt else {
-            return Ok(());
-        };
+    fn apply(&self, config: &DaemonConfig, purge: Option<&purge::Purge>) -> Result<(), String> {
         release_upgrade::regular(&config.data_dir.join(crate::lock::LOCK_FILE))
             .map_err(|e| e.to_string())?;
         let [daemon, tray] = &self.programs;
         if let Some(path) = daemon {
             release_process::stop_for_uninstall(config, path)?;
         }
-        let _daemon = crate::lock::InstanceLock::acquire(&config.data_dir).map_err(|error| {
+        let daemon_lock = crate::lock::InstanceLock::acquire(&config.data_dir).map_err(|error| {
             match error {
                 crate::lock::LockError::AlreadyRunning => {
                     "a daemon still holds the selected data directory; stop it gracefully before retrying".into()
@@ -250,6 +252,25 @@ impl Plan {
         {
             remove_entry(entry)?;
         }
+        if let Some(purge) = purge {
+            let removed = purge.erase(&config.data_dir, &daemon_lock)?;
+            self.remove_package_files()
+                .and_then(|()| purge.finish(&config.data_dir, removed).map_err(|e| e.to_string()))
+                .map_err(|e| format!(
+                    "uninstall incomplete after {removed} local file(s) removed: {e}. Retry with the same flags using a verified unpacked release if necessary."
+                ))?;
+            println!("Traction removal complete.");
+        } else {
+            self.remove_package_files()?;
+            println!("Traction removal complete. Local data was kept.");
+        }
+        Ok(())
+    }
+
+    fn remove_package_files(&self) -> Result<(), String> {
+        let Some(receipt) = &self.receipt else {
+            return Ok(());
+        };
         let current = std::env::current_exe()
             .and_then(fs::canonicalize)
             .map_err(|e| e.to_string())?;
@@ -270,7 +291,6 @@ impl Plan {
         }
         fs::remove_file(receipt.path())
             .map_err(|e| format!("cannot remove the installer receipt: {e}"))?;
-        println!("Traction removal complete. Local data was kept.");
         Ok(())
     }
 

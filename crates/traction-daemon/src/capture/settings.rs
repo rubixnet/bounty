@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::vault::VaultKey;
 use super::{DEFAULT_WEBP_QUALITY, grab, permission};
 use crate::audit::Outcome;
-use crate::fsutil::write_atomically;
+use crate::local_state::write_atomically;
 
 /// The flag file in the data folder.
 pub const VISUAL_PROOF_FILE: &str = "visual_proof.json";

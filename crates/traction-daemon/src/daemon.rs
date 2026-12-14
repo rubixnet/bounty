@@ -101,10 +101,22 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let token = BusToken::load_or_create(&config.data_dir).map_err(StartError::Token)?;
     let device_secret =
         DeviceSecret::load_or_create(&config.data_dir).map_err(StartError::DeviceSecret)?;
+    let fresh_sidecars = [crate::local_state::WAL, crate::local_state::SHM]
+        .iter()
+        .all(|name| {
+            config
+                .data_dir
+                .join(name)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
     let conn = storage::open(&config.data_dir).map_err(StartError::Database)?;
     let signing_key =
         signing_key::load_or_create(&config.data_dir).map_err(StartError::SigningKey)?;
     let sealer = Sealer::open(&conn, signing_key).map_err(StartError::Database)?;
+    if fresh_sidecars {
+        crate::local_state::record_sidecars(&config.data_dir);
+    }
     // A killed child or an uncommitted record leaves a Vault file (or temp
     // file) with no Frame Record: removed before anything else runs.
     if let Err(error) = storage::remove_vault_orphans(&conn, &config.data_dir) {

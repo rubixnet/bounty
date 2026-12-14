@@ -64,7 +64,7 @@ pub fn pinned(data_dir: &Path) -> io::Result<BTreeSet<String>> {
 fn store_pins(data_dir: &Path, projects: BTreeSet<String>) -> io::Result<()> {
     let text = serde_json::to_vec(&Pins { projects }).map_err(io::Error::other)?;
     std::fs::create_dir_all(data_dir)?;
-    write_atomically(data_dir, PINS_FILE, &text)
+    crate::local_state::write_atomically(data_dir, PINS_FILE, &text)
 }
 
 /// Pins a Project: its Frames' pixels never expire.

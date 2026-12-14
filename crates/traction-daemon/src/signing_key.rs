@@ -20,7 +20,7 @@ use std::path::Path;
 use traction_core::DeviceSigningKey;
 use zeroize::Zeroizing;
 
-use crate::fsutil::{write_atomically, write_owner_only};
+use crate::local_state::{write_atomically, write_owner_only};
 #[cfg(unix)]
 use crate::log;
 

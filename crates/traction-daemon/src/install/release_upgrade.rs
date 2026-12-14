@@ -60,6 +60,7 @@ mod transaction {
     const STAGING: &str = "release-upgrade-staging";
     const RETIRED: &str = "release-upgrade-completed";
     const RUNTIME: &[&str] = &[
+        crate::local_state::FILE,
         crate::storage::DB_FILE,
         "traction.db-wal",
         "traction.db-shm",

@@ -13,6 +13,7 @@ mod clock;
 mod codex;
 mod commits;
 mod config;
+mod contained;
 mod content_metrics;
 mod coverage;
 mod daemon;
@@ -25,6 +26,7 @@ mod fsutil;
 mod git;
 mod http;
 mod install;
+mod local_state;
 mod lock;
 mod log;
 mod login;
@@ -132,9 +134,6 @@ pub use finalizer::finalize_settled;
 pub use install::autostart::{AutostartInstall, AutostartReport};
 pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
 pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[doc(hidden)]
-pub use install::run_uninstall;
 #[cfg(target_os = "macos")]
 pub use install::unix_release::homebrew::{
     install as install_homebrew, uninstall as uninstall_homebrew, upgrade as upgrade_homebrew,
@@ -147,6 +146,9 @@ pub use install::unix_release::run as install_macos_release;
 #[cfg(windows)]
 pub use install::windows_release::run as install_windows_release;
 pub use install::{BACKUP_SUFFIX, MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[doc(hidden)]
+pub use install::{run_purge, run_uninstall};
 pub use lock::LOCK_FILE;
 pub use login::{LoginOptions, login, run_login};
 pub use opencode::plugin::{MAX_PLUGIN_BODY_BYTES, PLUGIN_PATH as OPENCODE_PLUGIN_PATH};

@@ -131,6 +131,12 @@ pub fn export_bundle(
         exported_at_ms,
     )?;
     fsutil::replace_file(out, &bytes).map_err(ExportError::Write)?;
+    let exports = data_dir.join(crate::review::frames::EXPORTS_DIR);
+    if out.parent() == Some(exports.as_path())
+        && let Ok(relative) = out.strip_prefix(data_dir)
+    {
+        crate::local_state::record(data_dir, relative, &bytes);
+    }
     Ok(summary)
 }
 
@@ -373,7 +379,7 @@ pub(crate) fn read_verified(
     (frame_hash_hex(&webp, &salt) == frame_hash).then(|| (webp, salt.to_vec()))
 }
 
-fn decode_hash(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_hash(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 {
         return None;
     }

@@ -15,7 +15,7 @@ use std::path::Path;
 
 use traction_core::DEVICE_SECRET_LEN;
 
-use crate::fsutil::write_atomically;
+use crate::local_state::write_atomically;
 
 pub const DEVICE_SECRET_FILE: &str = "device.secret";
 

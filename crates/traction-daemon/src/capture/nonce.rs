@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use traction_core::CaptureNonce;
 
-use crate::fsutil::write_owner_only;
+use crate::local_state::write_owner_only;
 
 /// The data file holding the last nonce the server issued.
 pub const CAPTURE_NONCE_FILE: &str = "capture_nonce.json";

@@ -145,6 +145,23 @@ The preview lists what the installer receipt proves Traction owns and what needs
 
 The command keeps SQLite history, the Vault, device keys, Pairing, exports and the Claude Code settings backup. It keeps edited or pre-existing entries, including manually configured OpenCode JSON registrations. Earlier standalone installers did not record ownership, so review any legacy entries reported by the preview. Rerun the same command after an interruption. If the installed command has already disappeared, you can run it from a verified unpacked release archive. Reinstall to resume with the same identity and history.
 
+### Erase local data during uninstall
+
+Run the preview first. Use the absolute path to the actual data directory for a custom installation. The purge refuses symlinks, Windows junctions and Project directories.
+
+```sh
+traction uninstall --dry-run --purge-local
+traction uninstall --purge-local
+```
+
+Type `PURGE` at the prompt to permanently remove verified SQLite history and WAL files, the Vault and its key, device keys, local Pairing credentials and generated settings. Press Enter to cancel. Missing or incorrect confirmation cancels the entire uninstall before shutdown. The server account, device enrollment and submitted data stay on the server. Reinstalling after a purge creates a new local identity.
+
+To include exports, add `--purge-exports` to both commands and type `PURGE INCLUDING EXPORTS`. This covers only unchanged exports Traction recorded directly under the data directory’s `exports/` folder. Copies elsewhere, user files, lock files and Project folders stay in place. If you keep exports, you can use the same flags later from a verified unpacked release.
+
+Traction records ownership evidence in the owner-only `local-ownership.json`. After shutdown it checks a private copy of the database against the device’s public key and authenticates encrypted Frames against their Frame Records. It keeps unverified files, including an empty WAL or a shared index without a WAL. If Frame candidates remain and the database is missing, Traction keeps the Vault key. Restore the matching database or move the remaining Frames to safety before retrying.
+
+If removal fails, resolve the reported issue and repeat the preview and confirmation with the same flags. Traction keeps its ownership record until it finishes removing the software and installer receipt. If the installed command is already gone, run it from a verified unpacked release. Retrying cannot restore erased files. Older installations without ownership evidence may require manual cleanup.
+
 ## Release evidence
 
 A manual workflow dispatch uploads the verified release set to Actions. Pushing a `vVERSION` tag matching the Cargo workspace version publishes the same verified files to GitHub Releases after every target passes. Each job verifies the end-user archive before extraction, runs both executable names from the archive, and drives Device Pause over authenticated loopback HTTP against its packaged daemon in an isolated temporary profile. The workflow verifies every archive again after gathering all four native results and before publication. The Actions summary and `release.json` retain each target's OS, OS version, architecture, packaged version and source commit.

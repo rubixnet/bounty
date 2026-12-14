@@ -36,7 +36,7 @@
 //! deleting them while they are read. Log text never reaches a log line,
 //! and paths only reach SQLite as `transcript_offset.path`.
 
-mod open;
+use crate::contained as open;
 
 use crate::clock::now_ms_i64 as now_ms;
 use std::collections::{HashMap, HashSet};
@@ -806,35 +806,8 @@ fn open(root: &Path, path: &Path) -> io::Result<(File, Metadata, String)> {
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
     }
-    let identity = file_identity(&file, &meta)?;
+    let identity = open::file_identity(&file, &meta)?;
     Ok((file, meta, identity))
-}
-
-/// Inode + device.
-#[cfg(unix)]
-fn file_identity(_file: &File, meta: &Metadata) -> io::Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(format!("{}:{}", meta.dev(), meta.ino()))
-}
-
-/// Volume serial number + 64-bit file index.
-#[cfg(windows)]
-fn file_identity(file: &File, _meta: &Metadata) -> io::Result<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of
-    // this plain C struct, and the handle is open for the call's duration.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(format!(
-        "{:08x}:{:08x}{:08x}",
-        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-    ))
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@
 //! Subcommands:
 //! - `--version` prints the packaged version without starting the daemon.
 //! - `doctor [--json]` reports local installation health without making changes.
-//! - `uninstall [--dry-run] [--data-dir <path>] [--port <n>]` removes the
-//!   per-user installation and keeps local history, Pairing and exports.
+//! - `uninstall [--dry-run] [--purge-local [--purge-exports]] [--data-dir <path>] [--port <n>]` removes the
+//!   per-user installation. Local data and exports are kept by default.
 //! - `pause [30m|2h]`, `resume` and `pause-status` (each with the usual
 //!   `--data-dir`, `--port` and, on macOS/Linux, `--socket-path`) drive the
 //!   running daemon's Device Pause over its bus (Unix socket first, else
@@ -244,11 +244,15 @@ fn uninstall(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let mut dry_run = false;
+        let mut purge_local = false;
+        let mut purge_exports = false;
         let mut options = Vec::new();
         let mut args = args;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--dry-run") if !dry_run => dry_run = true,
+                Some("--purge-local") if !purge_local => purge_local = true,
+                Some("--purge-exports") if !purge_exports => purge_exports = true,
                 Some("--data-dir" | "--port") => {
                     options.push(arg);
                     options.push(args.next().ok_or(UNINSTALL_USAGE)?);
@@ -257,10 +261,14 @@ fn uninstall(args: impl Iterator<Item = OsString>) -> Result<(), String> {
             }
         }
         let config = config_from_args(options.into_iter())?;
-        if config.http_port == 0 {
+        if config.http_port == 0 || (purge_exports && !purge_local) {
             return Err(UNINSTALL_USAGE.into());
         }
-        traction_daemon::run_uninstall(config, dry_run)
+        if purge_local {
+            traction_daemon::run_purge(&config, dry_run, purge_exports)
+        } else {
+            traction_daemon::run_uninstall(config, dry_run)
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -270,8 +278,7 @@ fn uninstall(args: impl Iterator<Item = OsString>) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-const UNINSTALL_USAGE: &str =
-    "usage: traction uninstall [--dry-run] [--data-dir <path>] [--port <n>]";
+const UNINSTALL_USAGE: &str = "usage: traction uninstall [--dry-run] [--purge-local [--purge-exports]] [--data-dir <path>] [--port <n>]";
 
 /// Prints a finished `export-bundle`/`verify` run. A non-zero code travels as
 /// the internal `exit:<n>` error so `main` returns it without printing more.

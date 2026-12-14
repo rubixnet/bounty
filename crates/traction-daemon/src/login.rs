@@ -22,7 +22,7 @@ use traction_core::sync::{
     PairingStatus,
 };
 
-use crate::fsutil::{write_atomically, write_owner_only};
+use crate::local_state::{write_atomically, write_owner_only};
 use crate::signing_key;
 use crate::sync::{SERVER_KEY_ID_FILE, SERVER_TOKEN_FILE, SERVER_URL_FILE, post_json};
 

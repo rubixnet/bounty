@@ -43,20 +43,21 @@ impl VaultKey {
     /// Reads `vault.key`; `Ok(None)` when Visual Proof Mode was never enabled.
     pub fn load(data_dir: &Path) -> io::Result<Option<Self>> {
         match fs::read(vault_dir(data_dir).join(VAULT_KEY_FILE)) {
-            Ok(bytes) => {
-                let bytes = Zeroizing::new(bytes);
-                <[u8; 32]>::try_from(bytes.as_slice())
-                    .map(|raw| Some(Self(Zeroizing::new(raw))))
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "vault.key is not 32 bytes; refusing to replace it",
-                        )
-                    })
-            }
+            Ok(bytes) => Self::from_bytes(&Zeroizing::new(bytes)).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        <[u8; 32]>::try_from(bytes)
+            .map(|raw| Self(Zeroizing::new(raw)))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault.key is not 32 bytes; refusing to replace it",
+                )
+            })
     }
 
     /// Reads `vault.key`, creating the Vault and a fresh key when missing.
@@ -80,7 +81,14 @@ impl VaultKey {
             .into_temp_path()
             .persist_noclobber(dir.join(VAULT_KEY_FILE))
         {
-            Ok(()) => Ok(Self(raw)),
+            Ok(()) => {
+                crate::local_state::record(
+                    data_dir,
+                    &Path::new(VAULT_DIR).join(VAULT_KEY_FILE),
+                    raw.as_ref(),
+                );
+                Ok(Self(raw))
+            }
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Self::load(data_dir)?
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "published Vault key disappeared")
@@ -157,6 +165,15 @@ pub fn read_frame(
         ));
     }
     let file = fs::read(frame_path(data_dir, frame_id))?;
+    decrypt_frame(&file, key, frame_id, frame_hash)
+}
+
+pub(crate) fn decrypt_frame(
+    file: &[u8],
+    key: &VaultKey,
+    frame_id: &str,
+    frame_hash: &[u8; 32],
+) -> io::Result<([u8; FRAME_SALT_LEN], Vec<u8>)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "frame file does not decrypt");
     if file.len() < NONCE_LEN + FRAME_SALT_LEN {
         return Err(invalid());

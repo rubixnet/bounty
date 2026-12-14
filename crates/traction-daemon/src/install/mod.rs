@@ -37,6 +37,6 @@ mod version;
 pub mod windows_release;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use removal::run as run_uninstall;
+pub use removal::{run as run_uninstall, run_purge};
 pub use settings::BACKUP_SUFFIX;
 pub use version::{MIN_ON_FAILURE_VERSION, VERSION_TIMEOUT, Version};
