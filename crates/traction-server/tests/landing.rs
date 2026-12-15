@@ -16,7 +16,7 @@ use common::review_fixtures::{
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use traction_server::{app::router, build_state, config::Config};
+use traction_server::{app::router, config::Config};
 
 async fn serve(web_port: u16) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -28,7 +28,7 @@ async fn serve(web_port: u16) -> String {
         "[server]\npublic_url = '{origin}'\nweb_port = {web_port}"
     ))
     .unwrap();
-    let app = router(Arc::new(build_state(pool, config, None).unwrap()));
+    let app = router(Arc::new(common::build_state(pool, config, None)));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     origin
 }

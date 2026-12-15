@@ -56,7 +56,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 use crate::app::{AppState, Clock, system_clock};
-use crate::auth::{AuthProvider, DevAuth};
+use crate::auth::AuthProvider;
 use crate::config::Config;
 use crate::decision::DecisionEngine;
 use crate::fanout::BroadcastFanout;
@@ -79,17 +79,6 @@ pub async fn ensure_standard_partitions(
     Ok(months.to_vec())
 }
 
-/// Builds the shared state. `clock` is microseconds since the Unix epoch.
-pub fn build_state(pool: PgPool, config: Config, clock: Option<Clock>) -> Result<AppState, String> {
-    let micros = clock.clone().unwrap_or_else(system_clock);
-    let engine = engine_from_config(
-        &config,
-        |name| std::env::var(name).ok(),
-        Arc::new(move || micros() / 1000),
-    )?;
-    build_state_with_engine(pool, config, clock, engine)
-}
-
 /// The configured `DecisionEngine`: `HeuristicEngine` (zero network) unless
 /// `[jev] enabled`, then `JevEngine`, which runs Heuristic first and falls
 /// back to it. An enabled Jev without its API key refuses to start.
@@ -107,14 +96,25 @@ pub fn engine_from_config(
     }
 }
 
-/// [`build_state`] with a chosen `DecisionEngine` (S4 wires `JevEngine`).
-pub fn build_state_with_engine(
+/// Builds the shared state using an explicit identity provider.
+pub fn build_state(
     pool: PgPool,
     config: Config,
-    clock: Option<Clock>,
-    engine: Arc<dyn DecisionEngine>,
+    clock: Clock,
+    auth: Box<dyn AuthProvider>,
+    engine: Option<Arc<dyn DecisionEngine>>,
 ) -> Result<AppState, String> {
-    let clock = clock.unwrap_or_else(system_clock);
+    let engine = match engine {
+        Some(engine) => engine,
+        None => {
+            let micros = Arc::clone(&clock);
+            engine_from_config(
+                &config,
+                |name| std::env::var(name).ok(),
+                Arc::new(move || micros() / 1000),
+            )?
+        }
+    };
     let blob_clock = Arc::clone(&clock);
     let blobs = blob::build(
         &config.blob,
@@ -122,22 +122,6 @@ pub fn build_state_with_engine(
         Arc::new(move || blob_clock() / 1000),
         |name| std::env::var(name).ok(),
     )?;
-    let auth: Box<dyn AuthProvider> = match config.auth.provider.as_str() {
-        "hackclub" => {
-            let secret = config
-                .auth
-                .client_secret(|name| std::env::var(name).ok())
-                .map_err(|e| e.to_string())?;
-            let settings =
-                OidcSettings::from_config(&config.auth, secret, &config.server.public_url)?;
-            Box::new(OidcProvider::new(settings, Arc::clone(&clock)))
-        }
-        "dev" => Box::new(DevAuth {
-            sub: config.auth.dev_sub.clone(),
-            display_name: config.auth.dev_display_name.clone(),
-        }),
-        other => return Err(format!("unknown auth provider `{other}`")),
-    };
     let unified_projects_db = if config.export.unified_projects_db.enabled {
         Some(Arc::new(export::UnifiedProjectsDbExporter::from_config(
             &config.export.unified_projects_db,
@@ -176,9 +160,31 @@ pub fn database_max_connections() -> Result<u32, String> {
     }
 }
 
-/// Connects to Postgres, migrates, creates partitions and starts the daily
-/// partition task. Returns the state ready for [`app::router`].
-pub async fn start(config: Config, database_url: &str) -> Result<Arc<AppState>, String> {
+/// Validates production OIDC before connecting to Postgres.
+pub async fn start(config: Config) -> Result<Arc<AppState>, String> {
+    let settings = OidcSettings::production(&config.auth, &config.server.public_url)?;
+    let database_url = config
+        .database_url(|name| std::env::var(name).ok())
+        .map_err(|error| error.to_string())?;
+    start_oidc(config, &database_url, settings).await
+}
+
+/// Starts the same Axum server with the isolated demo issuer.
+#[cfg(feature = "local-oidc")]
+pub async fn start_demo(
+    config: Config,
+    database_url: &str,
+    settings: OidcSettings,
+) -> Result<Arc<AppState>, String> {
+    start_oidc(config, database_url, settings).await
+}
+
+/// Connects to Postgres, applies migrations, and starts the partition task.
+async fn start_oidc(
+    config: Config,
+    database_url: &str,
+    settings: OidcSettings,
+) -> Result<Arc<AppState>, String> {
     let pool = PgPoolOptions::new()
         .max_connections(database_max_connections()?)
         .connect(database_url)
@@ -187,7 +193,9 @@ pub async fn start(config: Config, database_url: &str) -> Result<Arc<AppState>, 
     migrate(&pool)
         .await
         .map_err(|e| format!("migration failed: {e}"))?;
-    let state = Arc::new(build_state(pool, config, None)?);
+    let clock = system_clock();
+    let auth = Box::new(OidcProvider::new(settings, Arc::clone(&clock)));
+    let state = Arc::new(build_state(pool, config, clock, auth, None)?);
     let months = ensure_standard_partitions(&state.pool, state.now_ms())
         .await
         .map_err(|e| format!("cannot create partitions: {e}"))?;

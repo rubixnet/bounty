@@ -1077,7 +1077,7 @@ async fn concurrent_pairing_approvals_pin_one_public_key_to_one_account() {
     let server = start(&url, Config::default(), None).await;
     let mut config = Config::default();
     config.auth.dev_sub = "second-account".into();
-    let other = Arc::new(traction_server::build_state(server.pool.clone(), config, None).unwrap());
+    let other = Arc::new(common::build_state(server.pool.clone(), config, None));
     let key = device_key(23).verifying_key().to_hex();
     let start = |state| {
         pairing::start(

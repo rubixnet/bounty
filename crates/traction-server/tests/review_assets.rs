@@ -14,7 +14,7 @@ async fn serve() -> String {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://nobody@127.0.0.1:1/none")
         .unwrap();
-    let state = Arc::new(traction_server::build_state(pool, Config::default(), None).unwrap());
+    let state = Arc::new(common::build_state(pool, Config::default(), None));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = router(state);

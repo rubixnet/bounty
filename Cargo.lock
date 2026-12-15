@@ -2354,6 +2354,7 @@ dependencies = [
  "traction-core",
  "traction-daemon",
  "ureq",
+ "url",
  "webp",
  "zeroize",
 ]

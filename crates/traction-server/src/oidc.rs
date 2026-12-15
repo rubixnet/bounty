@@ -67,6 +67,29 @@ fn endpoint_ok(url: &str) -> bool {
 }
 
 impl OidcSettings {
+    pub(crate) fn production(auth: &AuthConfig, public_url: &str) -> Result<Self, String> {
+        if auth.provider != "hackclub" {
+            return Err("production requires [auth] provider = \"hackclub\"".into());
+        }
+        for (field, url) in [
+            ("issuer", Some(auth.issuer.as_str())),
+            (
+                "authorization_endpoint",
+                auth.authorization_endpoint.as_deref(),
+            ),
+            ("token_endpoint", auth.token_endpoint.as_deref()),
+            ("jwks_uri", auth.jwks_uri.as_deref()),
+        ] {
+            if url.is_some_and(|url| !production_endpoint(url)) {
+                return Err(format!("[auth] {field} must use HTTPS on a non-local host"));
+            }
+        }
+        let secret = auth
+            .client_secret(|name| std::env::var(name).ok())
+            .map_err(|error| error.to_string())?;
+        Self::from_config(auth, secret, public_url)
+    }
+
     /// Builds the settings from `[auth]`, the secret and the server's public
     /// URL. Refuses a missing client ID or a non-HTTPS endpoint.
     pub fn from_config(
@@ -104,6 +127,30 @@ impl OidcSettings {
         }
         Ok(settings)
     }
+}
+
+fn production_endpoint(endpoint: &str) -> bool {
+    if !traction_core::secure_http_url(endpoint) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.fragment().is_none()
+        && match url.host() {
+            Some(url::Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                !matches!(name, "localhost" | "localhost.localdomain")
+                    && !name.ends_with(".localhost")
+            }
+            Some(url::Host::Ipv4(ip)) => !ip.is_loopback() && !ip.is_unspecified(),
+            Some(url::Host::Ipv6(ip)) => {
+                let ip = ip.to_canonical();
+                !ip.is_loopback() && !ip.is_unspecified()
+            }
+            None => false,
+        }
 }
 
 /// Percent-encodes everything but RFC 3986 unreserved characters.

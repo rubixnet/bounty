@@ -640,7 +640,9 @@ fn start_server(o: &Opts, db_url: &str, port: u16, dir: &std::path::Path) -> Res
     });
     let config = format!(
         "[server]\nbind = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}\"\n\
-         database_url_env = \"TRACTION_DATABASE_URL\"\nbenchmark_timing = true\n[blob]\nlocal_dir = {:?}\n",
+         database_url_env = \"TRACTION_DATABASE_URL\"\nbenchmark_timing = true\n\
+         [auth]\nprovider = \"hackclub\"\nclient_id = \"traction-load\"\n\
+         client_secret_env = \"TRACTION_LOAD_UNUSED_OIDC_SECRET\"\n[blob]\nlocal_dir = {:?}\n",
         dir.join("blobs").to_string_lossy()
     );
     let config_path = dir.join("traction-server.toml");
@@ -649,6 +651,8 @@ fn start_server(o: &Opts, db_url: &str, port: u16, dir: &std::path::Path) -> Res
         .arg("--config")
         .arg(&config_path)
         .env("TRACTION_DATABASE_URL", db_url)
+        // The load driver seeds device tokens and makes no OIDC requests.
+        .env("TRACTION_LOAD_UNUSED_OIDC_SECRET", random_hex(32))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

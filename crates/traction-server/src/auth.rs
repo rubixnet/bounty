@@ -84,26 +84,6 @@ pub trait AuthProvider: Send + Sync {
     }
 }
 
-/// Logs everyone in as one configured user. For development and tests only;
-/// S2 adds Hack Club OIDC beside it.
-pub struct DevAuth {
-    pub sub: String,
-    pub display_name: String,
-}
-
-impl AuthProvider for DevAuth {
-    fn id(&self) -> &'static str {
-        "dev"
-    }
-
-    fn begin(&self, _purpose: LoginPurpose, _session: Option<&str>) -> AuthStep {
-        AuthStep::Identified(Identity {
-            sub: self.sub.clone(),
-            display_name: self.display_name.clone(),
-        })
-    }
-}
-
 /// Reuse the account created by any of the three sign-in flows.
 pub(crate) async fn upsert_user<'db>(
     db: impl sqlx::PgExecutor<'db>,
@@ -335,21 +315,6 @@ pub fn message_page(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_dev_provider_identifies_the_configured_user() {
-        let provider = DevAuth {
-            sub: "u1".into(),
-            display_name: "U".into(),
-        };
-        assert_eq!(
-            provider.begin(LoginPurpose::Pairing("CODE".into()), None),
-            AuthStep::Identified(Identity {
-                sub: "u1".into(),
-                display_name: "U".into()
-            })
-        );
-    }
 
     #[test]
     fn csrf_needs_a_matching_cookie_and_field() {

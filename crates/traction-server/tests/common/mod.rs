@@ -22,8 +22,10 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinHandle;
 use traction_core::sync::{HeartbeatRequest, PairingStartRequest, PairingStartResponse};
 use traction_core::{ActivityRollup, DeviceSigningKey, StruggleAxes, TelemetryTier, WorkBucket};
-use traction_server::app::{AppState, Clock, router};
+use traction_server::app::{AppState, Clock, router, system_clock};
+use traction_server::auth::{AuthProvider, AuthStep, Identity, LoginPurpose};
 use traction_server::config::Config;
+use traction_server::oidc::{OidcProvider, OidcSettings};
 use zeroize::Zeroizing;
 
 pub fn database_url() -> Option<String> {
@@ -53,6 +55,48 @@ impl Drop for TestServer {
 
 pub fn fixed_clock(ms: u64) -> Clock {
     Arc::new(move || ms * 1000)
+}
+
+struct FixtureAuth(Identity);
+
+impl AuthProvider for FixtureAuth {
+    fn id(&self) -> &'static str {
+        "dev"
+    }
+
+    fn begin(&self, _purpose: LoginPurpose, _session: Option<&str>) -> AuthStep {
+        AuthStep::Identified(self.0.clone())
+    }
+}
+
+pub fn build_state(pool: PgPool, config: Config, clock: Option<Clock>) -> AppState {
+    build_test_state(pool, config, clock, None)
+}
+
+fn build_test_state(
+    pool: PgPool,
+    config: Config,
+    clock: Option<Clock>,
+    engine: Option<Arc<dyn traction_server::decision::DecisionEngine>>,
+) -> AppState {
+    let clock = clock.unwrap_or_else(system_clock);
+    let auth: Box<dyn AuthProvider> = match config.auth.provider.as_str() {
+        "dev" => Box::new(FixtureAuth(Identity {
+            sub: config.auth.dev_sub.clone(),
+            display_name: config.auth.dev_display_name.clone(),
+        })),
+        "hackclub" => {
+            let secret = config
+                .auth
+                .client_secret(|name| std::env::var(name).ok())
+                .unwrap();
+            let settings =
+                OidcSettings::from_config(&config.auth, secret, &config.server.public_url).unwrap();
+            Box::new(OidcProvider::new(settings, Arc::clone(&clock)))
+        }
+        other => panic!("unexpected test auth provider `{other}`"),
+    };
+    traction_server::build_state(pool, config, clock, auth, engine).unwrap()
 }
 
 /// A fresh database, migrated, with the standard partitions, and a server.
@@ -87,12 +131,7 @@ pub async fn start_with_engine(
         .await
         .unwrap();
     traction_server::migrate(&pool).await.unwrap();
-    let state = Arc::new(match engine {
-        Some(engine) => {
-            traction_server::build_state_with_engine(pool.clone(), config, clock, engine).unwrap()
-        }
-        None => traction_server::build_state(pool.clone(), config, clock).unwrap(),
-    });
+    let state = Arc::new(build_test_state(pool.clone(), config, clock, engine));
     let months = traction_server::ensure_standard_partitions(&pool, state.now_ms())
         .await
         .unwrap();

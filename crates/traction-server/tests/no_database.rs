@@ -101,13 +101,83 @@ fn the_server_binary_refuses_to_start_with_a_secret_written_inline() {
 fn the_server_binary_needs_its_database_url_from_the_environment() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("traction-server.toml");
-    std::fs::write(&config, "").unwrap();
+    std::fs::write(
+        &config,
+        "[auth]\nprovider = 'hackclub'\nclient_id = 'config-test'\n\
+         token_endpoint = 'https://auth.hackclub.com/oauth/token'\n",
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_traction-server"))
         .arg("--config")
         .arg(&config)
         .env_remove("TRACTION_DATABASE_URL")
+        .env("TRACTION_OIDC_CLIENT_SECRET", "config-test-secret")
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("TRACTION_DATABASE_URL"));
+}
+
+#[test]
+fn the_production_server_rejects_mock_auth_and_loopback_issuer_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("traction-server.toml");
+    let refuse = |text: String, reason: &str| {
+        std::fs::write(&config, text).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_traction-server"))
+            .arg("--config")
+            .arg(&config)
+            .env_remove("TRACTION_DATABASE_URL")
+            .env("TRACTION_OIDC_CLIENT_SECRET", "config-test-secret")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+
+    for mode in ["dev", "local", "local-oidc", "mock", "test"] {
+        refuse(
+            format!("[auth]\nprovider = '{mode}'"),
+            "production requires",
+        );
+    }
+    for (setting, endpoint) in [
+        ("issuer", "http://127.0.0.1:3979"),
+        ("issuer", "http://auth.example.org"),
+        ("issuer", "https://127.0.0.2:3979"),
+        ("issuer", "https://127.1:3979"),
+        (
+            "authorization_endpoint",
+            "https://IdP.LocalHost.:3979/oauth/authorize",
+        ),
+        ("token_endpoint", "https://[::1]:3979/oauth/token"),
+        ("jwks_uri", "https://[::ffff:127.0.0.1]:3979/oauth/keys"),
+    ] {
+        refuse(
+            format!(
+                "[auth]\nprovider = 'hackclub'\nclient_id = 'config-test'\n{setting} = '{endpoint}'"
+            ),
+            &format!("{setting} must use HTTPS on a non-local host"),
+        );
+    }
+    refuse(
+        "[auth]\nprovider = 'hackclub'\nclient_id = 'config-test'\ndev_sub = 'example'".into(),
+        "unknown field `dev_sub`",
+    );
+}
+
+#[test]
+fn the_production_binary_omits_the_demo_identity_provider() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_traction-server")).unwrap();
+    for fixture in [
+        b"traction-test-client".as_slice(),
+        b"test-client-secret-value",
+    ] {
+        assert!(
+            !binary
+                .windows(fixture.len())
+                .any(|window| window == fixture)
+        );
+    }
 }

@@ -500,10 +500,12 @@ impl Jev {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
-    /// `dev` (development and tests) or `hackclub` (OIDC).
+    /// Production selects `hackclub`. The default is used by in-process fixtures.
     pub provider: String,
-    /// The stable `sub` the dev provider logs everyone in as.
+    /// The stable subject and display name for the in-process test provider.
+    #[serde(skip)]
     pub dev_sub: String,
+    #[serde(skip)]
     pub dev_display_name: String,
     /// OIDC issuer; the `iss` claim must equal it exactly.
     pub issuer: String,
@@ -851,7 +853,11 @@ fn find_inline_secret(table: &toml::Table, prefix: &str) -> Option<String> {
             toml::Value::String(_) => {
                 let lower = key.to_ascii_lowercase();
                 let is_reference = lower.ends_with("_env") || lower.ends_with("_file");
-                if !is_reference && SECRET_WORDS.iter().any(|w| lower.contains(w)) {
+                // This is the OIDC exchange URL, not the token it issues.
+                if path != "auth.token_endpoint"
+                    && !is_reference
+                    && SECRET_WORDS.iter().any(|w| lower.contains(w))
+                {
                     return Some(path);
                 }
             }

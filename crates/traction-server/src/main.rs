@@ -33,11 +33,8 @@ async fn run() -> Result<(), String> {
     } else {
         Config::default()
     };
-    let database_url = config
-        .database_url(|name| std::env::var(name).ok())
-        .map_err(|e| e.to_string())?;
     let bind = config.server.bind.clone();
-    let state = traction_server::start(config, &database_url).await?;
+    let state = traction_server::start(config).await?;
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;

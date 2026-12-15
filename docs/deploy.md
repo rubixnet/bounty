@@ -40,6 +40,35 @@ Deploy only after `build:release` succeeds. The four [install commands](releases
 
 To test from the repository root after `npm ci`, run `npm exec -- playwright install chromium --only-shell` then `npm test -w apps/web`. This builds the package and runs Chromium through the real Axum router on ephemeral loopback ports. A loopback release mirror checks the copied command across upgrades without executing the installer. Set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges and `TRACTION_REQUIRE_DB=1` to require the signed-in reviewer check. Without a database, the anonymous check still runs.
 
+### Local sign-in demo
+
+Use a disposable PostgreSQL 17 database. From the repository root, build and start the same standalone web package used for deployment.
+
+```sh
+npm ci
+npm run build -w apps/web
+HOSTNAME=127.0.0.1 PORT=3000 node apps/web/.next/standalone/apps/web/server.js
+```
+
+In another terminal set `TRACTION_DEMO_DATABASE_URL` to the disposable database's connection string and start the demo server.
+
+```sh
+cargo run -p traction-server --features local-oidc --bin traction-oidc-demo -- --web-port 3000
+```
+
+Open `http://127.0.0.1:8080/sign-in` and choose **Login with Hack Club**. The demo starts a separate loopback issuer with the fixture account Ada Lovelace. It runs the authorization-code and PKCE exchange through the real Axum callback, then opens the dashboard. `--invalid-token issuer` or `--invalid-token signature` makes the demo issuer send a token that Axum rejects.
+
+For the automated check set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges. Run the commands below from the repository root. The test starts its own Next.js and Axum processes and creates and drops a browser test database.
+
+```sh
+npm ci
+npm run build -w apps/web
+npm exec -- playwright install chromium --only-shell
+cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture
+```
+
+Production starts with `traction-server --config /etc/traction/traction-server.toml`. That binary requires `[auth] provider = "hackclub"` and rejects HTTP and loopback issuer, authorization, token, and key URLs. The release build includes only the production server.
+
 ## 2. Postgres
 
 ```sh

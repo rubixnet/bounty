@@ -1,5 +1,5 @@
-//! A test OpenID Connect identity provider that runs inside the test. It is
-//! a real HTTP server on loopback that checks the authorization-code + PKCE
+//! A test OpenID Connect identity provider shared by tests and the opt-in demo.
+//! The HTTP server on loopback checks the authorization-code + PKCE
 //! exchange and issues real RS256-signed id tokens (the committed test key
 //! `tests/data/idp_test_rsa.pem`, which protects nothing), so the server's
 //! OIDC provider is exercised against genuine signatures, not stubs.
@@ -20,6 +20,8 @@ use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, PrivateKey};
 use serde_json::json;
 use tokio::task::JoinHandle;
+use traction_server::app::Clock;
+use traction_server::token::random_hex;
 
 pub const CLIENT_ID: &str = "traction-test-client";
 pub const CLIENT_SECRET: &str = "test-client-secret-value";
@@ -45,13 +47,15 @@ struct Issued {
     challenge: String,
     nonce: String,
     redirect_uri: String,
+    expires_at: u64,
 }
 
 pub struct IdpState {
     issuer: String,
+    callback: Option<String>,
     key: PrivateKey,
     other: PrivateKey,
-    now_ms: u64,
+    clock: Clock,
     codes: Mutex<HashMap<String, Issued>>,
     behaviour: Mutex<Behaviour>,
     pub token_requests: Mutex<u32>,
@@ -93,7 +97,7 @@ fn sign(key: &PrivateKey, input: &str) -> String {
 }
 
 fn id_token(state: &IdpState, nonce: &str, behaviour: Behaviour) -> String {
-    let now_s = state.now_ms / 1000;
+    let now_s = (state.clock)() / 1_000_000;
     let mut claims = json!({
         "iss": if behaviour == Behaviour::WrongIssuer { "https://evil.example" } else { state.issuer.as_str() },
         "sub": "hc-user-1",
@@ -151,23 +155,35 @@ async fn authorize(
         || get("state").is_empty()
         || get("nonce").is_empty()
         || !get("scope").split(' ').any(|s| s == "openid")
+        || state
+            .callback
+            .as_deref()
+            .is_some_and(|callback| callback != get("redirect_uri"))
     {
         return (StatusCode::BAD_REQUEST, "bad authorization request").into_response();
     }
-    let code = format!("code-{}", state.codes.lock().unwrap().len() + 1);
-    state.codes.lock().unwrap().insert(
-        code.clone(),
+    let code = random_hex(32);
+    let location = format!("{}?code={code}&state={}", get("redirect_uri"), get("state"));
+    let Ok(location) = HeaderValue::from_str(&location) else {
+        return (StatusCode::BAD_REQUEST, "bad redirect URI").into_response();
+    };
+    let now = (state.clock)();
+    let mut codes = state.codes.lock().unwrap();
+    codes.retain(|_, issued| issued.expires_at > now);
+    if codes.len() >= 10_000 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    codes.insert(
+        code,
         Issued {
             challenge: get("code_challenge").to_owned(),
             nonce: get("nonce").to_owned(),
             redirect_uri: get("redirect_uri").to_owned(),
+            expires_at: now + 600_000_000,
         },
     );
-    let location = format!("{}?code={code}&state={}", get("redirect_uri"), get("state"));
     let mut response = StatusCode::FOUND.into_response();
-    response
-        .headers_mut()
-        .insert(LOCATION, HeaderValue::from_str(&location).unwrap());
+    response.headers_mut().insert(LOCATION, location);
     response
 }
 
@@ -190,6 +206,7 @@ async fn token(
         || get("client_id") != CLIENT_ID
         || get("client_secret") != CLIENT_SECRET
         || get("redirect_uri") != issued.redirect_uri
+        || issued.expires_at <= (state.clock)()
         || !pkce_ok
     {
         return (
@@ -217,13 +234,25 @@ async fn keys(State(state): State<Arc<IdpState>>) -> Json<serde_json::Value> {
 
 /// Starts the identity provider; its tokens are issued as of `now_ms`.
 pub async fn start(now_ms: u64) -> Idp {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    serve(Arc::new(move || now_ms * 1000), None).await.unwrap()
+}
+
+pub async fn serve(clock: Clock, callback: Option<String>) -> std::io::Result<Idp> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // The demo's sign-in cookies belong to 127.0.0.1. Give the issuer a
+    // distinct hostname so the browser never shares cookies between them.
+    let base = if callback.is_some() {
+        format!("http://localhost:{}", addr.port())
+    } else {
+        format!("http://{addr}")
+    };
     let state = Arc::new(IdpState {
         issuer: base.clone(),
+        callback,
         key: load(include_str!("../data/idp_test_rsa.pem")),
         other: load(include_str!("../data/idp_other_rsa.pem")),
-        now_ms,
+        clock,
         codes: Mutex::new(HashMap::new()),
         behaviour: Mutex::new(Behaviour::Good),
         token_requests: Mutex::new(0),
@@ -236,22 +265,27 @@ pub async fn start(now_ms: u64) -> Idp {
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Idp { base, state, task }
+    Ok(Idp { base, state, task })
 }
 
 /// The `auth` config section pointing at this provider.
-pub fn auth_config(
-    idp: &Idp,
-    secret_file: &std::path::Path,
-) -> traction_server::config::AuthConfig {
+pub fn oidc_config(idp: &Idp) -> traction_server::config::AuthConfig {
     traction_server::config::AuthConfig {
         provider: "hackclub".into(),
         issuer: idp.issuer(),
         client_id: CLIENT_ID.into(),
-        client_secret_file: Some(secret_file.to_string_lossy().into_owned()),
         authorization_endpoint: Some(format!("{}/authorize", idp.base)),
         token_endpoint: Some(format!("{}/token", idp.base)),
         jwks_uri: Some(format!("{}/keys", idp.base)),
         ..Default::default()
     }
+}
+
+pub fn auth_config(
+    idp: &Idp,
+    secret_file: &std::path::Path,
+) -> traction_server::config::AuthConfig {
+    let mut config = oidc_config(idp);
+    config.client_secret_file = Some(secret_file.to_string_lossy().into_owned());
+    config
 }
