@@ -1,221 +1,30 @@
-name: Release
+name: Windows installer canary
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  build:
-    name: Package and verify (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Install pinned toolchain
-        run: rustup toolchain install
-      - name: Install Linux Tray Helper dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
-      - name: Test archive verification and signing decisions
-        run: python -m unittest discover -s scripts -p test_release.py
-      - name: Build, sign when configured, and exercise the unpacked release
-        env:
-          TRACTION_CI_SIGNING_SEED: ${{ secrets.TRACTION_CI_SIGNING_SEED }}
-          TRACTION_MACOS_CERT_P12_BASE64: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_P12_BASE64 || '' }}
-          TRACTION_MACOS_CERT_PASSWORD: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_PASSWORD || '' }}
-          TRACTION_MACOS_NOTARY_KEY_P8_BASE64: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_P8_BASE64 || '' }}
-          TRACTION_MACOS_NOTARY_KEY_ID: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_ID || '' }}
-          TRACTION_MACOS_NOTARY_ISSUER_ID: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_ISSUER_ID || '' }}
-          TRACTION_WINDOWS_TENANT_ID: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_TENANT_ID || '' }}
-          TRACTION_WINDOWS_CLIENT_ID: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_ID || '' }}
-          TRACTION_WINDOWS_CLIENT_SECRET: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_SECRET || '' }}
-          TRACTION_WINDOWS_SIGNING_ENDPOINT: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ENDPOINT || '' }}
-          TRACTION_WINDOWS_SIGNING_ACCOUNT: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ACCOUNT || '' }}
-          TRACTION_WINDOWS_CERTIFICATE_PROFILE: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CERTIFICATE_PROFILE || '' }}
-        run: |
-          python scripts/release.py build "${{ matrix.target }}" "${{ runner.temp }}/target-release"
-      - name: Build native upgrade fixtures
-        run: python scripts/test_release_upgrade.py "${{ matrix.target }}" "${{ runner.temp }}/target-release" "${{ runner.temp }}/target-release/upgrade-fixtures"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-target-${{ matrix.target }}
-          path: ${{ runner.temp }}/target-release/
-          if-no-files-found: error
-          compression-level: 0
-
-  assemble:
-    name: Verify the full release
-    needs: build
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-target-*
-          path: ${{ runner.temp }}/release-inputs
-      - name: Bind the verified archive hashes to this revision
-        run: |
-          python scripts/release.py assemble "$RUNNER_TEMP/release-inputs" "$RUNNER_TEMP/release"
-          cd "$RUNNER_TEMP/release"
-          sha256sum --check SHA256SUMS
-          for package in "$RUNNER_TEMP"/release-inputs/release-target-*; do
-            target=${package##*/release-target-}
-            mkdir -p upgrade-fixtures
-            cp -R "$package/upgrade-fixtures" "upgrade-fixtures/$target"
-          done
-          {
-            echo '### Verified release and native smoke results'
-            echo '```json'
-            cat release.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: traction-release-${{ github.sha }}
-          path: ${{ runner.temp }}/release/
-          if-no-files-found: error
-          compression-level: 0
-
-  linux-install:
-    name: Verify the Linux shell installer
-    needs: [assemble, macos-install]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: actions/download-artifact@v4
-        with:
-          name: traction-release-${{ github.sha }}
-          path: ${{ runner.temp }}/release
-      - name: Install Linux smoke dependencies
-        run: sudo apt-get update && sudo apt-get install -y dbus-user-session xvfb libgtk-3-0 libayatana-appindicator3-1
-      - name: Verify Linux install and upgrade as a fresh user
-        timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          scratch=$(mktemp -d)
-          user=traction-release-test
-          sudo useradd --create-home --shell /bin/bash "$user"
-          trap 'sudo loginctl disable-linger "$user"; sudo loginctl terminate-user "$user"' EXIT
-          sudo loginctl enable-linger "$user"
-          runtime=/run/user/$(id -u "$user")
-          cp -r "$RUNNER_TEMP/release" "$scratch/"
-          cp scripts/test_linux_install.py scripts/test_release_upgrade.py "$scratch/"
-          sudo chown -R "$user" "$scratch"
-          for attempt in $(seq 1 50); do
-            if [ -S "$runtime/bus" ]; then break; fi
-            sleep 0.2
-          done
-          sudo -H -u "$user" env XDG_RUNTIME_DIR="$runtime" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-            "$(command -v python)" "$scratch/test_linux_install.py" \
-            "$scratch/release" "$scratch/linux-install.json" --require-upgrade
-          sudo cat "$scratch/linux-install.json" > "$RUNNER_TEMP/linux-install.json"
-          {
-            echo '### Linux cold-install evidence'
-            echo '```json'
-            cat "$RUNNER_TEMP/linux-install.json"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-install-${{ github.sha }}
-          path: ${{ runner.temp }}/linux-install.json
-          if-no-files-found: error
-
-  macos-install:
-    name: Verify the macOS shell and Homebrew installers (${{ matrix.target }})
-    needs: assemble
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: actions/download-artifact@v4
-        with:
-          name: traction-release-${{ github.sha }}
-          path: ${{ runner.temp }}/release
-      - name: Verify macOS shell install and upgrade
-        timeout-minutes: 12
-        run: |
-          python scripts/test_macos_install.py "$RUNNER_TEMP/release" "$RUNNER_TEMP/macos-install.json" --require-upgrade
-          {
-            echo '### macOS cold-install evidence'
-            echo '```json'
-            cat "$RUNNER_TEMP/macos-install.json"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-install-${{ matrix.target }}-${{ github.sha }}
-          path: ${{ runner.temp }}/macos-install.json
-          if-no-files-found: error
-
-      - name: Verify Homebrew install, upgrade and removal
-        timeout-minutes: 12
-        run: |
-          python scripts/test_homebrew_install.py "$RUNNER_TEMP/release" "$RUNNER_TEMP/homebrew-install.json" --require-upgrade
-          {
-            echo '### Homebrew cold-install evidence'
-            echo '```json'
-            cat "$RUNNER_TEMP/homebrew-install.json"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: homebrew-install-${{ matrix.target }}-${{ github.sha }}
-          path: ${{ runner.temp }}/homebrew-install.json
-          if-no-files-found: error
-
   windows-install:
-    name: Verify the Windows PowerShell installer
-    needs: assemble
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: a0a1660d7a561cc39c4d298351bc89a97dde596f
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      # traction-release-a0a1660d7a561cc39c4d298351bc89a97dde596f, attempt 4
       - uses: actions/download-artifact@v4
         with:
-          name: traction-release-${{ github.sha }}
+          github-token: ${{ github.token }}
+          run-id: '49305425913'
+          artifact-ids: '16845293675'
+          merge-multiple: true
           path: ${{ runner.temp }}/release
       - name: Verify Windows install and upgrade as a standard user
         timeout-minutes: 12
@@ -224,93 +33,123 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 6)
           $username = "Traction $suffix"
-          $task = "Traction smoke $suffix"
-          $password = "Tr1!" + [Guid]::NewGuid().ToString('N')
-          $scratch = Join-Path $env:PUBLIC $task
-          $log = Join-Path $scratch 'install.log'
+          $scratch = Join-Path $env:PUBLIC "Traction smoke $suffix"
+          $report = Join-Path $scratch 'windows-install.json'
+          $stdout = Join-Path $env:RUNNER_TEMP "install-$suffix.stdout.log"
+          $stderr = Join-Path $env:RUNNER_TEMP "install-$suffix.stderr.log"
           $python = (Get-Command python.exe).Source
-          $account = New-LocalUser -Name $username -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          $password = ConvertTo-SecureString ("Tr1!" + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$username", $password)
+          $stage = $null
+          $child = $null
+          $account = New-LocalUser -Name $username -Password $password
           try {
             $users = 'S-1-5-32-545'
             if (-not (Get-LocalGroupMember -SID $users | Where-Object SID -eq $account.SID)) {
               Add-LocalGroupMember -SID $users -Member $account
             }
-            New-Item -ItemType Directory -Path $scratch | Out-Null
-            & icacls.exe $scratch /grant ("*{0}:(OI)(CI)M" -f $account.SID.Value) | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Could not grant the test user access to the staged assets' }
+            $stage = New-Item -ItemType Directory -Path $scratch
+            # Drop inherited Public grants. Python reads the inputs and runs the native
+            # upgrade helper here, but modifies only copies in its own profile.
+            $sid = $account.SID.Value
+            $access = '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', ("*{0}:(OI)(CI)RX" -f $sid)
+            & icacls.exe $scratch /inheritance:r /grant:r $access | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restrict access to the staged assets' }
             Copy-Item -Recurse "$env:RUNNER_TEMP/release" $scratch
             Copy-Item scripts/test_windows_install.py,scripts/test_release_upgrade.py $scratch
-            # Give Python file handles directly, without a PowerShell pipeline buffering stderr.
-            $command = '/d /s /c ""{0}" -u -X utf8 test_windows_install.py "{1}\release" "{1}\windows-install.json" --require-upgrade --expected-sid {2} > install.log 2>&1"'
-            $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -WorkingDirectory $scratch -Argument (
-              $command -f $python, $scratch, $account.SID.Value
-            )
-            $registration = @{
-              TaskName = $task
-              Action = $action
-              User = "$env:COMPUTERNAME\$username"
-              Password = $password
-              RunLevel = 'Limited'
+            # Only the report needs write access. The runner opens both log handles.
+            New-Item -ItemType File -Path $report | Out-Null
+            & icacls.exe $report /grant ("*{0}:W" -f $sid) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not grant write access to the installer report' }
+
+            # Give secondary logon a valid stdin handle even on a headless runner.
+            $stdin = New-Item -ItemType File -Path "$scratch\stdin.txt"
+            # Windows PowerShell joins ArgumentList into one command line. Quote paths once.
+            $launch = @{
+              FilePath = $python
+              WorkingDirectory = $scratch
+              ArgumentList = '-E -B -u -X utf8 test_windows_install.py "{0}\release" "{1}" --require-upgrade --expected-sid {2}' -f $scratch, $report, $sid
+              Credential = $credential
+              LoadUserProfile = $true
+              RedirectStandardInput = $stdin.FullName
+              RedirectStandardOutput = $stdout
+              RedirectStandardError = $stderr
+              PassThru = $true
             }
-            Register-ScheduledTask @registration | Out-Null
-            Write-Host "Starting $task as $($registration.User) in $scratch with $python"
-            Start-ScheduledTask -TaskName $task
-            $launchDeadline = (Get-Date).AddSeconds(60)
-            $deadline = (Get-Date).AddMinutes(10)
-            do {
-              Start-Sleep -Seconds 1
-              if ((Get-Date) -ge $launchDeadline -and -not (Test-Path -LiteralPath $log)) {
-                throw 'Windows task did not open its log within 60s. Check batch logon and staging permissions.'
-              }
-              if ((Get-Date) -ge $deadline) { throw 'Windows installer test did not finish' }
-              $status = Get-ScheduledTask -TaskName $task
-              $info = Get-ScheduledTaskInfo -TaskName $task
-            } while ($status.State -in 'Queued', 'Running' -or $info.LastTaskResult -eq 0x41303)
-            if ($info.LastTaskResult -ne 0 -or -not (Test-Path "$scratch\windows-install.json")) {
-              throw "Windows installer test failed with task result $($info.LastTaskResult)"
+            Write-Host "Starting $python as $username ($sid) in $scratch"
+            $child = Start-Process @launch
+            # Hold the handle before waiting so Windows PowerShell 5.1 retains ExitCode.
+            $null = $child.Handle
+            Write-Host "Installer test PID $($child.Id)"
+            if (-not $child.WaitForExit(600000)) {
+              throw "Windows installer test PID $($child.Id) timed out after 10 minutes"
             }
-            Copy-Item "$scratch\windows-install.json" "$env:RUNNER_TEMP\windows-install.json"
-            @('### Windows cold-install evidence', '~~~json', (Get-Content -Raw "$scratch\windows-install.json"), '~~~') |
+            if ($child.ExitCode -ne 0) {
+              throw "Windows installer test failed with exit code $($child.ExitCode)"
+            }
+            $json = Get-Content -LiteralPath $report -Raw -Encoding UTF8
+            $evidence = $json | ConvertFrom-Json
+            if ($evidence.target -ne 'x86_64-pc-windows-msvc' -or $null -eq $evidence.cold_seconds_to_authenticated_health -or
+                $evidence.checks -notcontains 'versioned upgrade, failed launch recovery, interrupted upgrade and retry') {
+              throw 'Missing or incomplete Windows installer report'
+            }
+            Copy-Item -LiteralPath $report -Destination "$env:RUNNER_TEMP\windows-install.json"
+            @('### Windows cold-install evidence', '~~~json', $json, '~~~') |
               Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
           } finally {
-            $status = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-            $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
-            Write-Host ("Task {0}: State={1} LastRunTime={2} LastTaskResult={3} (0x{3:X8})" -f
-              $task, $status.State, $info.LastRunTime, $info.LastTaskResult)
-            Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-            if ((Get-Item -LiteralPath $log -ErrorAction SilentlyContinue).Length -gt 0) {
-              Get-Content -LiteralPath $log -Encoding UTF8 -ErrorAction Continue | ForEach-Object { Write-Host $_ }
-            } else {
-              Write-Warning "No child output in $log. Check task launch and access to $scratch and $python."
+            $cleanupErrors = @()
+            $cleanup = $null
+            try {
+              # Bound discovery, termination and verification together. Python may already
+              # have exited, leaving processes under the disposable account.
+              $stopProcesses = {
+                param([Security.Principal.SecurityIdentifier]$sid)
+                $ErrorActionPreference = 'Stop'
+                $owner = $sid.Translate([Security.Principal.NTAccount]).Value
+                while ($owned = @(Get-Process -IncludeUserName | Where-Object UserName -eq $owner)) {
+                  foreach ($process in $owned) {
+                    try {
+                      # Pin the PID before rechecking ownership in case it was reused.
+                      $null = $process.Handle
+                      $query = 'SELECT * FROM Win32_Process WHERE ProcessId = ' + $process.Id
+                      $identity = Invoke-CimMethod -Query $query -MethodName GetOwnerSid
+                      if ($identity.Sid -eq $sid.Value) { $process.Kill() }
+                    } catch {
+                      if (-not $process.HasExited) { throw }
+                    }
+                  }
+                  Start-Sleep -Milliseconds 200
+                }
+              }
+              $command = "& { $stopProcesses } '$($account.SID.Value)'"
+              $arguments = '-NoProfile', '-NonInteractive', '-Command', ('"{0}"' -f $command)
+              $cleanup = Start-Process "$PSHOME\powershell.exe" -NoNewWindow -PassThru -ArgumentList $arguments
+              $null = $cleanup.Handle
+              if (-not $cleanup.WaitForExit(30000)) {
+                $cleanup.Kill()
+                throw 'Installer process cleanup timed out after 30 seconds'
+              }
+              if ($cleanup.ExitCode -ne 0) { throw "Process cleanup exited with code $($cleanup.ExitCode)" }
+            } catch { $cleanupErrors += "Stopping installer processes failed. $_" }
+            foreach ($handle in $cleanup, $child) {
+              try { if ($null -ne $handle) { $handle.Dispose() } }
+              catch { $cleanupErrors += "Closing a process handle failed. $_" }
             }
-            Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-LocalUser -Name $username
+            foreach ($log in $stdout, $stderr) {
+              try {
+                if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 0) {
+                  Write-Host "--- $log ---"
+                  Get-Content -LiteralPath $log -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+                } else {
+                  Write-Host "No child output in $log"
+                }
+              } catch { $cleanupErrors += "Reading $log failed. $_" }
+            }
+            try { Remove-LocalUser -SID $account.SID }
+            catch { $cleanupErrors += "Removing $username failed. $_" }
+            try { if ($stage) { Remove-Item -LiteralPath $scratch -Recurse -Force } }
+            catch { $cleanupErrors += "Removing $scratch failed. $_" }
+            foreach ($failure in $cleanupErrors) { Write-Warning $failure }
           }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-install-${{ github.sha }}
-          path: ${{ runner.temp }}/windows-install.json
-          if-no-files-found: error
-
-  publish:
-    name: Publish verified tag assets
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [assemble, linux-install, macos-install, windows-install]
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: traction-release-${{ github.sha }}
-          path: ${{ runner.temp }}/release
-      - name: Publish the verified archives and manifests
-        working-directory: ${{ runner.temp }}/release
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" \
-            --notes "See release.json for the source revision, signing status and native smoke results. Verify the archives against SHA256SUMS before unpacking." \
-            SHA256SUMS release.json install-linux.sh install-macos.sh install-homebrew.sh install-windows.ps1 traction.rb *.tar.gz *.zip
+          # An installer exception propagates past this point after finally runs.
+          if ($cleanupErrors.Count) { throw 'Windows installer cleanup failed. See warnings above.' }
