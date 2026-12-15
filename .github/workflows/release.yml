@@ -224,68 +224,142 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 6)
           $username = "Traction $suffix"
-          $task = "Traction smoke $suffix"
-          $password = "Tr1!" + [Guid]::NewGuid().ToString('N')
-          $scratch = Join-Path $env:PUBLIC $task
-          $log = Join-Path $scratch 'install.log'
+          $scratch = Join-Path $env:PUBLIC "Traction smoke $suffix"
+          $report = Join-Path $scratch 'windows-install.json'
+          $stdout = Join-Path $env:RUNNER_TEMP "install-$suffix.stdout.log"
+          $stderr = Join-Path $env:RUNNER_TEMP "install-$suffix.stderr.log"
           $python = (Get-Command python.exe).Source
-          $account = New-LocalUser -Name $username -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          $password = ConvertTo-SecureString ("Tr1!" + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $credential = [PSCredential]::new("$env:COMPUTERNAME\$username", $password)
+          $stage = $null
+          $child = $null
+          $account = New-LocalUser -Name $username -Password $password
           try {
             $users = 'S-1-5-32-545'
             if (-not (Get-LocalGroupMember -SID $users | Where-Object SID -eq $account.SID)) {
               Add-LocalGroupMember -SID $users -Member $account
             }
-            New-Item -ItemType Directory -Path $scratch | Out-Null
-            & icacls.exe $scratch /grant ("*{0}:(OI)(CI)M" -f $account.SID.Value) | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Could not grant the test user access to the staged assets' }
+            $stage = New-Item -ItemType Directory -Path $scratch
+            # Drop inherited Public grants. Python reads the inputs and runs the native
+            # upgrade helper here, but modifies only copies in its own profile.
+            $sid = $account.SID.Value
+            $access = '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', ("*{0}:(OI)(CI)RX" -f $sid)
+            & icacls.exe $scratch /inheritance:r /grant:r $access | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restrict access to the staged assets' }
             Copy-Item -Recurse "$env:RUNNER_TEMP/release" $scratch
             Copy-Item scripts/test_windows_install.py,scripts/test_release_upgrade.py $scratch
-            # Give Python file handles directly, without a PowerShell pipeline buffering stderr.
-            $command = '/d /s /c ""{0}" -u -X utf8 test_windows_install.py "{1}\release" "{1}\windows-install.json" --require-upgrade --expected-sid {2} > install.log 2>&1"'
-            $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -WorkingDirectory $scratch -Argument (
-              $command -f $python, $scratch, $account.SID.Value
-            )
-            $registration = @{
-              TaskName = $task
-              Action = $action
-              User = "$env:COMPUTERNAME\$username"
-              Password = $password
-              RunLevel = 'Limited'
+            # Only the report needs write access. The runner opens both log handles.
+            New-Item -ItemType File -Path $report | Out-Null
+            & icacls.exe $report /grant ("*{0}:W" -f $sid) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not grant write access to the installer report' }
+
+            # Give secondary logon a valid stdin handle even on a headless runner.
+            $stdin = New-Item -ItemType File -Path "$scratch\stdin.txt"
+            # Windows PowerShell joins ArgumentList into one command line. Quote paths once.
+            $launch = @{
+              FilePath = $python
+              WorkingDirectory = $scratch
+              ArgumentList = '-E -B -u -X utf8 test_windows_install.py "{0}\release" "{1}" --require-upgrade --expected-sid {2}' -f $scratch, $report, $sid
+              Credential = $credential
+              LoadUserProfile = $true
+              RedirectStandardInput = $stdin.FullName
+              RedirectStandardOutput = $stdout
+              RedirectStandardError = $stderr
+              PassThru = $true
             }
-            Register-ScheduledTask @registration | Out-Null
-            Write-Host "Starting $task as $($registration.User) in $scratch with $python"
-            Start-ScheduledTask -TaskName $task
-            $launchDeadline = (Get-Date).AddSeconds(60)
-            $deadline = (Get-Date).AddMinutes(10)
-            do {
-              Start-Sleep -Seconds 1
-              if ((Get-Date) -ge $launchDeadline -and -not (Test-Path -LiteralPath $log)) {
-                throw 'Windows task did not open its log within 60s. Check batch logon and staging permissions.'
-              }
-              if ((Get-Date) -ge $deadline) { throw 'Windows installer test did not finish' }
-              $status = Get-ScheduledTask -TaskName $task
-              $info = Get-ScheduledTaskInfo -TaskName $task
-            } while ($status.State -in 'Queued', 'Running' -or $info.LastTaskResult -eq 0x41303)
-            if ($info.LastTaskResult -ne 0 -or -not (Test-Path "$scratch\windows-install.json")) {
-              throw "Windows installer test failed with task result $($info.LastTaskResult)"
+            Write-Host "Starting $python as $username ($sid) in $scratch"
+            $child = Start-Process @launch
+            # Hold the handle before waiting so Windows PowerShell 5.1 retains ExitCode.
+            $null = $child.Handle
+            Write-Host "Installer test PID $($child.Id)"
+            if (-not $child.WaitForExit(600000)) {
+              throw "Windows installer test PID $($child.Id) timed out after 10 minutes"
             }
-            Copy-Item "$scratch\windows-install.json" "$env:RUNNER_TEMP\windows-install.json"
-            @('### Windows cold-install evidence', '~~~json', (Get-Content -Raw "$scratch\windows-install.json"), '~~~') |
+            if ($child.ExitCode -ne 0) {
+              throw "Windows installer test failed with exit code $($child.ExitCode)"
+            }
+            $json = Get-Content -LiteralPath $report -Raw -Encoding UTF8
+            $evidence = $json | ConvertFrom-Json
+            if ($evidence.target -ne 'x86_64-pc-windows-msvc' -or $null -eq $evidence.cold_seconds_to_authenticated_health -or
+                $evidence.checks -notcontains 'versioned upgrade, failed launch recovery, interrupted upgrade and retry') {
+              throw 'Missing or incomplete Windows installer report'
+            }
+            Copy-Item -LiteralPath $report -Destination "$env:RUNNER_TEMP\windows-install.json"
+            @('### Windows cold-install evidence', '~~~json', $json, '~~~') |
               Out-File -Encoding utf8 -Append $env:GITHUB_STEP_SUMMARY
           } finally {
-            $status = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-            $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
-            Write-Host ("Task {0}: State={1} LastRunTime={2} LastTaskResult={3} (0x{3:X8})" -f
-              $task, $status.State, $info.LastRunTime, $info.LastTaskResult)
-            Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-            if ((Get-Item -LiteralPath $log -ErrorAction SilentlyContinue).Length -gt 0) {
-              Get-Content -LiteralPath $log -Encoding UTF8 -ErrorAction Continue | ForEach-Object { Write-Host $_ }
-            } else {
-              Write-Warning "No child output in $log. Check task launch and access to $scratch and $python."
+            $cleanupErrors = @()
+            $cleanup = $null
+            try {
+              # Bound discovery, termination and verification together. Python may already
+              # have exited, leaving processes under the disposable account.
+              $stopProcesses = {
+                param([Security.Principal.SecurityIdentifier]$sid)
+                $ErrorActionPreference = 'Stop'
+                $owner = $sid.Translate([Security.Principal.NTAccount]).Value
+                $cleanScans = 0
+                $unresolved = @{}
+                while ($true) {
+                  # A parent can exit mid-scan before its successor is visible.
+                  $owned = @(Get-Process -IncludeUserName | Where-Object UserName -eq $owner)
+                  if ($owned.Count) { $cleanScans = 0 } else { $cleanScans++ }
+                  if ($cleanScans -eq 2) { return }
+                  $previous = $unresolved
+                  $unresolved = @{}
+                  foreach ($process in $owned) {
+                    try {
+                      # Pin the PID before rechecking ownership in case it was reused.
+                      $null = $process.Handle
+                      $query = 'SELECT * FROM Win32_Process WHERE ProcessId = ' + $process.Id
+                      $identity = Invoke-CimMethod -Query $query -MethodName GetOwnerSid
+                      if ($identity.ReturnValue -ne 0 -or -not $identity.Sid) {
+                        throw ('GetOwnerSid failed (return code {0})' -f $identity.ReturnValue)
+                      }
+                      if ($identity.Sid -eq $sid.Value) { $process.Kill() }
+                    } catch {
+                      # Report changes before the outer timeout can kill this helper.
+                      $message = $_.Exception.Message
+                      $unresolved[$process.Id] = $message
+                      if ($previous[$process.Id] -ne $message) {
+                        Write-Warning ('Retrying cleanup of PID {0}. {1}' -f $process.Id, $message)
+                      }
+                    }
+                  }
+                  Start-Sleep -Milliseconds 200
+                }
+              }
+              $command = "& { $stopProcesses } '$($account.SID.Value)'"
+              $arguments = '-NoProfile', '-NonInteractive', '-Command', ('"{0}"' -f $command)
+              $cleanup = Start-Process "$PSHOME\powershell.exe" -NoNewWindow -PassThru -ArgumentList $arguments
+              $null = $cleanup.Handle
+              if (-not $cleanup.WaitForExit(30000)) {
+                $cleanup.Kill()
+                throw 'Installer process cleanup timed out after 30 seconds'
+              }
+              if ($cleanup.ExitCode -ne 0) { throw "Process cleanup exited with code $($cleanup.ExitCode)" }
+            } catch { $cleanupErrors += "Stopping installer processes failed. $_" }
+            foreach ($handle in $cleanup, $child) {
+              try { if ($null -ne $handle) { $handle.Dispose() } }
+              catch { $cleanupErrors += "Closing a process handle failed. $_" }
             }
-            Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-LocalUser -Name $username
+            foreach ($log in $stdout, $stderr) {
+              try {
+                if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 0) {
+                  Write-Host "--- $log ---"
+                  Get-Content -LiteralPath $log -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+                } else {
+                  Write-Host "No child output in $log"
+                }
+              } catch { $cleanupErrors += "Reading $log failed. $_" }
+            }
+            try { Remove-LocalUser -SID $account.SID }
+            catch { $cleanupErrors += "Removing $username failed. $_" }
+            try { if ($stage) { Remove-Item -LiteralPath $scratch -Recurse -Force } }
+            catch { $cleanupErrors += "Removing $scratch failed. $_" }
+            foreach ($failure in $cleanupErrors) { Write-Warning $failure }
           }
+          # An installer exception propagates past this point after finally runs.
+          if ($cleanupErrors.Count) { throw 'Windows installer cleanup failed. See warnings above.' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-install-${{ github.sha }}
