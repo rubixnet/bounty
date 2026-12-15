@@ -123,20 +123,65 @@ jobs:
           scratch=$(mktemp -d)
           user=traction-release-test
           sudo useradd --create-home --shell /bin/bash "$user"
-          trap 'sudo loginctl disable-linger "$user"; sudo loginctl terminate-user "$user"' EXIT
+          uid=$(id -u "$user")
+          home=$(getent passwd "$user" | cut -d: -f6)
+          runtime=/run/user/$uid
+          # The manager resolves unit paths at startup, before import-environment
+          # can affect its children. Drop any XDG overrides from PAM for this UID only.
+          manager="user@$uid.service"
+          override="/run/systemd/system/$manager.d/traction-fixture.conf"
+          sudo mkdir -p "$(dirname "$override")"
+          sudo tee "$override" >/dev/null <<'UNIT'
+          [Service]
+          UnsetEnvironment=XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+          UNIT
+          cleanup() {
+            local status=$?
+            sudo loginctl disable-linger "$user" || status=1
+            sudo systemctl stop "$manager" || status=1
+            sudo unlink "$override" || status=1
+            sudo systemctl daemon-reload || status=1
+            exit "$status"
+          }
+          trap cleanup EXIT
+          sudo systemctl daemon-reload
           sudo loginctl enable-linger "$user"
-          runtime=/run/user/$(id -u "$user")
+          sudo systemctl start "$manager"
           cp -r "$RUNNER_TEMP/release" "$scratch/"
           cp scripts/test_linux_install.py scripts/test_release_upgrade.py "$scratch/"
           sudo chown -R "$user" "$scratch"
+
+          # sudo -H alone leaves absolute XDG overrides from the runner ahead of HOME.
+          sudo -i -u "$user" /usr/bin/env -i \
+            HOME="$home" USER="$user" LOGNAME="$user" SHELL=/bin/bash \
+            PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+            XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" \
+            XDG_CACHE_HOME="$home/.cache" XDG_STATE_HOME="$home/.local/state" \
+            XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+            /bin/bash -euo pipefail -s -- "$(command -v python)" "$scratch" <<'FIXTURE'
+          python=$1
+          scratch=$2
+          cd "$HOME"
+          [[ $(id -un) == "$USER" && -O "$HOME" && -O "$XDG_RUNTIME_DIR" &&
+             "$XDG_CONFIG_HOME" == "$HOME/.config" ]] || {
+            echo "Invalid login or XDG directories for $USER" >&2
+            exit 1
+          }
           for attempt in $(seq 1 50); do
-            if [ -S "$runtime/bus" ]; then break; fi
+            if [ -S "$XDG_RUNTIME_DIR/bus" ]; then break; fi
             sleep 0.2
           done
-          sudo -H -u "$user" env XDG_RUNTIME_DIR="$runtime" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-            "$(command -v python)" "$scratch/test_linux_install.py" \
+          [[ -S "$XDG_RUNTIME_DIR/bus" && -O "$XDG_RUNTIME_DIR/bus" ]] || {
+            echo "No user bus for $USER at $XDG_RUNTIME_DIR/bus" >&2
+            exit 1
+          }
+          # The lingering manager starts independently of this login shell.
+          systemctl --user import-environment HOME USER LOGNAME SHELL PATH XDG_RUNTIME_DIR \
+            XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME DBUS_SESSION_BUS_ADDRESS
+          systemctl --user unset-environment DISPLAY WAYLAND_DISPLAY CODEX_HOME CLAUDE_CONFIG_DIR OPENCODE_DB
+          exec "$python" "$scratch/test_linux_install.py" \
             "$scratch/release" "$scratch/linux-install.json" --require-upgrade
+          FIXTURE
           sudo cat "$scratch/linux-install.json" > "$RUNNER_TEMP/linux-install.json"
           {
             echo '### Linux cold-install evidence'
