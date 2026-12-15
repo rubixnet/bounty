@@ -616,6 +616,11 @@ impl Default for Blob {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Github {
+    /// GitHub App web flow. Device linking only needs the App ID and key.
+    pub client_id: String,
+    pub client_secret_env: String,
+    pub client_secret_file: Option<String>,
+    pub oauth_base_url: String,
     pub api_base_url: String,
     /// The GitHub App's numeric ID (the JWT `iss`). Empty turns linking off.
     pub app_id: String,
@@ -634,6 +639,10 @@ impl Default for Github {
     fn default() -> Self {
         Self {
             api_base_url: "https://api.github.com".into(),
+            oauth_base_url: "https://github.com".into(),
+            client_id: String::new(),
+            client_secret_env: "TRACTION_GITHUB_CLIENT_SECRET".into(),
+            client_secret_file: None,
             app_id: String::new(),
             private_key_env: "TRACTION_GITHUB_APP_PRIVATE_KEY".into(),
             private_key_file: None,
@@ -930,6 +939,7 @@ mod tests {
         let toml_text = first_toml_fence(&text).expect("docs/deploy.md has a toml block");
         let config = Config::parse(&toml_text).expect("docs/deploy.md example parses");
         assert_eq!(config.blob.provider, "r2");
+        assert_eq!(config.github.client_id, "<github app client id>");
         assert_eq!(config.github.app_id, "<numeric app id>");
         assert_eq!(config.provenance.ci_public_keys.len(), 1);
         assert!(
@@ -972,6 +982,7 @@ mod tests {
         for text in [
             "[server]\ndatabase_url = \"postgres://u:hunter2@h/db\"\n",
             "[jev]\napi_key = \"hunter2\"\n",
+            "[github]\nclient_secret = \"hunter2\"\n",
             "[github]\nprivate_key = \"hunter2\"\n",
             "[auth]\noidc_client_secret = \"hunter2\"\n",
         ] {

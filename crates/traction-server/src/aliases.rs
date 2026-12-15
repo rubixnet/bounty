@@ -134,10 +134,18 @@ pub async fn merge(
     Json(request): Json<MergeRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let caller = authenticate(&state, &headers).await?;
+    merge_projects(&state, &caller.user_id, request).await
+}
+
+pub(crate) async fn merge_projects(
+    state: &AppState,
+    user_id: &str,
+    request: MergeRequest,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     // A Project that is not the caller's reads as not found: no existence
     // oracle for other users' Project IDs.
     for id in [&request.from_id, &request.to_id] {
-        if !owns(&state.pool, &caller.user_id, id).await? {
+        if !owns(&state.pool, user_id, id).await? {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
         }
     }
@@ -145,12 +153,12 @@ pub async fn merge(
     // close a cycle.
     let mut tx = state.pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('alias:' || $1, 0))")
-        .bind(&caller.user_id)
+        .bind(user_id)
         .execute(&mut *tx)
         .await?;
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT from_id, to_id FROM project_aliases WHERE user_id = $1")
-            .bind(&caller.user_id)
+            .bind(user_id)
             .fetch_all(&mut *tx)
             .await?;
     let map = AliasMap::new(rows);
@@ -160,7 +168,7 @@ pub async fn merge(
         "INSERT INTO project_aliases (user_id, from_id, to_id, created_at_ms)
          VALUES ($1, $2, $3, $4)",
     )
-    .bind(&caller.user_id)
+    .bind(user_id)
     .bind(&request.from_id)
     .bind(&request.to_id)
     .bind(i64::try_from(state.now_ms()).unwrap_or(i64::MAX))

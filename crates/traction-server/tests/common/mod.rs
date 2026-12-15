@@ -318,7 +318,32 @@ pub async fn pair_with_build(
 /// **Approve device** (with the CSRF cookie the page set).
 pub async fn approve(server: &TestServer, login_url: &str) {
     let pair_code = login_url.rsplit_once("pair=").unwrap().1.to_owned();
-    let page = http("GET", login_url.to_owned(), None, vec![], None).await;
+    let mut page = http("GET", login_url.to_owned(), None, vec![], None).await;
+    let mut cookies = Vec::new();
+    if page.status == 302 {
+        let binding = page.set_cookie.unwrap();
+        let authorize = http("GET", page.location.unwrap(), None, vec![], None).await;
+        assert_eq!(authorize.status, 302);
+        let callback = http(
+            "GET",
+            authorize.location.unwrap(),
+            None,
+            vec![("cookie", binding.split(';').next().unwrap().into())],
+            None,
+        )
+        .await;
+        assert_eq!(callback.status, 302);
+        let session = callback.set_cookie.unwrap();
+        cookies.push(session.split(';').next().unwrap().to_owned());
+        page = http(
+            "GET",
+            login_url.to_owned(),
+            None,
+            vec![("cookie", cookies.join("; "))],
+            None,
+        )
+        .await;
+    }
     assert_eq!(page.status, 200);
     let cookie = page.set_cookie.unwrap();
     let csrf = cookie
@@ -328,11 +353,15 @@ pub async fn approve(server: &TestServer, login_url: &str) {
         .strip_prefix("traction_csrf=")
         .unwrap()
         .to_owned();
+    cookies.push(format!("traction_csrf={csrf}"));
     let approve = http(
         "POST",
         format!("{}/auth/approve", server.base),
         None,
-        vec![("cookie", format!("traction_csrf={csrf}"))],
+        vec![
+            ("cookie", cookies.join("; ")),
+            ("origin", server.base.clone()),
+        ],
         Some((
             format!("pair={pair_code}&csrf={csrf}"),
             "application/x-www-form-urlencoded",

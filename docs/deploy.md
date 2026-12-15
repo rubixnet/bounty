@@ -58,7 +58,7 @@ cargo run -p traction-server --features local-oidc --bin traction-oidc-demo -- -
 
 Open `http://127.0.0.1:8080/sign-in` and choose **Login with Hack Club**. The demo starts a separate loopback issuer with the fixture account Ada Lovelace. It runs the authorization-code and PKCE exchange through the real Axum callback, then opens the dashboard. `--invalid-token issuer` or `--invalid-token signature` makes the demo issuer send a token that Axum rejects.
 
-For the automated check set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges. Run the commands below from the repository root. The test starts its own Next.js and Axum processes and creates and drops a browser test database.
+For the automated checks set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges. Run the commands below from the repository root. The tests run sign-in and Project connections through the packaged Next.js app and Axum, with the local issuer and GitHub boundary.
 
 ```sh
 npm ci
@@ -124,6 +124,8 @@ ci_public_keys = ["<64 hex digits>"]
 [github]
 app_id = "<numeric app id>"
 private_key_file = "/etc/traction/github-app.pem"
+client_id = "<github app client id>"
+client_secret_file = "/etc/traction/github-client-secret"
 
 [jev]
 # Off by default (HeuristicEngine only, no network). Every other key, the
@@ -219,7 +221,13 @@ When `TRACTION_CI_SIGNING_SEED` is configured, release CI signs `{version, git_c
 
 ## 8. GitHub App (optional linking)
 
-Linking is optional for tracking (ADR 0002). To enable it, create a GitHub App with **read-only `metadata` and `contents`** permissions, installable on selected repos, and generate its private key. Put the App ID and the PEM in `[github]` as above. The key comes only from the file or from the environment variable named by `private_key_env`. Endpoints: `POST /v1/github/link`, `POST /v1/github/projects/{id}/sync`, `DELETE /v1/github/projects/{id}`. Only commit `oid`, `authored_at`, `committed_at` and an author-match flag are stored (no messages, no diffs).
+Tracking and merging work without GitHub. Submission Eligibility requires a public Linked Repo (ADR 0002).
+
+1. Register a GitHub App with read-only **Metadata** and **Contents** repository permissions. Set the callback URL to `<public_url>/auth/github/callback` using the exact public HTTPS origin. Leave **Request user authorization (OAuth) during installation** off and disable the webhook. Select **Any account** if users need to install the App on their own accounts. Traction starts authorization when an owner chooses a Project. [GitHub App web flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
+2. Generate an App private key and a client secret. Set the numeric App ID and the separate client ID under `[github]`. Supply the PEM and client secret to Axum through the files above or via `private_key_env` and `client_secret_env` (defaults `TRACTION_GITHUB_APP_PRIVATE_KEY` and `TRACTION_GITHUB_CLIENT_SECRET`). Keep them out of Next.js and omit callback query strings from access logs.
+3. Share the installation link `https://github.com/apps/<app-slug>/installations/new` with users. Install the App on the selected repository. From **Dashboard → Project connections**, enter `owner/name` and authorize with a GitHub account that has push access. Finish within ten minutes in the same signed-in browser. Starting another link in that session replaces the pending request. If authorization fails, check the callback URL, installation and push access, then start again.
+
+Axum exchanges the code and discards the user token after checking access. Installation tokens fetch commit IDs, timestamps and author matches. Device callers keep `POST /v1/github/link`, `POST /v1/github/projects/{id}/sync` and `DELETE /v1/github/projects/{id}` with the original App ID and key.
 
 ## 9. Checks after deploy
 

@@ -58,6 +58,7 @@ pub struct IdpState {
     clock: Clock,
     codes: Mutex<HashMap<String, Issued>>,
     behaviour: Mutex<Behaviour>,
+    subject: Mutex<&'static str>,
     pub token_requests: Mutex<u32>,
 }
 
@@ -81,6 +82,10 @@ impl Idp {
     pub fn set_behaviour(&self, behaviour: Behaviour) {
         *self.state.behaviour.lock().unwrap() = behaviour;
     }
+
+    pub fn set_subject(&self, subject: &'static str) {
+        *self.state.subject.lock().unwrap() = subject;
+    }
 }
 
 fn load(pem: &str) -> PrivateKey {
@@ -100,7 +105,7 @@ fn id_token(state: &IdpState, nonce: &str, behaviour: Behaviour) -> String {
     let now_s = (state.clock)() / 1_000_000;
     let mut claims = json!({
         "iss": if behaviour == Behaviour::WrongIssuer { "https://evil.example" } else { state.issuer.as_str() },
-        "sub": "hc-user-1",
+        "sub": *state.subject.lock().unwrap(),
         "aud": if behaviour == Behaviour::WrongAudience { "someone-else" } else { CLIENT_ID },
         "exp": if behaviour == Behaviour::Expired { now_s - 3600 } else { now_s + 300 },
         "iat": now_s,
@@ -255,6 +260,7 @@ pub async fn serve(clock: Clock, callback: Option<String>) -> std::io::Result<Id
         clock,
         codes: Mutex::new(HashMap::new()),
         behaviour: Mutex::new(Behaviour::Good),
+        subject: Mutex::new("hc-user-1"),
         token_requests: Mutex::new(0),
     });
     let app = axum::Router::new()

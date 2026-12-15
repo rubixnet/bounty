@@ -49,6 +49,9 @@ pub struct Recorded {
 }
 
 pub struct GithubState {
+    codes: Mutex<HashMap<String, (String, String)>>,
+    pub exchanges: Mutex<u32>,
+    pub grant: Mutex<&'static str>,
     base: String,
     app_key: PrivateKey,
     pub recorded: Mutex<Recorded>,
@@ -324,11 +327,65 @@ async fn commits_by_id(
     commits(state, format!("/repositories/{id}/commits"), q, headers).await
 }
 
+pub const CLIENT_ID: &str = "Iv1.traction-test";
+pub const CLIENT_SECRET: &str = "github-test-secret";
+
+async fn authorize(
+    State(state): State<Arc<GithubState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let get = |k: &str| q.get(k).map(String::as_str).unwrap_or_default();
+    let callback = get("redirect_uri");
+    if get("client_id") != CLIENT_ID
+        || get("code_challenge_method") != "S256"
+        || get("code_challenge").len() != 43
+        || get("state").is_empty()
+        || !callback.starts_with("http://127.0.0.1:")
+        || !callback.ends_with("/auth/github/callback")
+        || headers.contains_key("cookie")
+        || headers.contains_key("authorization")
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let code = traction_server::token::random_hex(16);
+    state.codes.lock().unwrap().insert(
+        code.clone(),
+        (get("code_challenge").into(), callback.into()),
+    );
+    axum::response::Redirect::to(&format!("{callback}?code={code}&state={}", get("state")))
+        .into_response()
+}
+
+async fn exchange(
+    State(state): State<Arc<GithubState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<HashMap<String, String>>,
+) -> Json<Value> {
+    *state.exchanges.lock().unwrap() += 1;
+    let get = |k: &str| form.get(k).map(String::as_str).unwrap_or_default();
+    let issued = state.codes.lock().unwrap().remove(get("code"));
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(get("code_verifier").as_bytes()));
+    if get("client_id") != CLIENT_ID
+        || get("client_secret") != CLIENT_SECRET
+        || headers.get("accept").and_then(|h| h.to_str().ok()) != Some("application/json")
+        || issued != Some((challenge, get("redirect_uri").to_owned()))
+    {
+        return Json(json!({"error": "bad_verification_code"}));
+    }
+    Json(
+        json!({"access_token": *state.grant.lock().unwrap(), "token_type": "bearer", "refresh_token": "ghr_test"}),
+    )
+}
+
 pub async fn start() -> FakeGithub {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(GithubState {
         base: base.clone(),
+        codes: Mutex::default(),
+        exchanges: Mutex::default(),
+        grant: Mutex::new(USER_TOKEN),
         app_key: PrivateKey::from_pkcs8_pem(APP_KEY_PEM).unwrap(),
         recorded: Mutex::new(Recorded::default()),
         rate_limit_commits: Mutex::new(0),
@@ -340,6 +397,8 @@ pub async fn start() -> FakeGithub {
         repo_unavailable: Mutex::new(0),
     });
     let app = axum::Router::new()
+        .route("/login/oauth/authorize", get(authorize))
+        .route("/login/oauth/access_token", post(exchange))
         .route("/user", get(user))
         .route("/repos/{owner}/{name}", get(repo))
         .route("/repos/{owner}/{name}/installation", get(installation))

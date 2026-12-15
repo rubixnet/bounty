@@ -41,7 +41,7 @@ fn raw_client(state: &AppState) -> Result<Arc<GithubClient>, GithubError> {
     GithubClient::from_config(&state.config.github, |name| std::env::var(name).ok()).map(Arc::new)
 }
 
-fn client(state: &AppState) -> Result<Arc<GithubClient>, ApiError> {
+pub(crate) fn client(state: &AppState) -> Result<Arc<GithubClient>, ApiError> {
     raw_client(state).map_err(map_error)
 }
 
@@ -63,7 +63,7 @@ fn map_error(error: GithubError) -> ApiError {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, GithubError> + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(work)
@@ -364,13 +364,42 @@ pub async fn link(
     Json(request): Json<LinkRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let caller = authenticate(&state, &headers).await?;
-    if !valid_repo_name(&request.repo) {
+    let linked = link_project(&state, &caller.user_id, request).await?;
+    let body = match linked.commits {
+        Ok(stored) => json!({ "linked": true, "repo": linked.repo, "commits_stored": stored }),
+        Err(e)
+            if e.status == StatusCode::SERVICE_UNAVAILABLE && e.code == "github_rate_limited" =>
+        {
+            json!({ "linked": true, "repo": linked.repo, "commits_pending": true,
+                    "retry_after_sec": e.retry_after_sec })
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+pub(crate) async fn check_project(
+    state: &AppState,
+    user_id: &str,
+    project_id: &str,
+    repo: &str,
+) -> Result<(), ApiError> {
+    if !valid_repo_name(repo) {
         return Err(ApiError::bad_request("bad_repo"));
     }
-    if !owns_project(&state, &caller.user_id, &request.project_id).await? {
+    if !owns_project(state, user_id, project_id).await? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
     }
-    let client = client(&state)?;
+    Ok(())
+}
+
+pub(crate) async fn link_project(
+    state: &AppState,
+    user_id: &str,
+    request: LinkRequest,
+) -> Result<Linked, ApiError> {
+    check_project(state, user_id, &request.project_id, &request.repo).await?;
+    let client = client(state)?;
     let now_sec = state.now_ms() / 1000;
 
     // 1. The user-to-server token must show push access on the repo.
@@ -387,6 +416,9 @@ pub async fn link(
         })
         .await?
     };
+    if !access.full_name.eq_ignore_ascii_case(&request.repo) {
+        return Err(map_error(GithubError::Malformed));
+    }
     if !access.push {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "no_push_access"));
     }
@@ -413,7 +445,7 @@ pub async fn link(
          ON CONFLICT (user_id) DO UPDATE SET github_id = EXCLUDED.github_id,
                                               login = EXCLUDED.login",
     )
-    .bind(&caller.user_id)
+    .bind(user_id)
     .bind(user.id)
     .bind(&user.login)
     .bind(now_ms)
@@ -422,13 +454,13 @@ pub async fn link(
     let previous: Option<i64> = sqlx::query_scalar(
         "SELECT github_repo_id FROM linked_repos WHERE user_id = $1 AND project_id = $2 FOR UPDATE",
     )
-    .bind(&caller.user_id)
+    .bind(user_id)
     .bind(&request.project_id)
     .fetch_optional(&mut *tx)
     .await?;
     if previous.is_some_and(|id| id != access.id) {
         sqlx::query("DELETE FROM project_commits WHERE user_id = $1 AND project_id = $2")
-            .bind(&caller.user_id)
+            .bind(user_id)
             .bind(&request.project_id)
             .execute(&mut *tx)
             .await?;
@@ -442,7 +474,7 @@ pub async fn link(
              installation_id = EXCLUDED.installation_id, last_fetch_ms = NULL,
              repo_private = EXCLUDED.repo_private, checked_at_ms = EXCLUDED.checked_at_ms",
     )
-    .bind(&caller.user_id)
+    .bind(user_id)
     .bind(&request.project_id)
     .bind(access.id)
     .bind(&access.full_name)
@@ -452,26 +484,24 @@ pub async fn link(
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE projects SET linked_repo = $3 WHERE user_id = $1 AND project_id = $2")
-        .bind(&caller.user_id)
+        .bind(user_id)
         .bind(&request.project_id)
         .bind(&access.full_name)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
 
-    // 3. A first fetch. A rate limit leaves the link in place; the commits
-    //    arrive on the next sync.
-    let body = match fetch_linked(&state, client, &caller.user_id, &request.project_id).await {
-        Ok(stored) => json!({ "linked": true, "repo": access.full_name, "commits_stored": stored }),
-        Err(e)
-            if e.status == StatusCode::SERVICE_UNAVAILABLE && e.code == "github_rate_limited" =>
-        {
-            json!({ "linked": true, "repo": access.full_name, "commits_pending": true,
-                    "retry_after_sec": e.retry_after_sec })
-        }
-        Err(e) => return Err(e),
-    };
-    Ok((StatusCode::CREATED, Json(body)))
+    // The link is durable even if the initial commit fetch fails.
+    let commits = fetch_linked(state, client, user_id, &request.project_id).await;
+    Ok(Linked {
+        repo: access.full_name,
+        commits,
+    })
+}
+
+pub(crate) struct Linked {
+    repo: String,
+    pub commits: Result<usize, ApiError>,
 }
 
 /// `POST /v1/github/projects/{project_id}/sync`.

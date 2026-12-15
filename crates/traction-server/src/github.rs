@@ -377,6 +377,59 @@ impl GithubClient {
         }
     }
 
+    /// Exchange a one-use code without putting the client secret or verifier
+    /// in a URL. The same bounded, redirect-disabled agent serves the REST API.
+    pub(crate) fn exchange_code(
+        &self,
+        config: &Github,
+        redirect_uri: &str,
+        code: &str,
+        verifier: &str,
+    ) -> Result<String, GithubError> {
+        #[derive(Deserialize)]
+        struct Grant {
+            access_token: String,
+        }
+        let secret = match &config.client_secret_file {
+            Some(path) => std::fs::read_to_string(path).ok(),
+            None => std::env::var(&config.client_secret_env).ok(),
+        }
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(GithubError::NotConfigured)?;
+        let url = format!(
+            "{}/login/oauth/access_token",
+            config.oauth_base_url.trim_end_matches('/')
+        );
+        let mut reply = self
+            .agent
+            .post(&url)
+            .header("accept", "application/json")
+            .header("user-agent", "traction-server")
+            .send_form([
+                ("client_id", config.client_id.as_str()),
+                ("client_secret", secret.trim()),
+                ("redirect_uri", redirect_uri),
+                ("code", code),
+                ("code_verifier", verifier),
+            ])
+            .map_err(|_| GithubError::Http("code exchange".into()))?;
+        if reply.status().as_u16() != 200 {
+            return Err(GithubError::Unauthorized);
+        }
+        // GitHub can also return an OAuth error with status 200.
+        let body = reply
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024)
+            .read_to_vec()
+            .map_err(|_| GithubError::Malformed)?;
+        let grant: Grant = serde_json::from_slice(&body).map_err(|_| GithubError::Unauthorized)?;
+        if grant.access_token.is_empty() {
+            return Err(GithubError::Unauthorized);
+        }
+        Ok(grant.access_token)
+    }
+
     /// `GET /user` with a user-to-server token.
     pub fn user(&self, user_token: &str, now_sec: u64) -> Result<GithubUser, GithubError> {
         let (body, _) = self.call("GET", &format!("{}/user", self.base), user_token, now_sec)?;

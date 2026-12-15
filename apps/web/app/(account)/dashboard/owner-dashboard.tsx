@@ -59,6 +59,9 @@ export function OwnerDashboard() {
         <p className="mt-2 mb-0 text-muted">
           To add a device, run <code>traction login</code> on it and approve its Pairing code.
         </p>
+        <a className="mt-4 inline-block font-bold text-action" href="/connections">
+          Project connections
+        </a>
       </div>
       <button
         type="button"

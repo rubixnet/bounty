@@ -2,6 +2,8 @@
 #![cfg(feature = "local-oidc")]
 
 mod common;
+#[path = "browser_oidc/connections.rs"]
+mod connections;
 
 use std::process::Command;
 
