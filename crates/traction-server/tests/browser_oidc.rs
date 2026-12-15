@@ -4,6 +4,8 @@
 mod common;
 #[path = "browser_oidc/connections.rs"]
 mod connections;
+#[path = "browser_oidc/visibility.rs"]
+mod visibility;
 
 use std::process::Command;
 

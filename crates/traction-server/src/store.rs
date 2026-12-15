@@ -3,9 +3,16 @@
 //! cross-check is plain struct equality. Runtime `sqlx::query` only.
 
 use sqlx::types::Json;
-use sqlx::{FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use traction_core::sync::TimelineMark;
 use traction_core::{ActivityRollup, CategoryShareMilli, StruggleAxes, TelemetryTier, WorkBucket};
+
+pub(crate) async fn read_snapshot(
+    pool: &PgPool,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+}
 
 /// A value Postgres' `BIGINT` cannot hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

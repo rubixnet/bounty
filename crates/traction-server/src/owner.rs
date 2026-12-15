@@ -2,6 +2,7 @@
 //! and protects writes. Next.js receives no session credentials.
 
 mod connections;
+mod visibility;
 
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use crate::token::{hash_secret, hex_encode, random_hex, secure_eq};
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(connections::routes())
+        .merge(visibility::routes())
         .route("/auth/sign-in", get(sign_in))
         .route("/auth/session", get(current_owner))
         .route("/auth/logout", post(logout))

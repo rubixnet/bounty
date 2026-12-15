@@ -11,13 +11,13 @@ use crate::common::{self, PROJECT, Reply, TestServer, github, http, idp};
 
 const SECOND: &str = "dir:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const FOREIGN: &str = "dir:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-const WINDOW: u64 = 1_796_000_040_000;
-const NOW: u64 = WINDOW + 240_000;
+pub(super) const WINDOW: u64 = 1_796_000_040_000;
+pub(super) const NOW: u64 = WINDOW + 240_000;
 const LIST: &str = "/api/owner/projects";
 const LINK: &str = "/api/owner/github/link";
 const MERGE: &str = "/api/owner/projects/merge";
 
-fn body(reply: &Reply) -> Value {
+pub(super) fn body(reply: &Reply) -> Value {
     serde_json::from_str(&reply.body).expect("JSON response")
 }
 
@@ -39,14 +39,14 @@ fn cookie(reply: &Reply) -> String {
         .into()
 }
 
-struct Owner {
+pub(super) struct Owner {
     cookie: String,
     csrf: String,
-    id: String,
+    pub(super) id: String,
 }
 
 impl Owner {
-    async fn login(server: &TestServer) -> Self {
+    pub(super) async fn login(server: &TestServer) -> Self {
         let start = get(format!("{}/auth/sign-in", server.base), None).await;
         assert_eq!(start.status, 302);
         let binding = cookie(&start);
@@ -93,7 +93,7 @@ impl Owner {
     }
 }
 
-async fn track(server: &TestServer, seed: u8, id: &str, name: &str) -> (String, String) {
+pub(super) async fn track(server: &TestServer, seed: u8, id: &str, name: &str) -> (String, String) {
     let key = common::device_key(seed);
     let (token, device) = common::pair(server, &key, None).await;
     let mut request = common::heartbeat(&key, 0, 'a', WINDOW, server.state.now_ms());
@@ -102,6 +102,7 @@ async fn track(server: &TestServer, seed: u8, id: &str, name: &str) -> (String, 
     meta.project_name = name.into();
     meta.project_root_path = format!("/home/u/{name}");
     meta.project_home_relative_path = Some(format!("~/{name}"));
+    meta.os_username = "fixture_os_username".into();
     for bucket in &mut request.work_buckets {
         bucket.project_id = id.into();
     }
@@ -110,7 +111,7 @@ async fn track(server: &TestServer, seed: u8, id: &str, name: &str) -> (String, 
     (token, device)
 }
 
-async fn bundle(server: &TestServer, token: &str, project: &str) -> Reply {
+pub(super) async fn bundle(server: &TestServer, token: &str, project: &str) -> Reply {
     common::post_json(
         format!("{}/v1/bundles", server.base),
         Some(token.into()),

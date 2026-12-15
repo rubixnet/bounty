@@ -107,11 +107,21 @@ pub async fn start(admin_url: &str, config: Config, clock: Option<Clock>) -> Tes
 /// [`start`] with a chosen `DecisionEngine` instead of `HeuristicEngine`.
 pub async fn start_with_engine(
     admin_url: &str,
-    mut config: Config,
+    config: Config,
     clock: Option<Clock>,
     engine: Option<Arc<dyn traction_server::decision::DecisionEngine>>,
 ) -> TestServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    start_on(listener, admin_url, config, clock, engine).await
+}
+
+pub async fn start_on(
+    listener: tokio::net::TcpListener,
+    admin_url: &str,
+    mut config: Config,
+    clock: Option<Clock>,
+    engine: Option<Arc<dyn traction_server::decision::DecisionEngine>>,
+) -> TestServer {
     let addr = listener.local_addr().unwrap();
     config.server.public_url = format!("http://{addr}");
     let name = format!("traction_t_{}", traction_server::token::random_hex(6));

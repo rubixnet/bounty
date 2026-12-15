@@ -12,7 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 
 use crate::app::{AppState, authenticate};
 use crate::error::ApiError;
@@ -70,6 +70,10 @@ impl AliasMap {
         self.to_of.contains_key(id)
     }
 
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &str> {
+        self.to_of.keys().map(String::as_str)
+    }
+
     /// `target` and every Project that resolves to it, sorted.
     pub fn members_of(&self, target: &str) -> Vec<String> {
         let mut members: Vec<String> = self
@@ -100,11 +104,14 @@ impl AliasMap {
 }
 
 /// Loads the user's aliases.
-pub async fn load(pool: &PgPool, user_id: &str) -> Result<AliasMap, sqlx::Error> {
+pub async fn load<'e>(
+    executor: impl PgExecutor<'e>,
+    user_id: &str,
+) -> Result<AliasMap, sqlx::Error> {
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT from_id, to_id FROM project_aliases WHERE user_id = $1")
             .bind(user_id)
-            .fetch_all(pool)
+            .fetch_all(executor)
             .await?;
     Ok(AliasMap::new(rows))
 }

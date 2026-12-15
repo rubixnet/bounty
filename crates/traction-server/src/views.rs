@@ -4,8 +4,8 @@
 //!   `clock_skew` flag).
 //! - `DELETE /v1/me`: hard-deletes every row the user owns.
 //! - `GET /v1/users/{user_id}/projects`: the Project list with merged
-//!   totals. Anyone gets `project_name` and totals; the owner, reviewers and
-//!   admins also get paths, `os_username`, the Project ID and `linked_repo`.
+//!   totals. Anonymous readers get the shared Projects; the owner, reviewers
+//!   and admins get full history and private metadata.
 //! - `GET /v1/users/{user_id}/projects/{project_id}/timeline`: one Project's
 //!   Work Buckets, Activity Rollups, commit oids and Timeline Marks lined up
 //!   per minute (the Audit Strip's data source). Owner, reviewers and admins
@@ -24,13 +24,15 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use traction_core::MINUTE_MS;
 
 use crate::app::{AppState, authenticate};
 use crate::error::ApiError;
-use crate::merge::{ShareRow, merge_rows, project_totals};
+use crate::merge::{ShareRow, merge_rows, project_totals_in};
+use crate::visibility::{AccountLookup, public_profile};
 
 /// The longest timeline range one request may ask for.
 pub const MAX_TIMELINE_SPAN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -158,53 +160,55 @@ pub async fn list_projects(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(user_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let caller = optional_viewer(&state, &headers).await?;
-    let private = caller.as_ref().is_some_and(|c| c.sees_private_of(&user_id));
+    if !caller.as_ref().is_some_and(|c| c.sees_private_of(&user_id)) {
+        let projects = public_profile(&state.pool, AccountLookup::UserId(&user_id))
+            .await?
+            .map_or_else(Vec::new, |profile| profile.projects);
+        return Ok(Json(json!({"visibility": "public", "projects": projects})).into_response());
+    }
+    let mut tx = crate::store::read_snapshot(&state.pool).await?;
     let rows: Vec<ProjectRow> = sqlx::query_as(
         "SELECT project_id, project_name, root_path, home_relative_path, os_username, linked_repo
          FROM projects WHERE user_id = $1 ORDER BY project_name, project_id",
     )
     .bind(&user_id)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
-    let totals = project_totals(&state.pool, &user_id).await?;
     // A merged-away Project is listed under the Project it resolves to.
-    let aliases = crate::aliases::load(&state.pool, &user_id).await?;
+    let aliases = crate::aliases::load(&mut *tx, &user_id).await?;
+    let totals = project_totals_in(&mut tx, &user_id, &aliases, None).await?;
+    tx.commit().await?;
     let projects: Vec<Value> = rows
         .into_iter()
         .filter(|row| !aliases.is_alias(&row.project_id))
         .map(|row| {
             let t = totals.get(&row.project_id).copied().unwrap_or_default();
-            let mut project = json!({
+            let merged: Vec<String> = aliases
+                .members_of(&row.project_id)
+                .into_iter()
+                .filter(|id| *id != row.project_id)
+                .collect();
+            json!({
                 "project_name": row.project_name,
                 "human_active_sec": t.human_active_sec,
                 "struggle_credit_sec": t.struggle_credit_sec,
                 "agent_compute_sec": t.agent_compute_sec,
-            });
-            if private && let Some(object) = project.as_object_mut() {
-                object.insert("project_id".into(), json!(row.project_id));
-                object.insert("project_root_path".into(), json!(row.root_path));
-                object.insert(
-                    "project_home_relative_path".into(),
-                    json!(row.home_relative_path),
-                );
-                object.insert("os_username".into(), json!(row.os_username));
-                object.insert("linked_repo".into(), json!(row.linked_repo));
-                let merged: Vec<String> = aliases
-                    .members_of(&row.project_id)
-                    .into_iter()
-                    .filter(|id| *id != row.project_id)
-                    .collect();
-                object.insert("merged_project_ids".into(), json!(merged));
-            }
-            project
+                "project_id": row.project_id,
+                "project_root_path": row.root_path,
+                "project_home_relative_path": row.home_relative_path,
+                "os_username": row.os_username,
+                "linked_repo": row.linked_repo,
+                "merged_project_ids": merged,
+            })
         })
         .collect();
     Ok(Json(json!({
-        "visibility": if private { "private" } else { "public" },
+        "visibility": "private",
         "projects": projects,
-    })))
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]

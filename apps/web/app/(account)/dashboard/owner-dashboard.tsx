@@ -62,6 +62,9 @@ export function OwnerDashboard() {
         <a className="mt-4 inline-block font-bold text-action" href="/connections">
           Project connections
         </a>
+        <a className="mt-4 block font-bold text-action" href="/visibility">
+          Profile visibility
+        </a>
       </div>
       <button
         type="button"

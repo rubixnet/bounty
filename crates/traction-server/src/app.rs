@@ -20,7 +20,8 @@ use crate::partition::Month;
 use crate::rate_limit::RateLimiter;
 use crate::token::{bearer, hash_secret};
 use crate::{
-    aliases, anchors, auth, github_api, live, owner, pairing, review, review_api, submission, views,
+    aliases, anchors, auth, github_api, live, owner, pairing, review, review_api, submission,
+    views, visibility,
 };
 
 /// Microseconds since the Unix epoch. Injectable so tests control time.
@@ -116,7 +117,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/projects/merge", post(aliases::merge))
         .route("/v1/projects/merge/{from_id}", delete(aliases::unmerge))
         .route("/v1/me", get(views::get_me).delete(views::delete_me))
-        .route("/v1/users/{user_id}/projects", get(views::list_projects))
+        .merge(
+            Router::new()
+                .route("/v1/users/{user_id}/projects", get(views::list_projects))
+                .route("/api/public/profiles/{handle}", get(visibility::by_handle))
+                .layer(axum::middleware::map_response(owner::uncacheable)),
+        )
         .route(
             "/v1/users/{user_id}/projects/{project_id}/timeline",
             get(views::project_timeline),

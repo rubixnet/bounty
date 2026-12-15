@@ -180,6 +180,7 @@ async fn store_visibility(
     user_id: &str,
     repo: &SubmissionRepo,
     private: bool,
+    checked_at_ms: i64,
 ) -> Result<(), sqlx::Error> {
     let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
     let mut tx = state.pool.begin().await?;
@@ -194,6 +195,7 @@ async fn store_visibility(
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
+    record_sharing_check(&mut tx, repo.id, private, checked_at_ms).await?;
     if private {
         sqlx::query(
             "WITH stamped AS (
@@ -213,6 +215,28 @@ async fn store_visibility(
         .await?;
     }
     tx.commit().await
+}
+
+async fn record_sharing_check(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    private: bool,
+    checked_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO repo_sharing_checks (github_repo_id, repo_private, checked_at_ms)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (github_repo_id) DO UPDATE SET
+             repo_private = EXCLUDED.repo_private, checked_at_ms = EXCLUDED.checked_at_ms
+         WHERE EXCLUDED.checked_at_ms > repo_sharing_checks.checked_at_ms
+            OR (EXCLUDED.checked_at_ms = repo_sharing_checks.checked_at_ms AND EXCLUDED.repo_private)",
+    )
+    .bind(id)
+    .bind(private)
+    .bind(checked_at_ms)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Submission Eligibility at upload start (ADR 0002): the Project (or the
@@ -299,7 +323,8 @@ async fn check_eligibility(
         let access = repo.access(state).await.map_err(on_error)?;
         private = access.private;
         repo.full_name = access.full_name;
-        store_visibility(state, user_id, &repo, private).await?;
+        let checked_at = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
+        store_visibility(state, user_id, &repo, private, checked_at).await?;
     }
     if private {
         return Err(ApiError::unprocessable("repo_not_public"));
@@ -334,7 +359,8 @@ async fn fetch_linked(
     let now_sec = state.now_ms() / 1000;
     let repo = full_name.clone();
     // Visibility first, so a rate-limited commit fetch still refreshes it.
-    let (private, commits) = blocking(move || {
+    let clock = Arc::clone(&state.clock);
+    let (private, checked_at, commits) = blocking(move || {
         let token = client.installation_token(installation, now_sec)?;
         let access = client.repo_access(&token, &repo, now_sec)?;
         if access.id != repo_id {
@@ -342,6 +368,7 @@ async fn fetch_linked(
         }
         Ok((
             access.private,
+            i64::try_from(clock() / 1000).unwrap_or(i64::MAX),
             client.fetch_commits(&token, &repo, since, now_sec),
         ))
     })
@@ -352,7 +379,7 @@ async fn fetch_linked(
         installation_id: installation,
         project_id: project_id.to_owned(),
     };
-    store_visibility(state, user_id, &repo, private).await?;
+    store_visibility(state, user_id, &repo, private, checked_at).await?;
     let commits = commits.map_err(map_error)?;
     Ok(store_commits(state, user_id, &repo, &login, &commits).await?)
 }
@@ -422,6 +449,7 @@ pub(crate) async fn link_project(
     if !access.push {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "no_push_access"));
     }
+    let checked_at = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
 
     // 2. The App must be installed on the repo (the user picked it there).
     let installation = {
@@ -489,6 +517,7 @@ pub(crate) async fn link_project(
         .bind(&access.full_name)
         .execute(&mut *tx)
         .await?;
+    record_sharing_check(&mut tx, access.id, access.private, checked_at).await?;
     tx.commit().await?;
 
     // The link is durable even if the initial commit fetch fails.

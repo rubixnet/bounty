@@ -6,9 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use traction_core::sync::{MinuteShare, merge_minute};
 
+use crate::aliases::AliasMap;
 use crate::app::AppState;
 use crate::fanout::Totals;
 
@@ -23,8 +24,7 @@ pub struct Merged {
     pub multi_device_overlap: bool,
 }
 
-/// Merges `rows` minute by minute, keyed by `(device, project, minute)`.
-pub fn merge_rows(rows: &[ShareRow]) -> HashMap<(String, String, i64), Merged> {
+fn by_minute(rows: &[ShareRow]) -> BTreeMap<i64, Vec<MinuteShare>> {
     let mut minutes: BTreeMap<i64, Vec<MinuteShare>> = BTreeMap::new();
     let clamp = |v: i64| u32::try_from(v.clamp(0, 60)).unwrap_or(0);
     for (device, project, minute, human, credit) in rows {
@@ -35,8 +35,13 @@ pub fn merge_rows(rows: &[ShareRow]) -> HashMap<(String, String, i64), Merged> {
             struggle_credit_sec: clamp(*credit),
         });
     }
+    minutes
+}
+
+/// Merges `rows` minute by minute, keyed by `(device, project, minute)`.
+pub fn merge_rows(rows: &[ShareRow]) -> HashMap<(String, String, i64), Merged> {
     let mut out = HashMap::new();
-    for (minute, shares) in minutes {
+    for (minute, shares) in by_minute(rows) {
         let merged = merge_minute(&shares);
         for share in merged.shares {
             out.insert(
@@ -65,13 +70,30 @@ pub async fn project_totals(
     pool: &PgPool,
     user_id: &str,
 ) -> Result<BTreeMap<String, Totals>, sqlx::Error> {
+    let mut tx = crate::store::read_snapshot(pool).await?;
+    let aliases = crate::aliases::load(&mut *tx, user_id).await?;
+    let totals = project_totals_in(&mut tx, user_id, &aliases, None).await?;
+    tx.commit().await?;
+    Ok(totals)
+}
+
+/// A caller with a visibility policy supplies the complete set of allowed
+/// original IDs. Both SQL passes use that set, including overlap detection.
+pub(crate) async fn project_totals_in(
+    conn: &mut PgConnection,
+    user_id: &str,
+    aliases: &AliasMap,
+    allowed: Option<&[String]>,
+) -> Result<BTreeMap<String, Totals>, sqlx::Error> {
     let raw: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT project_id, SUM(human_active_sec)::bigint, SUM(struggle_credit_sec)::bigint,
                 SUM(agent_compute_sec)::bigint
-         FROM work_buckets WHERE user_id = $1 GROUP BY project_id",
+         FROM work_buckets WHERE user_id = $1 AND ($2::text[] IS NULL OR project_id = ANY($2))
+         GROUP BY project_id",
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .bind(allowed)
+    .fetch_all(&mut *conn)
     .await?;
     let mut totals: BTreeMap<String, Totals> = raw
         .into_iter()
@@ -90,24 +112,33 @@ pub async fn project_totals(
         "SELECT device_id, project_id, minute_start_ms, human_active_sec::bigint,
                 struggle_credit_sec::bigint
          FROM work_buckets
-         WHERE user_id = $1 AND minute_start_ms IN (
+         WHERE user_id = $1 AND ($2::text[] IS NULL OR project_id = ANY($2))
+           AND minute_start_ms IN (
              SELECT minute_start_ms FROM work_buckets WHERE user_id = $1
-             GROUP BY minute_start_ms HAVING SUM(human_active_sec) > 60)",
+               AND ($2::text[] IS NULL OR project_id = ANY($2))
+             GROUP BY minute_start_ms HAVING SUM(human_active_sec) > 60)
+         ORDER BY minute_start_ms, device_id, project_id, ruleset_id",
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .bind(allowed)
+    .fetch_all(conn)
     .await?;
-    let merged = merge_rows(&overlapping);
-    for (device, project, minute, human, credit) in &overlapping {
-        let after = merged[&(device.clone(), project.clone(), *minute)];
-        if let Some(t) = totals.get_mut(project) {
-            t.human_active_sec = t.human_active_sec.saturating_sub(to_u64(*human))
-                + u64::from(after.human_active_sec);
-            t.struggle_credit_sec = t.struggle_credit_sec.saturating_sub(to_u64(*credit))
-                + u64::from(after.struggle_credit_sec);
+    for (_, project, _, human, credit) in &overlapping {
+        let t = totals.get_mut(project).expect("Project in raw totals");
+        t.human_active_sec = t.human_active_sec.saturating_sub(to_u64(*human));
+        t.struggle_credit_sec = t.struggle_credit_sec.saturating_sub(to_u64(*credit));
+    }
+    // Multiple Rulesets can supply rows for the same device, Project and
+    // minute. Count each merged share once without collapsing those keys.
+    for shares in by_minute(&overlapping).into_values() {
+        for after in merge_minute(&shares).shares {
+            let t = totals
+                .get_mut(&after.project_id)
+                .expect("Project in raw totals");
+            t.human_active_sec += u64::from(after.human_active_sec);
+            t.struggle_credit_sec += u64::from(after.struggle_credit_sec);
         }
     }
-    let aliases = crate::aliases::load(pool, user_id).await?;
     let mut resolved: BTreeMap<String, Totals> = BTreeMap::new();
     for (project, t) in totals {
         let slot = resolved.entry(aliases.resolve(&project)).or_default();

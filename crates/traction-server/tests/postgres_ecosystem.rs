@@ -181,7 +181,7 @@ async fn merging_two_devices_projects_is_alias_only_and_every_read_resolves_it()
         )
         .await,
     );
-    assert!(public["projects"][0].get("merged_project_ids").is_none());
+    assert_eq!(public["projects"], json!([]), "both Projects are unlinked");
 
     // The timeline of either id is the merged Project's, with both devices.
     let path = format!(

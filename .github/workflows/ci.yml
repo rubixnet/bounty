@@ -227,8 +227,8 @@ jobs:
           npm ci
           npm run build -w apps/web
           npm exec -- playwright install --with-deps chromium --only-shell
-      - name: Test browser sign-in through the local OIDC issuer
-        run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture
+      - name: Test browser sign-in, Project connections and visibility withdrawal
+        run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture --test-threads=1
 
   # Step 1e Exit Gate 6 ("spike first"): the Idle Budget. A release-built
   # headless daemon, sampled from outside for 60 s after a 30 s warm-up, must

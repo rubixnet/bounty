@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-export async function withStandalone(run) {
+export async function withStandalone(run, axumPort) {
   const root = await mkdtemp(join(tmpdir(), "traction-web-"));
   let server;
   try {
@@ -21,7 +21,12 @@ export async function withStandalone(run) {
     await writeFile(entry, source.replace(fallback, "parseInt(process.env.PORT, 10)"));
     server = spawn(process.execPath, [entry], {
       cwd: root,
-      env: { HOSTNAME: "127.0.0.1", PORT: "0", NEXT_TELEMETRY_DISABLED: "1" },
+      env: {
+        HOSTNAME: "127.0.0.1",
+        PORT: "0",
+        NEXT_TELEMETRY_DISABLED: "1",
+        ...(axumPort && { TRACTION_AXUM_PORT: axumPort }),
+      },
       stdio: ["ignore", "pipe", "inherit"],
     });
 

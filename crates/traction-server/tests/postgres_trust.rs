@@ -256,8 +256,8 @@ async fn the_public_json_has_no_paths_or_username_and_private_views_follow_roles
         assert_eq!(reply.status, 200);
         let public = json(&reply);
         assert_eq!(public["visibility"], "public");
-        assert_eq!(public["projects"][0]["project_name"], "demo");
-        assert_eq!(public["projects"][0]["human_active_sec"], 70);
+        assert_eq!(public["projects"], serde_json::json!([]));
+        assert!(!reply.body.contains("demo"));
         for secret in [
             "project_root_path",
             "project_home_relative_path",
@@ -274,6 +274,7 @@ async fn the_public_json_has_no_paths_or_username_and_private_views_follow_roles
         let private = json(&get(&server, &list_path, Some(token)).await);
         assert_eq!(private["visibility"], "private");
         let project = &private["projects"][0];
+        assert_eq!(project["human_active_sec"], 70);
         assert_eq!(project["project_root_path"], "/home/u/demo");
         assert_eq!(project["project_home_relative_path"], "~/demo");
         assert_eq!(project["os_username"], "u");
