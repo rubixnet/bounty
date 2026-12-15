@@ -18,12 +18,15 @@ export default async function Landing() {
           </span>
           Traction
         </div>
-        <a
-          className="flex items-center gap-2 text-sm font-medium text-ink no-underline hover:underline"
-          href="https://github.com/rubixnet/bounty"
-        >
-          <SymbolIcon name="source" /> GitHub
-        </a>
+        <nav className="flex items-center gap-4 text-sm font-medium">
+          <a className="text-ink no-underline hover:underline" href="/sign-in">Sign in</a>
+          <a
+            className="flex items-center gap-2 text-ink no-underline hover:underline"
+            href="https://github.com/rubixnet/bounty"
+          >
+            <SymbolIcon name="source" /> GitHub
+          </a>
+        </nav>
       </header>
       <main>
         <div className="flex items-center justify-between gap-4 py-6">

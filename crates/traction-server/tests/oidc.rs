@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::idp::{self, Behaviour, CLIENT_ID, CLIENT_SECRET, Idp};
 use traction_server::app::{Clock, system_clock};
-use traction_server::auth::{AuthProvider, AuthStep, Identity, LoginDone, LoginError};
+use traction_server::auth::{
+    AuthProvider, AuthStep, Identity, LoginDone, LoginError, LoginPurpose,
+};
 use traction_server::oidc::{OidcProvider, OidcSettings, SESSION_TTL_MS, pkce_challenge};
 
 const REDIRECT: &str = "http://127.0.0.1:9/auth/callback";
@@ -68,7 +70,9 @@ async fn follow(url: String) -> (u16, Option<String>) {
 }
 
 async fn login(provider: &OidcProvider, pair: &str) -> Result<LoginDone, LoginError> {
-    let AuthStep::Redirect { url, binding, .. } = provider.begin(pair, None) else {
+    let AuthStep::Redirect { url, binding, .. } =
+        provider.begin(LoginPurpose::Pairing(pair.into()), None)
+    else {
         panic!("a browser without a session is sent to the identity provider");
     };
     let (status, location) = follow(url).await;
@@ -84,7 +88,8 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
     let idp = idp::start(now_ms()).await;
     let provider = provider(&idp, system_clock());
 
-    let AuthStep::Redirect { url, binding, .. } = provider.begin("PAIR-1", None) else {
+    let purpose = LoginPurpose::Pairing("PAIR-1".into());
+    let AuthStep::Redirect { url, binding, .. } = provider.begin(purpose.clone(), None) else {
         panic!("expected a redirect");
     };
     assert!(url.starts_with(&format!("{}/authorize?", idp.base)));
@@ -116,9 +121,12 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
         .callback(&callback["code"], &callback["state"], Some(&binding))
         .await
         .unwrap();
-    assert_eq!(done.pair, "PAIR-1");
+    let LoginDone::Pairing { session, pair } = done else {
+        panic!("expected a Pairing handoff");
+    };
+    assert_eq!(pair, "PAIR-1");
     assert_eq!(
-        provider.begin("PAIR-1", Some(&done.session)),
+        provider.begin(purpose.clone(), Some(&session)),
         AuthStep::Identified(Identity {
             sub: "hc-user-1".into(),
             display_name: "Ada Lovelace".into(),
@@ -126,11 +134,11 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
     );
     // A different or forged session is just another trip to the provider.
     assert!(matches!(
-        provider.begin("PAIR-1", Some("forged")),
+        provider.begin(purpose.clone(), Some("forged")),
         AuthStep::Redirect { .. }
     ));
     assert!(matches!(
-        provider.begin("PAIR-1", None),
+        provider.begin(purpose, None),
         AuthStep::Redirect { .. }
     ));
     // The helper agrees with the library's PKCE (RFC 7636 sample).
@@ -144,7 +152,9 @@ async fn a_login_runs_code_plus_pkce_and_ends_in_a_session_for_the_pairing() {
 async fn a_state_works_once_and_an_unknown_state_never() {
     let idp = idp::start(now_ms()).await;
     let provider = provider(&idp, system_clock());
-    let AuthStep::Redirect { url, binding, .. } = provider.begin("P", None) else {
+    let AuthStep::Redirect { url, binding, .. } =
+        provider.begin(LoginPurpose::Pairing("P".into()), None)
+    else {
         panic!()
     };
     let (_, location) = follow(url).await;
@@ -209,14 +219,17 @@ async fn a_session_expires() {
         Arc::new(move || now.load(Ordering::SeqCst))
     };
     let provider = provider(&idp, clock);
-    let done = login(&provider, "P").await.unwrap();
+    let LoginDone::Pairing { session, .. } = login(&provider, "P").await.unwrap() else {
+        panic!("expected a Pairing handoff");
+    };
+    let purpose = LoginPurpose::Pairing("P".into());
     assert!(matches!(
-        provider.begin("P", Some(&done.session)),
+        provider.begin(purpose.clone(), Some(&session)),
         AuthStep::Identified(_)
     ));
     now.fetch_add((SESSION_TTL_MS + 1) * 1000, Ordering::SeqCst);
     assert!(matches!(
-        provider.begin("P", Some(&done.session)),
+        provider.begin(purpose, Some(&session)),
         AuthStep::Redirect { .. }
     ));
 }

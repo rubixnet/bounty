@@ -33,6 +33,7 @@ pub mod jev;
 pub mod live;
 pub mod merge;
 pub mod oidc;
+mod owner;
 pub mod pairing;
 pub mod partition;
 pub mod provenance;

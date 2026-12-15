@@ -113,6 +113,7 @@ pub async fn start_with_engine(
 pub struct Reply {
     pub status: u16,
     pub retry_after: Option<String>,
+    pub cache_control: Option<String>,
     pub set_cookie: Option<String>,
     /// Every `Set-Cookie` header, in order.
     pub set_cookies: Vec<String>,
@@ -128,7 +129,7 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn reply(mut response: ureq::http::Response<ureq::Body>) -> Reply {
+pub fn reply(mut response: ureq::http::Response<ureq::Body>) -> Reply {
     let header = |name: &str| {
         response
             .headers()
@@ -139,6 +140,7 @@ fn reply(mut response: ureq::http::Response<ureq::Body>) -> Reply {
     Reply {
         status: response.status().as_u16(),
         retry_after: header("retry-after"),
+        cache_control: header("cache-control"),
         set_cookie: header("set-cookie"),
         set_cookies: response
             .headers()

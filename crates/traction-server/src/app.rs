@@ -19,7 +19,9 @@ use crate::fanout::LiveFanout;
 use crate::partition::Month;
 use crate::rate_limit::RateLimiter;
 use crate::token::{bearer, hash_secret};
-use crate::{aliases, anchors, github_api, live, pairing, review, review_api, submission, views};
+use crate::{
+    aliases, anchors, auth, github_api, live, owner, pairing, review, review_api, submission, views,
+};
 
 /// Microseconds since the Unix epoch. Injectable so tests control time.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -91,11 +93,12 @@ pub fn router(state: Arc<AppState>) -> Router {
     let cap = state.config.anchor_policy.max_body_bytes;
     let blob_cap = usize::try_from(state.config.blob.max_bytes).unwrap_or(usize::MAX);
     Router::new()
+        .merge(owner::routes())
         .route("/v1/pairings", post(pairing::start))
         .route("/v1/pairings/poll", post(pairing::poll))
         .route("/auth/login", get(pairing::login_page))
         .route("/auth/approve", post(pairing::approve))
-        .route("/auth/callback", get(pairing::callback))
+        .route("/auth/callback", get(auth::callback))
         .route("/v1/devices/{id}", delete(pairing::revoke_device))
         .route("/v1/anchors", post(anchors::post_anchors))
         .route("/v1/live", get(live::stream))

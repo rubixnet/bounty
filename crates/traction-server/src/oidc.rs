@@ -1,15 +1,15 @@
 //! Hack Club OIDC `AuthProvider` (spec S2, Q5): authorization code flow with
-//! PKCE (`S256`) and a nonce, wired into the Pairing page.
+//! PKCE (`S256`) and a nonce, shared by Pairing, reviewer and owner sign-in.
 //!
 //! The flow, for one Pairing:
-//! 1. `begin(pair, None)` records a pending login (`state`, PKCE verifier,
+//! 1. `begin(purpose, None)` records a pending login (`state`, PKCE verifier,
 //!    `nonce`) and answers a redirect to the identity provider.
 //! 2. The provider redirects back to `<public_url>/auth/callback?code&state`;
 //!    `callback` consumes the `state` (once), exchanges the code at the token
 //!    endpoint with the client secret and the PKCE verifier, **verifies the
 //!    id token** (RS256 signature against the provider's JWKS, `iss`, `aud`,
 //!    `exp`, `nbf`, `nonce`) and opens a short in-memory session.
-//! 3. `begin(pair, Some(session))` then identifies the browser user, and the
+//! 3. `begin(purpose, Some(session))` then identifies the browser user, and the
 //!    existing CSRF-protected Approve page takes over.
 //!
 //! Sessions and pending logins live in memory (single node, spec Q10): a
@@ -29,7 +29,9 @@ use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey};
 use serde::Deserialize;
 
 use crate::app::Clock;
-use crate::auth::{AuthProvider, AuthStep, BoxFuture, Identity, LoginDone, LoginError};
+use crate::auth::{
+    AuthProvider, AuthStep, BoxFuture, Identity, LoginDone, LoginError, LoginPurpose,
+};
 use crate::config::AuthConfig;
 use crate::token::{hash_secret, hex_encode, random_hex};
 
@@ -288,7 +290,7 @@ pub fn verify_id_token(
 
 struct Pending {
     binding_hash: [u8; 32],
-    pair: String,
+    purpose: LoginPurpose,
     verifier: String,
     nonce: String,
     expires_ms: u64,
@@ -386,6 +388,29 @@ impl OidcProvider {
         };
         format!("{}{separator}{query}", s.authorization_endpoint)
     }
+
+    fn create_handoff(&self, identity: Identity, reviewer_handoff: bool, now: u64) -> String {
+        let session = random_hex(32);
+        let lifetime = if reviewer_handoff {
+            PENDING_TTL_MS
+        } else {
+            SESSION_TTL_MS
+        };
+        let mut inner = self.lock();
+        inner.sessions.retain(|_, s| s.expires_ms > now);
+        if inner.sessions.len() >= MAX_ENTRIES {
+            inner.sessions.clear();
+        }
+        inner.sessions.insert(
+            Self::session_key(&session),
+            Session {
+                identity,
+                reviewer_handoff,
+                expires_ms: now + lifetime,
+            },
+        );
+        session
+    }
 }
 
 impl AuthProvider for OidcProvider {
@@ -393,11 +418,12 @@ impl AuthProvider for OidcProvider {
         "hackclub"
     }
 
-    fn begin(&self, pair: &str, session: Option<&str>) -> AuthStep {
+    fn begin(&self, purpose: LoginPurpose, session: Option<&str>) -> AuthStep {
         let now = self.now_ms();
         let mut inner = self.lock();
-        let reviewer_handoff = pair == crate::review::SIGN_IN_MARKER;
-        if let Some(key) = session.map(Self::session_key)
+        let reviewer_handoff = purpose == LoginPurpose::Reviewer;
+        if purpose != LoginPurpose::Owner
+            && let Some(key) = session.map(Self::session_key)
             && let Some(found) = inner.sessions.get(&key)
             && found.expires_ms > now
             && found.reviewer_handoff == reviewer_handoff
@@ -419,7 +445,7 @@ impl AuthProvider for OidcProvider {
             state.clone(),
             Pending {
                 binding_hash: hash_secret(&binding),
-                pair: pair.to_owned(),
+                purpose,
                 verifier,
                 nonce,
                 expires_ms: now + PENDING_TTL_MS,
@@ -493,29 +519,15 @@ impl AuthProvider for OidcProvider {
                     now_ms: now,
                 },
             )?;
-            let session = random_hex(32);
-            let mut inner = self.lock();
-            inner.sessions.retain(|_, s| s.expires_ms > now);
-            if inner.sessions.len() >= MAX_ENTRIES {
-                inner.sessions.clear();
-            }
-            let reviewer_handoff = pending.pair == crate::review::SIGN_IN_MARKER;
-            inner.sessions.insert(
-                Self::session_key(&session),
-                Session {
-                    identity,
-                    reviewer_handoff,
-                    expires_ms: now
-                        + if reviewer_handoff {
-                            PENDING_TTL_MS
-                        } else {
-                            SESSION_TTL_MS
-                        },
+            Ok(match pending.purpose {
+                LoginPurpose::Pairing(pair) => LoginDone::Pairing {
+                    session: self.create_handoff(identity, false, now),
+                    pair,
                 },
-            );
-            Ok(LoginDone {
-                session,
-                pair: pending.pair,
+                LoginPurpose::Reviewer => LoginDone::Reviewer {
+                    session: self.create_handoff(identity, true, now),
+                },
+                LoginPurpose::Owner => LoginDone::Owner(identity),
             })
         })
     }

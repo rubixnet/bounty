@@ -24,13 +24,13 @@ use axum::response::{Html, IntoResponse, Response};
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::auth::{AuthStep, SESSION_COOKIE, cookie_value, csrf_ok, message_page, origin_ok};
+use crate::auth::{
+    AuthStep, LoginPurpose, SESSION_COOKIE, cookie_value, csrf_ok, message_page, origin_ok,
+    upsert_user,
+};
 use crate::error::ApiError;
 use crate::token::{hash_secret, random_hex};
 
-/// The `pair` value a reviewer sign-in hands the `AuthProvider` (a Pairing
-/// code is never this shape), so its callback can find its way back.
-pub const SIGN_IN_MARKER: &str = "review";
 /// The session cookie (`HttpOnly`).
 pub const REVIEW_COOKIE: &str = "traction_review";
 /// The double-submit CSRF cookie (readable by the page's script).
@@ -156,7 +156,7 @@ pub async fn login(
 ) -> Result<Response, ApiError> {
     let provider_session = cookie_value(header(&headers, COOKIE), SESSION_COOKIE);
     let secure = state.config.server.public_url.starts_with("https://");
-    let identity = match state.auth.begin(SIGN_IN_MARKER, provider_session) {
+    let identity = match state.auth.begin(LoginPurpose::Reviewer, provider_session) {
         step @ AuthStep::Redirect { .. } => return Ok(crate::auth::auth_redirect(step, secure)),
         AuthStep::Identified(identity) => identity,
     };
@@ -165,16 +165,7 @@ pub async fn login(
         let body = message_page("This account is not a reviewer.");
         return Ok((StatusCode::FORBIDDEN, Html(body)).into_response());
     }
-    let user_id: String = sqlx::query_scalar(
-        "INSERT INTO users (id, sub, display_name) VALUES ($1, $2, $3)
-         ON CONFLICT (sub) DO UPDATE SET display_name = EXCLUDED.display_name
-         RETURNING id",
-    )
-    .bind(random_hex(16))
-    .bind(&identity.sub)
-    .bind(&identity.display_name)
-    .fetch_one(&state.pool)
-    .await?;
+    let user_id = upsert_user(&state.pool, &identity).await?;
     let now = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
     let lifetime_sec = state
         .config

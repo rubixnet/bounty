@@ -292,15 +292,7 @@ async fn put(url: String, body: Vec<u8>) -> Reply {
             .http_status_as_error(false)
             .build()
             .into();
-        let mut response = agent.put(&url).send(&body[..]).unwrap();
-        Reply {
-            status: response.status().as_u16(),
-            retry_after: None,
-            set_cookie: None,
-            set_cookies: vec![],
-            location: None,
-            body: response.body_mut().read_to_string().unwrap_or_default(),
-        }
+        reply(agent.put(&url).send(&body[..]).unwrap())
     })
     .await
     .unwrap()

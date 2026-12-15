@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::Form;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
+use axum::http::header::{COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
@@ -19,8 +19,8 @@ use traction_core::sync::{
 
 use crate::app::{AppState, authenticate};
 use crate::auth::{
-    AuthStep, CSRF_COOKIE, SESSION_COOKIE, approval_page, cookie_value, csrf_ok, message_page,
-    origin_ok,
+    AuthStep, CSRF_COOKIE, LoginPurpose, SESSION_COOKIE, approval_page, cookie_value, csrf_ok,
+    message_page, origin_ok, upsert_user,
 };
 use crate::error::ApiError;
 use crate::token::{hash_secret, new_device_token, random_hex, secure_eq};
@@ -209,7 +209,10 @@ pub async fn login_page(
         ));
     };
     let session = cookie_value(header(&headers, COOKIE), SESSION_COOKIE);
-    let identity = match state.auth.begin(&query.pair, session) {
+    let identity = match state
+        .auth
+        .begin(LoginPurpose::Pairing(query.pair.clone()), session)
+    {
         step @ AuthStep::Redirect { .. } => {
             return Ok(crate::auth::auth_redirect(
                 step,
@@ -234,74 +237,6 @@ pub async fn login_page(
         response.headers_mut().insert(SET_COOKIE, value);
     }
     Ok(response)
-}
-
-#[derive(Deserialize)]
-pub struct CallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
-    /// Sent by an identity provider that refused the login; never echoed.
-    error: Option<String>,
-}
-
-/// `GET /auth/callback?code&state`: where the identity provider sends the
-/// browser back. A finished login sets the session cookie and returns to the
-/// Pairing page; anything else is one value-free refusal.
-pub async fn callback(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<CallbackQuery>,
-) -> Response {
-    let refused = || {
-        html(
-            StatusCode::BAD_REQUEST,
-            message_page("Sign-in failed. Run the login again."),
-        )
-    };
-    let (Some(code), Some(returned_state)) = (query.code.as_deref(), query.state.as_deref()) else {
-        return refused();
-    };
-    if query.error.is_some() {
-        return refused();
-    }
-    let secure = state.config.server.public_url.starts_with("https://");
-    let Some(name) = crate::auth::binding_cookie_name(returned_state, secure) else {
-        return refused();
-    };
-    let binding = cookie_value(header(&headers, COOKIE), &name);
-    let Ok(done) = state.auth.callback(code, returned_state, binding).await else {
-        return refused();
-    };
-    let lifetime = if done.pair == crate::review::SIGN_IN_MARKER {
-        600
-    } else {
-        1800
-    };
-    let cookie = crate::auth::provider_cookie(&done.session, lifetime, secure);
-    let mut response = StatusCode::FOUND.into_response();
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    for cookie in Some(cookie)
-        .into_iter()
-        .chain(crate::auth::clear_binding_cookie(returned_state, secure))
-    {
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
-            response.headers_mut().append(SET_COOKIE, value);
-        }
-    }
-    // A reviewer sign-in rides the same provider callback; it returns to its
-    // own entry point (which also receives this `Path=/auth` cookie).
-    let location = if done.pair == crate::review::SIGN_IN_MARKER {
-        "/auth/review".to_owned()
-    } else {
-        format!("/auth/login?pair={}", crate::oidc::url_encode(&done.pair))
-    };
-    if let Ok(value) = HeaderValue::from_str(&location) {
-        response.headers_mut().insert(LOCATION, value);
-    }
-    response
 }
 
 #[derive(sqlx::FromRow)]
@@ -351,7 +286,10 @@ pub async fn approve(
         return forbidden("Request refused.");
     }
     let session = cookie_value(header(&headers, COOKIE), SESSION_COOKIE);
-    let identity = match state.auth.begin(&form.pair, session) {
+    let identity = match state
+        .auth
+        .begin(LoginPurpose::Pairing(form.pair.clone()), session)
+    {
         AuthStep::Identified(identity) => identity,
         AuthStep::Redirect { .. } => return forbidden("Sign in first."),
     };
@@ -392,16 +330,7 @@ pub async fn approve(
     };
     let key_id = key.key_id().as_str().to_owned();
 
-    let user_id: String = sqlx::query_scalar(
-        "INSERT INTO users (id, sub, display_name) VALUES ($1, $2, $3)
-         ON CONFLICT (sub) DO UPDATE SET display_name = EXCLUDED.display_name
-         RETURNING id",
-    )
-    .bind(random_hex(16))
-    .bind(&identity.sub)
-    .bind(&identity.display_name)
-    .fetch_one(&mut *tx)
-    .await?;
+    let user_id = upsert_user(&mut *tx, &identity).await?;
 
     // Which device does this key belong to? The same key re-pairs its device;
     // a successor key joins the device that owned `previous_key_id`; anything

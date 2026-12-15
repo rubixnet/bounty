@@ -1,14 +1,20 @@
-//! Accounts: the `AuthProvider` seam, the S1 dev provider, and the pure
-//! pieces of the Pairing approval page (HTML, CSRF).
+//! Accounts: the shared OIDC callback, the `AuthProvider` seam, and
+//! the pure pieces of the Pairing approval page (HTML, CSRF).
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Query, State};
+use axum::http::header::{CACHE_CONTROL, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use serde::Deserialize;
 
-use crate::token::secure_eq;
+use crate::app::AppState;
+use crate::error::ApiError;
+use crate::oidc::{PENDING_TTL_MS, SESSION_TTL_MS, url_encode};
+use crate::token::{random_hex, secure_eq};
 
 /// Who the provider says the browser user is. Users are keyed by `sub`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,10 +23,18 @@ pub struct Identity {
     pub display_name: String,
 }
 
-/// What a provider does with a Pairing login request.
+/// The flow that requested authentication, saved with the pending state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPurpose {
+    Pairing(String),
+    Reviewer,
+    Owner,
+}
+
+/// What a provider does with a login request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStep {
-    /// Authenticated: show the approval page.
+    /// Authenticated: continue the requested flow.
     Identified(Identity),
     /// Send the browser elsewhere first (OIDC, from S2).
     Redirect {
@@ -34,12 +48,13 @@ pub enum AuthStep {
 /// A boxed future, so the trait stays object-safe without a macro crate.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A finished redirect login: the opaque session the provider will accept
-/// as the browser's cookie, and the pairing the login was started for.
+/// A completed login. Pairing and review use their existing provider handoffs,
+/// while an owner login can issue its browser session directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginDone {
-    pub session: String,
-    pub pair: String,
+pub enum LoginDone {
+    Pairing { session: String, pair: String },
+    Reviewer { session: String },
+    Owner(Identity),
 }
 
 /// A failed login. Value-free on purpose: nothing the identity provider or
@@ -52,10 +67,10 @@ pub const SESSION_COOKIE: &str = "traction_session";
 
 pub trait AuthProvider: Send + Sync {
     fn id(&self) -> &'static str;
-    /// Begins authentication for a Pairing (`pair` is the pairing code).
+    /// Begins authentication for a specific flow.
     /// `session` is the value of the provider's session cookie, if the
     /// browser sent one.
-    fn begin(&self, pair: &str, session: Option<&str>) -> AuthStep;
+    fn begin(&self, purpose: LoginPurpose, session: Option<&str>) -> AuthStep;
 
     /// Completes a redirect-based login (`GET /auth/callback`). Providers
     /// that never redirect refuse.
@@ -81,12 +96,104 @@ impl AuthProvider for DevAuth {
         "dev"
     }
 
-    fn begin(&self, _pair: &str, _session: Option<&str>) -> AuthStep {
+    fn begin(&self, _purpose: LoginPurpose, _session: Option<&str>) -> AuthStep {
         AuthStep::Identified(Identity {
             sub: self.sub.clone(),
             display_name: self.display_name.clone(),
         })
     }
+}
+
+/// Reuse the account created by any of the three sign-in flows.
+pub(crate) async fn upsert_user<'db>(
+    db: impl sqlx::PgExecutor<'db>,
+    identity: &Identity,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO users (id, sub, display_name) VALUES ($1, $2, $3)
+         ON CONFLICT (sub) DO UPDATE SET display_name = EXCLUDED.display_name
+         RETURNING id",
+    )
+    .bind(random_hex(16))
+    .bind(&identity.sub)
+    .bind(&identity.display_name)
+    .fetch_one(db)
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    /// Sent by an identity provider that refused the login.
+    error: Option<String>,
+}
+
+/// Every sign-in returns through the existing registered OAuth redirect URI.
+pub async fn callback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let secure = state.config.server.public_url.starts_with("https://");
+    let mut response = match finish_login(&state, &headers, &query, secure).await {
+        Ok(Some(response)) => response,
+        Ok(None) => (
+            StatusCode::BAD_REQUEST,
+            Html(message_page("Sign-in failed. Run the login again.")),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+async fn finish_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &CallbackQuery,
+    secure: bool,
+) -> Result<Option<Response>, ApiError> {
+    let (Some(code), Some(returned_state), None) =
+        (query.code.as_deref(), query.state.as_deref(), &query.error)
+    else {
+        return Ok(None);
+    };
+    let Some(name) = binding_cookie_name(returned_state, secure) else {
+        return Ok(None);
+    };
+    let binding = cookie_value(headers.get(COOKIE).and_then(|v| v.to_str().ok()), &name);
+    let Ok(done) = state.auth.callback(code, returned_state, binding).await else {
+        return Ok(None);
+    };
+    let (location, cookie) = match done {
+        LoginDone::Owner(identity) => (
+            "/dashboard".to_owned(),
+            crate::owner::issue_session(state, headers, &identity).await?,
+        ),
+        LoginDone::Reviewer { session } => (
+            "/auth/review".to_owned(),
+            provider_cookie(&session, PENDING_TTL_MS / 1000, secure),
+        ),
+        LoginDone::Pairing { session, pair } => (
+            format!("/auth/login?pair={}", url_encode(&pair)),
+            provider_cookie(&session, SESSION_TTL_MS / 1000, secure),
+        ),
+    };
+    let mut response = StatusCode::FOUND.into_response();
+    let headers = response.headers_mut();
+    headers.insert(LOCATION, HeaderValue::from_str(&location).unwrap());
+    headers.append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    if let Some(cookie) = clear_binding_cookie(returned_state, secure) {
+        headers.append(SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    }
+    Ok(Some(response))
 }
 
 /// A separate cookie for each login transaction allows sign-ins in multiple tabs.
@@ -236,7 +343,7 @@ mod tests {
             display_name: "U".into(),
         };
         assert_eq!(
-            provider.begin("CODE", None),
+            provider.begin(LoginPurpose::Pairing("CODE".into()), None),
             AuthStep::Identified(Identity {
                 sub: "u1".into(),
                 display_name: "U".into()
