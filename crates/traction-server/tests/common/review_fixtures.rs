@@ -550,14 +550,18 @@ pub struct Stack {
 
 /// `max_anchor_lag_ms` `None` keeps the real lag policy.
 pub async fn stack(admin_url: &str, max_anchor_lag_ms: Option<u64>) -> Stack {
-    let blobs = tempfile::tempdir().unwrap();
     let mut config = Config::default();
-    config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
     if let Some(lag) = max_anchor_lag_ms {
         config.anchor_policy.max_anchor_lag_ms = lag;
     }
     config.auth.dev_sub = "rev".into();
     config.roles.reviewers = vec!["rev".into()];
+    stack_with_config(admin_url, config).await
+}
+
+pub async fn stack_with_config(admin_url: &str, mut config: Config) -> Stack {
+    let blobs = tempfile::tempdir().unwrap();
+    config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
     let github = github::start().await;
     let app_key = tempfile::tempdir().unwrap();
     let key_path = app_key.path().join("app.pem");

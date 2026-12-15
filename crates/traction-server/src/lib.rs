@@ -45,6 +45,7 @@ pub mod token;
 pub mod transcode;
 pub mod verdict;
 pub mod views;
+mod web;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

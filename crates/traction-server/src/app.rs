@@ -87,6 +87,7 @@ pub(crate) async fn authenticate_hash(
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
+    let web = crate::web::Web::new(&state.config.server);
     let cap = state.config.anchor_policy.max_body_bytes;
     let blob_cap = usize::try_from(state.config.blob.max_bytes).unwrap_or(usize::MAX);
     Router::new()
@@ -156,5 +157,6 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .route("/v1/blobs/{*key}", put(submission::local_put))
                 .layer(DefaultBodyLimit::max(blob_cap)),
         )
+        .fallback(move |request| web.clone().serve(request))
         .with_state(state)
 }

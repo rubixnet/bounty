@@ -1,0 +1,29 @@
+{
+  "name": "@traction/web",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build && node scripts/package.mjs",
+    "build:release": "npm run build && node scripts/verify-release.mjs",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "cargo test -p traction-server --test landing -- --include-ignored --nocapture"
+  },
+  "dependencies": {
+    "@traction/ui": "*",
+    "next": "16.5.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.3.5",
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "playwright": "1.66.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "^5.9.3"
+  }
+}

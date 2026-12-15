@@ -1,0 +1,19 @@
+@import "@hackclub/tokens/tailwind.css";
+@import "@hackclub/theme/fonts.css";
+@import "@hackclub/theme/base.css" layer(base);
+
+@theme inline {
+  --spacing: var(--hc-space-1);
+  --color-accent: var(--hc-red);
+  --color-action: var(--hc-red-text);
+  --color-canvas: var(--hc-cream);
+  --color-panel: var(--hc-paper);
+  --color-ink: var(--hc-ink);
+  --color-muted: var(--hc-muted);
+  --color-prompt: var(--hc-green);
+  --color-divider: var(--hc-border);
+}
+
+hc-button:not(:defined) {
+  display: none;
+}

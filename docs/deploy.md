@@ -1,6 +1,6 @@
 # Deploying `traction-server`
 
-One Linux binary, migrations embedded, a `systemd` unit and Caddy for TLS. **No Docker is required.** Provisioning (buying the server, DNS, the Postgres password, the R2 bucket, the GitHub App and the CI key) is a human step; this page lists what to provision and what to put where. Prices: `docs/cost-model.md`.
+Axum serves the public origin with embedded migrations and Caddy for TLS. A standalone Next.js process serves the install page behind Axum on the same host. **No Docker is required.** Provisioning (buying the server, DNS, the Postgres password, the R2 bucket, the GitHub App and the CI key) is a human step; this page lists what to provision and what to put where. Prices: `docs/cost-model.md`.
 
 ## What you need
 
@@ -20,6 +20,23 @@ sudo install -m 0755 target/release/traction-server /usr/local/bin/traction-serv
 ```
 
 The migrations in `crates/traction-server/migrations/` are compiled into the binary and applied at start-up (`sqlx::migrate!`), and the monthly partitions are created at start-up and daily. Nothing else has to be run against the database.
+
+### Install page
+
+After publishing the GitHub release, build from the matching revision at the repository root on the deployment platform. Use Node 22, npm 11, Python 3.11+ and curl. The npm workspaces cover only the web app and design seam. The root overrides select the published v2 components and tokens because the v2 theme requests unavailable v1 packages.
+
+```sh
+npm ci &&
+npm run build:release -w apps/web &&
+cd apps/web/.next/standalone &&
+HOSTNAME=127.0.0.1 PORT=3000 node apps/web/server.js
+```
+
+Deploy the entire `standalone` directory, including hidden directories. Run that last command under a process supervisor without database or provider credentials. Keep the port private. Set `[server] web_port` to the same port and `public_url` to the public HTTPS origin. Omitting `web_port` keeps an API-only deployment. Axum always owns `/auth`, `/v1`, `/api`, `/review` and their descendants. It forwards public GET and HEAD requests, including `/_next/`, to loopback.
+
+Deploy only after `build:release` succeeds. The four [install commands](releases.md) download directly from the GitHub release for the Cargo workspace tag. Keep earlier tagged assets unchanged so copied commands keep working after web upgrades. The build compares the published installers with the matching source files, checks the release revision, verifies the installers, metadata, four client archives and Homebrew cask against the published `SHA256SUMS`, and checks both macOS URLs and hashes in the cask. The release workflow runs the same check after publication.
+
+To test from the repository root after `npm ci`, run `npm exec -- playwright install chromium --only-shell` then `npm test -w apps/web`. This builds the package and runs Chromium through the real Axum router on ephemeral loopback ports. A loopback release mirror checks the copied command across upgrades without executing the installer. Set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges and `TRACTION_REQUIRE_DB=1` to require the signed-in reviewer check. Without a database, the anonymous check still runs.
 
 ## 2. Postgres
 
@@ -44,6 +61,7 @@ Secrets are only ever `*_env` or `*_file` references. Public keys may be inline.
 ```toml
 [server]
 bind = "127.0.0.1:8080"
+web_port = 3000
 public_url = "https://traction.example.com"
 database_url_file = "/etc/traction/database-url"
 

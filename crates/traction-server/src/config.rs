@@ -73,6 +73,8 @@ pub struct Config {
 pub struct ServerConfig {
     /// Address to listen on.
     pub bind: String,
+    /// Optional standalone Next.js port on 127.0.0.1.
+    pub web_port: Option<std::num::NonZeroU16>,
     /// Public base URL, used to build the pairing login URL.
     pub public_url: String,
     /// Name of the environment variable holding the Postgres URL.
@@ -87,6 +89,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:8080".into(),
+            web_port: None,
             public_url: "http://127.0.0.1:8080".into(),
             database_url_env: "TRACTION_DATABASE_URL".into(),
             database_url_file: None,

@@ -1,0 +1,19 @@
+{
+  "name": "@traction/ui",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/design-seam/index.tsx",
+    "./controls": "./src/design-seam/controls.tsx",
+    "./theme.css": "./src/design-seam/theme.css"
+  },
+  "dependencies": {
+    "@hackclub/icons": "0.2.2",
+    "@hackclub/theme": "2.0.0",
+    "@hackclub/tokens": "2.0.0"
+  },
+  "peerDependencies": {
+    "react": "^19"
+  }
+}

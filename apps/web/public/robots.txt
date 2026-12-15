@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /review/
+Disallow: /auth/
+Disallow: /v1/
+Disallow: /api/

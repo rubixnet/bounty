@@ -1,5 +1,7 @@
 import base64
 from contextlib import contextmanager
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -7,13 +9,16 @@ import platform
 import shutil
 import subprocess
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import patch
 import zipfile
 
 import release_signing
+from verify_landing import verify_landing
 from release import (
     ARTIFACT_PREFIX,
+    INSTALLERS,
     RELEASE_DOWNLOADS,
     TARGETS,
     archive_names,
@@ -110,6 +115,94 @@ class ReleaseTests(unittest.TestCase):
                 f'    url "{RELEASE_DOWNLOADS}/v0.1.0/{archive}"\n  end',
                 cask,
             )
+
+    def test_landing_requires_the_published_distribution(self):
+        mirror = self.root / "downloads-public"
+        published = mirror / self.identity["tag"]
+        assemble(self.identity, self.target_evidence(), published)
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for name in INSTALLERS:
+            shutil.copyfile(published / name, scripts / name)
+
+        class Handler(SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(mirror))))
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        page = "<fieldset>" + "".join(
+            f'<input name="installer" value="{choice}"><code>{command}</code>'
+            for choice, command in [
+                ("macos", f'(installer=$(curl -qfsSL {base}/v0.1.0/install-macos.sh) &amp;&amp; sh ...)'),
+                ("linux", f'(installer=$(curl -qfsSL {base}/v0.1.0/install-linux.sh) &amp;&amp; sh ...)'),
+                ("homebrew", f'(installer=$(curl -qfsSL {base}/v0.1.0/install-homebrew.sh) &amp;&amp; sh ...)'),
+                ("windows", f'Invoke-WebRequest -UseBasicParsing &quot;{base}/v0.1.0/install-windows.ps1&quot;'),
+            ]
+        ) + "</fieldset><code>traction doctor</code>"
+
+        def check(identity=self.identity, html=page):
+            verify_landing(identity, html, scripts, base)
+
+        check()
+        # The release is intact, and serialized page data still has the right
+        # links. Only the commands a visitor can see have changed.
+        for bad_page in [
+            page.replace("v0.1.0/", "v0.0.1/", 1),
+            page.replace("install-windows.ps1", "install-linux.sh"),
+            page.replace("install-windows.ps1", "install-windows.ps1)"),
+            page.replace("install-linux.sh", "install-linux.sh?stale"),
+            page.replace(base, "https://example.invalid", 1),
+            page.replace('name="installer"', 'name="other"', 1),
+            page + page,
+        ]:
+            with self.subTest(html=bad_page), self.assertRaisesRegex(ValueError, "installer URL"):
+                check(html=bad_page + f"<script>{page}</script>")
+        with self.assertRaisesRegex(ValueError, "cannot download v0.0.1/SHA256SUMS"):
+            check(self.identity | {"version": "0.0.1"}, page.replace("v0.1.0/", "v0.0.1/"))
+        with self.assertRaisesRegex(ValueError, "revision"):
+            check(self.identity | {"git_commit": "b" * 40})
+        script = scripts / "install-linux.sh"
+        script.write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "install-linux.sh differs from source"):
+            check()
+        shutil.copyfile(published / script.name, script)
+
+        archives = [archive_names(self.identity["version"], target)[0] for target in TARGETS]
+        for name in ("SHA256SUMS", "release.json", *INSTALLERS, "traction.rb", *archives):
+            with self.subTest(missing=name):
+                path = published / name
+                saved = path.rename(self.root / name)
+                try:
+                    with self.assertRaisesRegex(ValueError, f"cannot download v0.1.0/{name}"):
+                        check()
+                finally:
+                    saved.rename(path)
+
+        for name in ("install-windows.ps1", archives[0]):
+            asset = published / name
+            original = asset.read_bytes()
+            asset.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, f"SHA-256 mismatch for {name}"):
+                check()
+            asset.write_bytes(original)
+
+        manifest = published / "SHA256SUMS"
+        original = manifest.read_text()
+        manifest.write_text(original + original)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            check()
+        cask = published / "traction.rb"
+        digest = sha256(cask)
+        cask.write_text(cask.read_text().replace("v0.1.0/", "v0.0.1/"))
+        manifest.write_text(original.replace(digest, sha256(cask)))
+        with self.assertRaisesRegex(ValueError, "Homebrew cask"):
+            check()
 
     def test_assembly_refuses_evidence_from_another_revision(self):
         downloads = self.target_evidence()

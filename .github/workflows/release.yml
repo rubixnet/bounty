@@ -433,3 +433,19 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" \
             --notes "See release.json for the source revision, signing status and native smoke results. Verify the archives against SHA256SUMS before unpacking." \
             SHA256SUMS release.json install-linux.sh install-macos.sh install-homebrew.sh install-windows.ps1 traction.rb *.tar.gz *.zip
+
+  verify-landing:
+    name: Verify the published install page downloads
+    needs: publish
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --global npm@11
+      - run: npm ci
+      - run: npm run build:release -w apps/web

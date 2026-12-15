@@ -1,0 +1,13 @@
+{
+  "name": "traction",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "workspaces": [
+    "apps/web",
+    "packages/ui"
+  ],
+  "overrides": {
+    "@hackclub/components": "2.0.0",
+    "@hackclub/tokens": "2.0.0"
+  }
+}

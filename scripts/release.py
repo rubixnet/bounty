@@ -28,6 +28,7 @@ TARGETS = {
 }
 ARTIFACT_PREFIX = "release-target-"
 RELEASE_DOWNLOADS = "https://github.com/rubixnet/bounty/releases/download"
+INSTALLERS = ("install-linux.sh", "install-macos.sh", "install-homebrew.sh", "install-windows.ps1")
 SIGNED_PLATFORMS = {
     "Darwin": ("developer_id_notarized", "codesign"),
     "Windows": ("authenticode_verified", "signtool"),
@@ -362,7 +363,7 @@ def assemble(identity, downloads, output):
     manifest = output / "release.json"
     manifest.write_text(json.dumps({**identity, "targets": records}, indent=2) + "\n", encoding="utf-8")
     checksums[manifest.name] = sha256(manifest)
-    for name in ("install-linux.sh", "install-macos.sh", "install-homebrew.sh", "install-windows.ps1"):
+    for name in INSTALLERS:
         installer = output / name
         shutil.copyfile(ROOT / "scripts" / name, installer)
         checksums[name] = sha256(installer)

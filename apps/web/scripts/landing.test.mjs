@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createInterface } from "node:readline/promises";
+import { promisify } from "node:util";
+import { chromium } from "playwright";
+import { withStandalone } from "./standalone.mjs";
+
+const [, , tag] = process.argv;
+const downloads = "https://github.com/rubixnet/bounty/releases/download";
+const shellCommand = (url) =>
+  `(installer=$(curl -qfsSL --proto-redir '=https' ${url}) && sh -c "$installer" sh ${tag})`;
+
+async function axumFixture(port) {
+  // Reserve stdout for the bound port. Rust replies with the Axum fixture.
+  const input = createInterface({ input: process.stdin });
+  console.log(port);
+  try {
+    return JSON.parse(await input.question("", { signal: AbortSignal.timeout(30_000) }));
+  } finally {
+    input.close();
+  }
+}
+
+async function checkRoutes(browser, origin, bundleId) {
+  const url = (path) => origin + path;
+  const robots = await fetch(url("/robots.txt"));
+  assert.equal(robots.status, 200);
+  assert.match(await robots.text(), /Disallow: \/review\//);
+  for (const path of ["/api/miss", "/auth/miss", "/v1/miss", "/review/miss"]) {
+    const response = await fetch(url(path));
+    assert.equal(response.status, 404);
+    assert.equal(await response.text(), "", path);
+  }
+  const review = await fetch(url("/review"));
+  assert.equal(review.url, url("/review/"));
+  assert.match(await review.text(), /\/review\/app.js/);
+  if (process.env.TRACTION_REQUIRE_DB === "1") {
+    assert.ok(bundleId, "PostgreSQL checks require a submitted bundle");
+  }
+  const submission = `/review/submissions/${bundleId ?? "unknown"}`;
+  const view = `/v1${submission}/view`;
+  assert.equal((await fetch(url(submission))).status, 401);
+  assert.equal((await fetch(url(view))).status, 401);
+  assert.equal((await fetch(url("/v1/review/me"))).status, 401);
+  if (bundleId) {
+    const session = await browser.newContext({ baseURL: origin });
+    const login = await session.request.get("/auth/review", { maxRedirects: 0 });
+    assert.equal(login.status(), 302);
+    assert.equal(login.headers().location, "/review/");
+    const me = await session.request.get("/v1/review/me");
+    assert.equal(me.status(), 200);
+    assert.deepEqual(await me.json(), { display_name: "Landing reviewer", role: "reviewer" });
+
+    const page = await session.newPage();
+    const [data, response] = await Promise.all([
+      page.waitForResponse(url(view)),
+      page.goto(submission),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()["content-type"], /^text\/html/);
+    assert.equal(await page.locator("body").getAttribute("data-bundle"), bundleId);
+    assert.equal(data.status(), 200);
+    const { report, timeline_available } = await data.json();
+    assert.equal(report.bundle_id, bundleId);
+    assert.equal(timeline_available, true);
+    assert.ok(report.pins.some((pin) => pin.kind === "zero_change_stretch"));
+    await page.locator("#strip dl").waitFor();
+    await session.close();
+  }
+  assert.equal((await fetch(url("/"), { method: "POST" })).status, 405);
+  assert.equal((await fetch(url("/"), { method: "HEAD" })).status, 200);
+}
+
+async function checkCommands(browser, origin) {
+  for (const [userAgent, preferred] of [
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "windows"],
+    ["Microsoft-Windows/10.0 (Windows NT 10.0; Win64; x64)", "windows"],
+    ["Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko)", "macos"],
+    ["Mozilla/5.0 (X11; CrOS Linux x86_64)", "macos"],
+    ["Mozilla/5.0 (X11; Linux x86_64)", "linux"],
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "macos"],
+    ["Unknown", "macos"],
+  ]) {
+    const page = await browser.newPage({
+      javaScriptEnabled: false,
+      userAgent,
+      extraHTTPHeaders: { "x-traction-origin": "https://untrusted.invalid" },
+      viewport: { width: 360, height: 800 },
+    });
+    const response = await page.goto(origin);
+    assert.equal(response.status(), 200);
+    assert.equal(await page.locator("input:checked").getAttribute("value"), preferred);
+    const visible = page.locator("fieldset code:visible");
+    assert.match(await visible.innerText(), new RegExp(`install-${preferred}\\.`));
+    for (const name of ["macos", "linux", "windows", "homebrew"]) {
+      await page.locator(`label[for="${name}"]`).click();
+      const command = await visible.innerText();
+      const file = `install-${name}.${name === "windows" ? "ps1" : "sh"}`;
+      const url = `${downloads}/${tag}/${file}`;
+      if (name === "windows") {
+        assert.ok(command.includes(`Invoke-WebRequest -UseBasicParsing "${url}"`), command);
+        assert.ok(command.endsWith(` ${tag}`), command);
+      } else {
+        assert.equal(command, shellCommand(url));
+      }
+      assert.ok(await visible.evaluate((el) => el.getBoundingClientRect().right <= innerWidth));
+    }
+    await page.close();
+  }
+}
+
+async function checkClient(browser, origin) {
+  const page = await browser.newPage({ permissions: ["clipboard-read", "clipboard-write"] });
+  const responses = [];
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("response", (response) => responses.push(response));
+  await page.goto(origin);
+  await page.locator("hc-button:visible [part=arrow]").waitFor();
+  await page.locator("hc-badge [part=badge]").waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.getByText("Windows", { exact: true }).click();
+  assert.ok(await page.getByRole("button").isVisible());
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByText("Homebrew", { exact: true }).click();
+  await page.getByRole("button", { name: "Copy command" }).click();
+  await page.getByText("Copied!").waitFor();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(copied, await page.locator("fieldset code:visible").innerText());
+  for (const response of responses) {
+    assert.equal(new URL(response.url()).origin, origin);
+    assert.ok(response.ok(), response.url());
+  }
+  for (const type of ["text/css", "javascript", "font/woff2"]) {
+    assert.ok(
+      responses.some(
+        (r) =>
+          r.url().startsWith(`${origin}/_next/`) && r.headers()["content-type"]?.includes(type),
+      ),
+      `missing ${type}`,
+    );
+  }
+  assert.deepEqual(errors, []);
+  return copied;
+}
+
+async function checkCopiedCommandAfterUpgrade(command) {
+  const url = new URL(`${downloads}/${tag}/install-homebrew.sh`);
+  assert.equal(command, shellCommand(url));
+  // Mirror GitHub's tagged assets locally, preserving the entire requested path.
+  const script = await readFile("../../scripts/install-homebrew.sh");
+  const assetPath = (version) => new URL(`${downloads}/${version}/install-homebrew.sh`).pathname;
+  const assets = new Map([[assetPath(tag), script]]);
+  const mirror = createServer((req, res) => {
+    if (req.url === "/redirect") {
+      res.writeHead(302, { Location: "/complete" }).end();
+      return;
+    }
+    // A complete, executable line arrives before the transfer breaks.
+    if (req.url === "/partial") {
+      res.writeHead(200, { "Content-Length": 100, Connection: "close" });
+      res.end("echo partial-script-ran\n");
+      return;
+    }
+    const bytes = assets.get(req.url);
+    res.writeHead(bytes ? 200 : 404).end(bytes);
+  });
+  mirror.listen(0, "127.0.0.1");
+  await once(mirror, "listening");
+  const base = `http://127.0.0.1:${mirror.address().port}`;
+  const download = async (path) => {
+    const response = await fetch(base + path);
+    assert.equal(response.status, 200);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  try {
+    // Run the copied command only against harmless loopback fixtures.
+    const run = (path) => promisify(execFile)("sh", ["-c", command.replace(url.href, base + path)], {
+      env: { PATH: "/usr/bin:/bin" },
+      timeout: 10_000,
+    });
+    await assert.rejects(run("/missing"), { code: 22, stdout: "" });
+    await assert.rejects(run("/partial"), { code: 18, stdout: "" });
+    assets.set("/complete", 'echo "$1"\n');
+    // The loopback URL substitutes for GitHub only on the initial request.
+    // curl must refuse a redirect to HTTP before executing the target.
+    await assert.rejects(run("/redirect"), { code: 1, stdout: "" });
+    assert.equal((await run("/complete")).stdout, `${tag}\n`);
+
+    const before = await download(url.pathname);
+    assert.deepEqual(before, script);
+    // The web bundle is now offline. Publish a changed installer at a new tag.
+    const next = assetPath("v99.0.0");
+    assets.set(next, "# newer installer");
+    assert.notDeepEqual(await download(next), before);
+    assert.deepEqual(await download(url.pathname), before);
+  } finally {
+    mirror.close();
+  }
+}
+
+const copied = await withStandalone(async (port) => {
+  const { origin, bundleId } = await axumFixture(port);
+  const browser = await chromium.launch();
+  try {
+    await checkRoutes(browser, origin, bundleId);
+    await checkCommands(browser, origin);
+    return await checkClient(browser, origin);
+  } finally {
+    await browser.close();
+  }
+});
+await checkCopiedCommandAfterUpgrade(copied);
