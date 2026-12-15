@@ -6,6 +6,14 @@
     "apps/web",
     "packages/ui"
   ],
+  "scripts": {
+    "lint:design": "node scripts/design-lint.mjs",
+    "test:design": "node --test scripts/design-lint.test.mjs"
+  },
+  "devDependencies": {
+    "postcss": "^8.5.35",
+    "typescript": "^5.9.3"
+  },
   "overrides": {
     "@hackclub/components": "2.0.0",
     "@hackclub/tokens": "2.0.0"
