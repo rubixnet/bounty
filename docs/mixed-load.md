@@ -32,8 +32,9 @@ Clients use the Axum origin for API requests, HTML, assets, SSE and signed uploa
 | [49800423406][load-16] | `b36683a1ff16b1276c83c5e80430bde6e89b3212` | AMD EPYC 7763, 16 connections | 100, 200 and 400 passed. 765 failed the ingest p95 limit. |
 | [49804176530][load-32] | `b36683a1ff16b1276c83c5e80430bde6e89b3212` | AMD EPYC 9V45, 32 connections | All four stages passed. |
 | [49825564833][load-release] attempt 1 | `9d6a508d8fd3314fe2b4798b93b5a8488d81e13c` | Intel Xeon Platinum 8573C, 32 connections | 100, 200 and 400 passed. At 765, ingest p95 was 381.798 ms, pool acquisition p95 was 104.221 ms and Axum peak RSS was 159.234 MiB. Zero ingest errors and all mixed sub-checks passed. |
+| [49825564833][load-release-2] attempt 2 | `9d6a508d8fd3314fe2b4798b93b5a8488d81e13c` | AMD EPYC 9V74, 32 connections | Ingest p95 was 114.083, 86.758, 204.084 and 261.515 ms on the four stages. Zero ingest errors and all mixed sub-checks passed. |
 
-At `b36683a`, both ladders recorded 15,940 paced requests (including backlog) and 3,060 synchronized burst requests per stage, with zero ingest errors and passing mixed sub-checks. The 32-connection runner exposed four logical CPUs and 16.76 GB RAM. At 765 offered req/s, pool acquisition p95 fell from 325.416 to 1.182 ms and aggregate paced ingest p95 fell from 866.717 to 21.647 ms. Both the CPU model and pool limit changed between those runs. The 32-connection release rerun on an Intel runner also missed the peak gate. Measure the peak workload on the priced deployment before approving capacity.
+At `b36683a`, both ladders recorded 15,940 paced requests (including backlog) and 3,060 synchronized burst requests per stage, with zero ingest errors and passing mixed sub-checks. The 32-connection runner exposed four logical CPUs and 16.76 GB RAM. At 765 offered req/s, pool acquisition p95 fell from 325.416 to 1.182 ms and aggregate paced ingest p95 fell from 866.717 to 21.647 ms. Both the CPU model and pool limit changed between those runs. The two release-revision attempts missed the peak gate on different runners. At 100 req/s on the second attempt, Postgres transaction p95 was 111.161 ms and pool acquisition p95 was 0.149 ms. Measure both workloads on the priced deployment before approving capacity.
 
 | Offered ingest req/s | 16 connections, paced / all req/s | 16 connections, ingest / pool p95 (ms) | 16 connections, Axum peak RSS (MiB) and result | 32 connections, paced / all req/s | 32 connections, ingest / pool p95 (ms) | 32 connections, Axum peak RSS (MiB) and result |
 |---:|---:|---:|---|---:|---:|---|
@@ -119,3 +120,4 @@ Pass `--proxy-pid` when a separate edge proxy terminates the public connection o
 [load-16]: https://github.com/rubixnet/bounty/actions/runs/49800423406
 [load-32]: https://github.com/rubixnet/bounty/actions/runs/49804176530
 [load-release]: https://github.com/rubixnet/bounty/actions/runs/49825564833
+[load-release-2]: https://github.com/rubixnet/bounty/actions/runs/49825564833/attempts/2

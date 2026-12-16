@@ -1,10 +1,23 @@
 # Step 6 bounty evidence ledger
 
-Evidence collected on 2026-12-16. Verified distribution receipts below apply to **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The passing mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The reviewed Ticket 30 revision is **`6a86499878c3af56524078af78d24346c3979594`**. Final release verification, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
+The release candidate is **`9d6a508d8fd3314fe2b4798b93b5a8488d81e13c`**. The passing mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The Ticket 30 UI landed at **`6a86499878c3af56524078af78d24346c3979594`**. Hosted release evidence, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
 
 ## Release candidate
 
-Attempt 1 of run 49815969297 is blocked on GitHub macOS runner capacity per the release handoff. Run 49807024202 was the earlier dispatch for `90f8ba9`. The completed receipts in this section come from `c80e086`. [Current release attempt][release-current] · [Earlier candidate run for `90f8ba9`][release-90f8]
+Candidate `9d6a508` passed three-OS CI, including Idle Budget and the production standalone Chromium checks through Axum. The same candidate passed all four native package builds, archive assembly and rendered source and installer link checks. The assembled `SHA256SUMS` file has SHA-256 `583f58b6cb1f7872c9c2946098261f12834f3d2264d7f5f7c5dc5f26b9505fad`. The corresponding source archive for `9d6a508` has SHA-256 `2346458cd7e6f3468e42c592d07549c92b2b81970641f0eab4301dd2debf0fb7`. [Three-OS CI](https://github.com/rubixnet/bounty/actions/runs/49815970444/attempts/2) · [Release and assembled archives][release-current]
+
+| Native installer for `9d6a508` | Verification environment | Time to authenticated health |
+|---|---|---:|
+| Linux shell | Hosted CI | 0.559 s |
+| Windows PowerShell | Hosted CI | 1.829 s |
+| Intel macOS shell | Hosted CI | 1.437 s |
+| Intel macOS Homebrew | Hosted CI | 5.187 s |
+| Apple Silicon shell | Local native Mac, exact assembled CI archive | 1.314 s |
+| Apple Silicon Homebrew | Local native Mac, exact assembled CI archive | 2.217 s |
+
+Both local Apple Silicon lifecycles passed, including the prior-version upgrade fixture. GitHub canceled its Apple Silicon installer jobs for hosted runner capacity, and the targeted retry was queued when these local receipts were recorded. The aggregate hosted gate and publication remain open. Commit `831982f` records the cash-cap calculation and hosting plan. [Targeted Apple Silicon retry](https://github.com/rubixnet/bounty/actions/runs/49815969297/attempts/4) · [Earlier candidate run for `90f8ba9`][release-90f8]
+
+### Historical complete release run
 
 [Release run 49761784908, attempt 3][release] succeeded. Its [CI evidence matrix][ci] confirmed Rust, OpenCode plugin, design lint and Idle Budget on Linux, macOS and Windows. The [Linux Postgres 17 job][web] ran the server suites with S3 and built the standalone Next.js app with `npm run build -w apps/web`. It ran typecheck and packaged Chromium coverage through Axum on the same origin, including the landing and comparison pages, reviewer route, local OIDC, Project linking and merge, visibility and SVG embeds, and authenticated SSE with reconnect. The browser OIDC test uses the repository’s local issuer. [CI workflow at the candidate revision](https://github.com/rubixnet/bounty/blob/c80e0868890760faf0fef8c5e1807e2ee11b199c/.github/workflows/ci.yml)
 
@@ -70,7 +83,7 @@ tree based on `81aa13633da93c409c9fa2094235be38d79cc939`.
 | Final evidence | Status |
 |---|---|
 | Full release SHA | Final release approval is pending. [Current release attempt][release-current] |
-| Matching candidate rebuild | Packaged Chromium and production build jobs, three-OS CI and Idle Budget, archive and source digests, native installer and aggregate receipts still require verification for the final release. [Current release attempt][release-current] · [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
+| Matching candidate rebuild | Production build, packaged Chromium, three-OS CI, Idle Budget, assembly, source links and the six native lifecycle checks passed. Apple Silicon lifecycle was verified locally on the exact CI bytes. Its hosted result and the aggregate release receipt remain open. [Current release attempt][release-current] · [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
 | Fresh, unfamiliar reviewer | Pending the timed two-URL walkthrough. Record the SHA, order, elapsed seconds, answer, evidence cited and result. [Facilitator setup and result table](walkthrough-step-5.md) |
 | Full load and all-in monthly cost | The full mixed ladder passed in CI. The single AX42-1 clears the modeled cash ceilings for both workloads. Direct capacity, deployment and bounded production billing evidence are pending. [Mixed load and cost](#mixed-load-and-all-in-cost) |
 | Maintainer sign-off | Pending review of the walkthrough, matching release evidence and remaining bounty criteria |
@@ -137,7 +150,7 @@ The prior Step 5 record defers (a) the Verdict delete guard with account erasure
 
 The 1,000 weighted Projects figure is a post-launch adoption objective. [Step 6 objective](steps.md#step-6-strictly-last-nextjs-frontend-uiux--post-v1-expansion)
 
-[release-current]: https://github.com/rubixnet/bounty/actions/runs/49815969297/attempts/1
+[release-current]: https://github.com/rubixnet/bounty/actions/runs/49815969297
 [release-90f8]: https://github.com/rubixnet/bounty/actions/runs/49807024202
 [release]: https://github.com/rubixnet/bounty/actions/runs/49761784908/attempts/3
 [ci]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355662549

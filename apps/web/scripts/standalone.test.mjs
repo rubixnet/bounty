@@ -8,10 +8,12 @@ import { withStandalone } from "./standalone.mjs";
 test("standalone teardown reaps Next.js with an unfinished HTTP request", { timeout: 20_000 }, async () => {
   let socket;
   let closed;
+  let port;
   let releaseSocket;
   let neededRelease = false;
   try {
-    await withStandalone(async (port) => {
+    const result = await withStandalone(async (boundPort) => {
+      port = boundPort;
       const response = await fetch(`http://127.0.0.1:${port}/robots.txt`, {
         signal: AbortSignal.timeout(5_000),
       });
@@ -29,11 +31,20 @@ test("standalone teardown reaps Next.js with an unfinished HTTP request", { time
         neededRelease = true;
         socket.destroy();
       }, 8_000);
-    }).catch((error) => {
-      assert.match(error.message, /^Stopping standalone Next\.js .* timed out/);
+      return "fixture completed";
     });
+    assert.equal(result, "fixture completed");
     await closed;
     assert.equal(neededRelease, false, "Next.js teardown waited for the client to release its socket");
+
+    const probe = connect(port, "127.0.0.1");
+    try {
+      await assert.rejects(once(probe, "connect", { signal: AbortSignal.timeout(5_000) }), {
+        code: "ECONNREFUSED",
+      });
+    } finally {
+      probe.destroy();
+    }
   } finally {
     clearTimeout(releaseSocket);
     socket?.destroy();

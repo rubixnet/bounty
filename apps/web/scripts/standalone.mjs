@@ -5,12 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
+class DeadlineExceededError extends Error {}
+
 export async function within(ms, operation, run) {
   let timer;
   try {
     return await Promise.race([
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${operation} timed out after ${ms} ms`)), ms);
+        timer = setTimeout(() => {
+          reject(new DeadlineExceededError(`${operation} timed out after ${ms} ms`));
+        }, ms);
       }),
       Promise.resolve().then(run),
     ]);
@@ -78,10 +82,10 @@ export async function withStandalone(run, axumPort) {
           try {
             await within(5_000, `Stopping standalone Next.js (pid ${server.pid})`, () => exited);
           } catch (error) {
+            if (!(error instanceof DeadlineExceededError)) throw error;
             console.error(`[standalone] ${error.message}. Sending SIGKILL.`);
             forceStop();
             await within(5_000, `Reaping standalone Next.js (pid ${server.pid})`, () => exited);
-            throw error;
           }
         }
       } finally {
