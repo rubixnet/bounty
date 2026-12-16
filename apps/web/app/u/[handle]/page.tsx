@@ -1,48 +1,18 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { BuildStory } from "../../build-story";
-import { WorkProgress, type Progress } from "../../progress";
+import { WorkProgress } from "../../progress";
+import { readProfile, seconds } from "./profile";
 
 export const metadata: Metadata = { title: "Traction — Public profile" };
 export const dynamic = "force-dynamic";
 
-type PublicTotals = {
-  human_active_sec: number;
-  struggle_credit_sec: number;
-  agent_compute_sec: number;
-};
-
-type PublicProfile = {
-  handle: string;
-  projects: ({
-    project_name: string;
-    verification_loop_minute_start_ms?: number;
-  } & PublicTotals)[];
-  totals: PublicTotals;
-  progress: Progress;
-};
-
-async function readProfile(handle: string): Promise<PublicProfile> {
-  if (!/^builder-[0-9a-f]{32}$/.test(handle)) notFound();
-  const port = Number(process.env.TRACTION_AXUM_PORT ?? "8080");
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new Error("Invalid Axum loopback port");
-  }
-  const response = await fetch(`http://127.0.0.1:${port}/api/public/profiles/${handle}`, {
-    cache: "no-store",
-    credentials: "omit",
-    redirect: "error",
-    signal: AbortSignal.timeout(4000),
-  });
-  if (response.status === 404) notFound();
-  if (!response.ok) throw new Error("Public profile unavailable");
-  return response.json();
-}
-
-const seconds = new Intl.NumberFormat("en", { style: "unit", unit: "second" });
-
 export default async function Profile({ params }: { params: Promise<{ handle: string }> }) {
   const profile = await readProfile((await params).handle);
+  if (!profile) notFound();
+  const cardUrl = `${profile.profile_url}/card.svg`;
+  const badgeUrl = `${profile.profile_url}/badge.svg`;
+  const readme = `[![Traction Logged Human Active Time](${badgeUrl})](${profile.profile_url})`;
   return (
     <main className="mx-auto max-w-4xl px-4 py-8 sm:px-8">
       <a className="font-bold text-action" href="/">Traction</a>
@@ -69,6 +39,18 @@ export default async function Profile({ params }: { params: Promise<{ handle: st
           ))}
         </ul>
       )}
+      <section className="mt-6 space-y-3 rounded-lg border border-ink p-4">
+        <h2 className="m-0 text-lg font-bold">Share profile</h2>
+        <label className="block font-bold">
+          Profile card URL
+          <input className="mt-1 block w-full rounded-lg border border-ink p-2 font-normal" readOnly value={cardUrl} />
+        </label>
+        <a className="inline-block font-bold text-action" href={cardUrl}>Open profile card</a>
+        <label className="block font-bold">
+          GitHub README badge Markdown
+          <textarea className="mt-1 block w-full rounded-lg border border-ink p-2 font-mono text-sm" readOnly rows={3} value={readme} />
+        </label>
+      </section>
     </main>
   );
 }

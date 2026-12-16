@@ -143,6 +143,13 @@ pub(crate) enum AccountLookup<'a> {
     UserId(&'a str),
 }
 
+#[derive(Serialize)]
+pub(crate) struct ProfileResponse {
+    profile_url: String,
+    #[serde(flatten)]
+    profile: PublicProfile,
+}
+
 pub(crate) async fn public_profile(
     pool: &PgPool,
     account: AccountLookup<'_>,
@@ -212,11 +219,21 @@ pub(crate) async fn public_profile(
 pub(crate) async fn by_handle(
     State(state): State<Arc<AppState>>,
     Path(handle): Path<String>,
-) -> Result<Json<PublicProfile>, ApiError> {
-    public_profile(&state.pool, AccountLookup::Handle(&handle))
+) -> Result<Json<ProfileResponse>, ApiError> {
+    let profile = public_profile(&state.pool, AccountLookup::Handle(&handle))
         .await?
-        .map(Json)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))?;
+    let origin = url::Url::parse(&state.config.server.public_url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?
+        .origin()
+        .ascii_serialization();
+    let profile_url = format!("{origin}/u/{}", profile.handle);
+    Ok(Json(ProfileResponse {
+        profile_url,
+        profile,
+    }))
 }
 
 #[cfg(test)]

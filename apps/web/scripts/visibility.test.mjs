@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline/promises";
 import { chromium } from "playwright";
+import { readEmbeds } from "./embeds.mjs";
 import { withStandalone } from "./standalone.mjs";
 
 const settingsPath = "/api/owner/visibility";
@@ -64,7 +65,7 @@ async function readPublic(page, origin, userId, handle, projects, total, forbidd
   noStore(api);
   expectPublicText(await api.text());
   assert.deepEqual(await api.json(), missing ? { error: "not_found" } : {
-    handle, projects, totals: total,
+    handle, profile_url: origin + profilePath, projects, totals: total,
     progress: {
       as_of_day_ms: projects.length ? Date.UTC(2026, 10, 30) : null,
       deep_flow_streak_days: 0,
@@ -156,20 +157,39 @@ async function exercise({ origin, owners, project: main, duplicate, forbidden },
     await profileA(initial, totals(120, 60, 120));
     await profileA(initial, totals(120, 60, 120), other);
     await profileA(initial, totals(120, 60, 120), owner);
+    const profileUrl = `${origin}/u/${first.handle}`;
+    const cardUrl = `${profileUrl}/card.svg`;
+    assert.equal(await owner.getByLabel("Profile card URL").inputValue(), cardUrl);
+    assert.equal(await owner.getByRole("link", { name: "Open profile card" }).getAttribute("href"), cardUrl);
+    const markdown = await owner.getByLabel("GitHub README badge Markdown").inputValue();
+    const links = markdown.match(/^\[!\[[^\]]+\]\(([^)]+)\)\]\(([^)]+)\)$/);
+    assert.deepEqual(links?.slice(1), [`${profileUrl}/badge.svg`, profileUrl]);
+    await reader.setContent(`<a href="${links[2]}"><img src="${links[1]}" alt="Traction badge"></a>`);
+    await reader.locator("img").evaluate((img) => img.decode());
+    await reader.getByRole("link", { name: "Traction badge" }).click();
+    await reader.waitForURL(profileUrl);
+    await reader.goto(cardUrl);
+    await reader.getByText("View public profile", { exact: true }).click();
+    await reader.waitForURL(profileUrl);
     await owner.goto(`${origin}/visibility`);
     await profileB([project(hello, 70, 35, 40)], totals(70, 35, 40));
 
     // Browser routing headers cannot choose the Axum origin used by SSR.
-    const spoofed = await reader.request.get(`${origin}/u/${first.handle}`, {
-      headers: {
-        Host: "untrusted.invalid",
-        Forwarded: "host=untrusted.invalid;proto=https",
-        "X-Forwarded-Host": "untrusted.invalid",
-        "X-Forwarded-Port": "1",
-      },
-    });
+    const spoof = {
+      Host: "untrusted.invalid",
+      Forwarded: "host=untrusted.invalid;proto=https",
+      "X-Forwarded-Host": "untrusted.invalid",
+      "X-Forwarded-Port": "1",
+    };
+    const spoofed = await reader.request.get(profileUrl, { headers: spoof });
     assert.equal(spoofed.status(), 200);
     assert.ok((await spoofed.text()).includes(hello));
+    assert.ok(!(await spoofed.text()).includes("untrusted.invalid"));
+    const embedPrivate = [...privateValues, second.handle, "untrusted.invalid", "anomaly", "verification_loop"];
+    const conditional = { "If-None-Match": "*", "If-Modified-Since": "Thu, 01 Jan 2099 00:00:00 GMT" };
+    await readEmbeds(reader, profileUrl, {
+      total: 120, projects: [hello, lighthouse], forbidden: embedPrivate, headers: spoof,
+    });
 
     const afterHide = [project(hello, 60, 30, 40), project(lighthouse, 60, 30, 40)];
     await toggle(owner, "Share Secondary local folder");
@@ -182,6 +202,9 @@ async function exercise({ origin, owners, project: main, duplicate, forbidden },
     assert.equal(merge.status(), 201);
     const stable = [project(lighthouse, 70, 35, 40)];
     await profileA(stable, totals(70, 35, 40));
+    await readEmbeds(reader, profileUrl, {
+      total: 70, projects: [lighthouse], forbidden: [...embedPrivate, hello], headers: conditional,
+    });
     await owner.reload();
     await toggle(owner, "Share Secondary local folder");
     const merged = [project(hello, 80, 40, 80), project(lighthouse, 40, 20, 40)];
@@ -189,6 +212,11 @@ async function exercise({ origin, owners, project: main, duplicate, forbidden },
 
     await toggle(owner, "Publish my profile");
     await profileA([], null);
+    for (const page of [reader, owner]) {
+      await readEmbeds(page, profileUrl, {
+        total: null, forbidden: [...embedPrivate, first.handle, hello, lighthouse], headers: conditional,
+      });
+    }
     assert.equal(await owner.getByRole("link", { name: "View public profile" }).count(), 0);
     const ownerHistory = await owner.request.get(`${origin}/api/owner/projects`);
     noStore(ownerHistory);
@@ -204,6 +232,9 @@ async function exercise({ origin, owners, project: main, duplicate, forbidden },
     await synchronize("repo-private");
     await profileA(stable, totals(70, 35, 40));
     await profileB([], totals(0, 0, 0));
+    await readEmbeds(reader, profileUrl, {
+      total: 70, projects: [lighthouse], forbidden: [...embedPrivate, hello], headers: conditional,
+    });
     await owner.reload();
     assert.match(await owner.getByText("Owner-only until linked to a checked public repo").first().textContent(), /Owner-only/);
   } finally {

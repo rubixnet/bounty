@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline/promises";
 import { chromium } from "playwright";
+import { readEmbeds } from "./embeds.mjs";
 import { withStandalone } from "./standalone.mjs";
 
 const dashboardPath = "/api/owner/dashboard";
@@ -267,16 +268,24 @@ async function exercise({ origin, owner, day }, synchronize) {
 
     const visibility = await recovering.request.get(`${origin}/api/owner/visibility`);
     const { handle } = await visibility.json();
+    const profileUrl = `${origin}/u/${handle}`;
     const profileApi = `${origin}/api/public/profiles/${handle}`;
     const publicApi = await anonymous.request.get(profileApi);
     noStore(publicApi);
     const publicControl = {
       handle,
+      profile_url: profileUrl,
       projects: [{ project_name: "Dashboard-public", ...totals(140, 70, 80) }],
       totals: totals(140, 70, 80),
       progress: progress(day, 0),
     };
     assert.deepEqual(await publicApi.json(), publicControl);
+    const embedExpected = {
+      total: 140, projects: ["Dashboard-public"],
+      forbidden: [...credentials, "Hidden local draft", "Open playground", "Debugging-public",
+        "Retried after a change", "verification_loop", "timeline_marks", "verdict"],
+    };
+    const embedsBefore = await readEmbeds(anonymous, profileUrl, embedExpected);
     const { minute } = await synchronize("craft");
 
     const crafted = await noJs.goto(`${origin}/dashboard`);
@@ -315,6 +324,9 @@ async function exercise({ origin, owner, day }, synchronize) {
       change_counts_unavailable: true,
     });
     assert.deepEqual(await (await anonymous.request.get(profileApi)).json(), publicControl);
+    assert.deepEqual(await readEmbeds(anonymous, profileUrl, {
+      ...embedExpected, forbidden: [...embedExpected.forbidden, String(minute)],
+    }), embedsBefore);
     // The same authenticated browser sees only the public projection here.
     for (const headers of [{}, { RSC: "1" }]) {
       const response = await recovering.request.get(`${origin}/u/${handle}`, { headers });

@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/design-seam/index.tsx",
     "./controls": "./src/design-seam/controls.tsx",
+    "./profile-svg": "./src/design-seam/profile-svg.ts",
     "./theme.css": "./src/design-seam/theme.css"
   },
   "dependencies": {
