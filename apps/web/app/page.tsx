@@ -11,7 +11,7 @@ export default async function Landing() {
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-12 sm:px-8">
-      <header className="flex items-center justify-between py-6">
+      <header className="flex flex-wrap items-center justify-between gap-3 py-6">
         <div className="flex items-center gap-2 text-lg font-bold">
           <span className="rounded-lg bg-accent p-2 text-panel -rotate-6">
             <SymbolIcon name="logo" />
@@ -19,6 +19,7 @@ export default async function Landing() {
           Traction
         </div>
         <nav className="flex items-center gap-4 text-sm font-medium">
+          <a className="text-ink no-underline hover:underline" href="/comparison">Compare trackers</a>
           <a className="text-ink no-underline hover:underline" href="/sign-in">Sign in</a>
           <a
             className="flex items-center gap-2 text-ink no-underline hover:underline"

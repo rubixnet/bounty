@@ -112,6 +112,37 @@ async function checkCommands(browser, origin) {
   }
 }
 
+async function checkComparison(browser, origin) {
+  const page = await browser.newPage({
+    javaScriptEnabled: false,
+    viewport: { width: 360, height: 800 },
+  });
+  try {
+    await page.goto(origin);
+    const [response] = await Promise.all([
+      page.waitForResponse(`${origin}/comparison`),
+      page.getByRole("link", { name: "Compare trackers" }).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()["content-type"], /^text\/html/);
+    assert.match(await response.text(), /<h1[^>]*>Compare time trackers<\/h1>/);
+    await page.getByRole("heading", { name: "Compare time trackers" }).waitFor();
+    for (const tracker of ["Traction", "Hackatime", "Kairos", "Lapse", "Lookout", "Hack Hour"]) {
+      await page.getByRole("heading", { name: tracker, exact: true }).waitFor();
+      const measurements = page.getByRole("row").filter({
+        has: page.getByRole("rowheader", { name: tracker, exact: true }),
+      });
+      assert.equal(await measurements.getByRole("cell", { name: "Unavailable", exact: true }).count(), 3);
+    }
+    await page.getByRole("row", { name: /macos-latest.*phys_footprint.*resident_size/ }).waitFor();
+    await page.getByText(/About 60 seconds after extra context/).waitFor();
+    await page.getByRole("link", { name: "Step 5 walkthrough log" }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  } finally {
+    await page.close();
+  }
+}
+
 async function checkClient(browser, origin) {
   const page = await browser.newPage({ permissions: ["clipboard-read", "clipboard-write"] });
   const responses = [];
@@ -209,6 +240,7 @@ const copied = await withStandalone(async (port) => {
   try {
     await checkRoutes(browser, origin, bundleId);
     await checkCommands(browser, origin);
+    await checkComparison(browser, origin);
     return await checkClient(browser, origin);
   } finally {
     await browser.close();
