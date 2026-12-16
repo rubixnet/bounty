@@ -24,6 +24,73 @@ Clients use the Axum origin for API requests, HTML, assets, SSE and signed uploa
 - Resource samples share a 200 ms clock. Process RSS is summed within each tree and then across Axum and Next.js at each sample before taking the combined peak. Shared pages may be counted in multiple processes. Process CPU values are the user and system ticks observed since the preceding sample. Very short-lived processes can exit between samples. Raw host counters include Postgres, the proxy and S3. The host demand estimate subtracts the tracked generator CPU and RSS. Kernel and cache costs remain in the host totals. Resources cover paced work, bursts and the drain of outstanding web and submission work.
 - Postgres gives database bytes and per-relation table and index bytes, grouped by partitioned parent. Its settings accompany the server pool limit and process file limits. Frame counts and actual object counts and sizes are reported per archive or stage. Workload settings, runner details, build revision and the captured units travel with each stage.
 
+## Ticket 27 run history
+
+| CI run | Build revision | Runner CPU and Axum Postgres pool | Outcome |
+|---|---|---|---|
+| [49779082820][readiness-run] | `2746fc0e4aa8e09485fe269082e023edf16dbf31` | — | Stopped at S3 readiness before the ladder. |
+| [49800423406][load-16] | `b36683a1ff16b1276c83c5e80430bde6e89b3212` | AMD EPYC 7763, 16 connections | 100, 200 and 400 passed. 765 failed the ingest p95 limit. |
+| [49804176530][load-32] | `b36683a1ff16b1276c83c5e80430bde6e89b3212` | AMD EPYC 9V45, 32 connections | All four stages passed. |
+
+Both completed ladders recorded 15,940 paced requests (including backlog) and 3,060 synchronized burst requests per stage, with zero ingest errors and passing mixed sub-checks. The 32-connection runner exposed four logical CPUs and 16.76 GB RAM. At 765 offered req/s, pool acquisition p95 fell from 325.416 to 1.182 ms and aggregate paced ingest p95 fell from 866.717 to 21.647 ms. Both the CPU model and pool limit changed, so the runs cannot isolate the pool's contribution.
+
+| Offered ingest req/s | 16 connections, paced / all req/s | 16 connections, ingest / pool p95 (ms) | 16 connections, Axum peak RSS (MiB) and result | 32 connections, paced / all req/s | 32 connections, ingest / pool p95 (ms) | 32 connections, Axum peak RSS (MiB) and result |
+|---:|---:|---:|---|---:|---:|---|
+| 100 | 92.659 / 110.447 | 7.624 / 0.215 | 132.207, pass | 93.645 / 111.622 | 7.518 / 0.122 | 142.020, pass |
+| 200 | 181.436 / 216.266 | 8.506 / 0.262 | 137.500, pass | 184.840 / 220.323 | 6.369 / 0.140 | 135.164, pass |
+| 400 | 343.057 / 408.913 | 19.392 / 1.154 | 145.207, pass | 360.187 / 429.332 | 9.834 / 0.240 | 152.777, pass |
+| 765 | 524.258 / 624.900 | 866.717 / 325.416 | 161.449, fail | 647.815 / 772.176 | 21.647 / 1.182 | 149.969, pass |
+
+Rates divide the paced count or paced-plus-burst count by the full ingest interval. The 50 ms gate combines realtime and backlog samples across the paced rounds. At 765 offered req/s on the passing run, paced p99 was 193.339 ms, realtime p95 was 13.530 ms, backlog p95 was 247.952 ms and the separately reported burst p95 was 938.562 ms.
+
+### Raw report digests
+
+Both artifacts share the name `mixed-load-evidence-b36683a1ff16b1276c83c5e80430bde6e89b3212`. GitHub lists artifact ID `17003666139` for the 16-connection run with ZIP SHA-256 `c3a34daf745e43eebca98caca67e8005041f90dcbd51c2346d9c4dd4f1593a4a`, and `17005650284` for the 32-connection run with ZIP SHA-256 `5704fea78c9d893b5465a8687884fea695c36cfdf0684a8f0772be37f8e4ae35`. The table hashes the original extracted JSON files. [16-connection artifact listing][load-16] · [32-connection artifact listing][load-32]
+
+| Raw report | SHA-256, 16 connections | SHA-256, 32 connections |
+|---|---|---|
+| `mixed-load-15300ms.json` | `abd00f3e74581615b3617863ccef50d4c0795f4ab69f1c5399502a82ee39f5d7` | `7e571289c414ebd1e8298463975aa62f562ce3d75f9753796eab3f384e156e77` |
+| `mixed-load-7650ms.json` | `41a1b9a7c0c3d8f87c5363dcaa16c2281f16f6f6afd34c477a5aba99ee2db738` | `75e635d329c8ef4a11dd756a04377785f2820dd25ef75f1d4033d5d1fdd5312d` |
+| `mixed-load-3825ms.json` | `f8ce4a570a89b7893cb132e24e7163b2f5d5be85c11e6b9a6c9b98da1a076807` | `8b522e8edf1b10cba324c870d54e9794022d62f28cf01d73a262d55960a12888` |
+| `mixed-load-2000ms.json` | `be420795deadd707fae2cd2656f013585dde7a26f26e6d8961dc92e4f9ed755a` | `01a12f60c6bc8aa5b87813573239c91e65fe1c4e477174d4be0b052de145868c` |
+
+### Passing run resource measurements
+
+RSS entries are arithmetic mean / sampled peak in MiB. CPU entries are cumulative CPU seconds followed by mean / sampled peak in cores. Combined peaks come from the synchronized sums at each 200 ms sample.
+
+| Offered ingest req/s | Axum RSS | Next.js RSS | Axum + Next.js RSS | Axum CPU | Next.js CPU | Axum + Next.js CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 46.39 / 142.02 | 144.44 / 155.93 | 190.83 / 293.46 | 14.77, 0.08665 / 1.15121 | 5.29, 0.03104 / 0.50168 | 20.06, 0.11769 / 1.35412 |
+| 200 | 44.23 / 135.16 | 138.03 / 150.05 | 182.26 / 284.11 | 14.76, 0.17072 / 1.20066 | 3.14, 0.03632 / 0.54846 | 17.90, 0.20704 / 1.35370 |
+| 400 | 58.52 / 152.78 | 155.51 / 163.84 | 214.04 / 312.28 | 15.37, 0.34498 / 1.30638 | 5.66, 0.12704 / 0.54851 | 21.03, 0.47202 / 1.59183 |
+| 765 | 68.06 / 149.97 | 153.50 / 163.83 | 221.56 / 312.85 | 15.23, 0.61296 / 1.44589 | 3.67, 0.14771 / 0.59865 | 18.90, 0.76066 / 1.55346 |
+
+| Observed input | Normal, 200 offered req/s | Peak, 765 offered req/s |
+|---|---:|---:|
+| Whole host excluding generator, mean / peak CPU cores | 0.7205 / 3.7534 | 2.6816 / 3.9017 |
+| Whole host excluding generator, peak used RAM (GB) | 1.572 | 1.639 |
+| Largest sampled disk device rate (MB/s) | 263.29 | 107.33 |
+| Peak NIC / loopback (Mbit/s per direction) | 70.60 / 399.84 | 116.23 / 654.03 |
+| Axum pool / Postgres max connections | 32 / 100 | 32 / 100 |
+| Observed SSR visits, visits/s | 173, 2.005 | 197, 7.991 |
+| Asset requests / response body bytes | 1,385 / 103,599,285 | 1,577 / 117,970,909 |
+| Landing / dashboard / public profile / asset p95 (ms) | 51.199 / 101.111 / 62.841 / 42.897 | 70.985 / 298.685 / 235.677 / 43.943 |
+| SSE connected seconds, opens including reconnects / reconnects | 2,060.399, 48 / 24 | 2,294.655, 192 / 96 |
+| SSE refreshes / keepalives, stream / snapshot body bytes | 72 / 120, 2,160 / 45,432 | 288 / 96, 7,488 / 181,728 |
+| SSE update-to-refresh / update-to-totals / reconnect-to-totals p95 (ms) | 17.957 / 29.731 / 10.609 | 270.753 / 410.872 / 183.703 |
+| Stored Audit Bundle bytes, total / mean | 7,649,187 / 1,274,864.5 | 7,649,005 / 1,274,834.17 |
+| Postgres database bytes, `submission_frames` table / index bytes | 10,046,420,659, 81,920 / 114,688 | 10,046,674,611, 81,920 / 98,304 |
+
+Each passing stage verified six stored Audit Bundles, six PUTs and six GETs. The ranges below cover two samples per mix in each of the two pricing stages. Each bundle has 45 Frame Records. The equally weighted mix redacts 15.56% and expires 6.67% of Frame slots.
+
+| Frame mix | Available / redacted / expired | Compressed Audit Bundle bytes | Included WebP bytes per bundle | Omitted WebP bytes, redacted / expired |
+|---|---:|---:|---:|---:|
+| All available | 45 / 0 / 0 | 1,638,964–1,639,173 | 1,638,786 | 0 / 0 |
+| Owner redactions | 33 / 12 / 0 | 1,195,887–1,196,059 | 1,188,566 | 450,220 / 0 |
+| Owner redactions and expiry | 27 / 9 / 9 | 989,429–989,677 | 981,132 | 331,810 / 325,844 |
+
+The CI run used Axum as the entry point with loopback upstreams and no separate public edge. Direct measurements on the two priced tiers, including mixed disk I/O and the public edge, are still required for cost sign-off. [Capacity screening](step-6-cost.md#capacity-screening)
+
 ## Running on a deployed fixture
 
 Use a dedicated authorized fixture host with a fresh Postgres database, an isolated S3 bucket and the packaged standalone app. The driver has a fixture provisioning mode that creates a fresh database and writes a scope manifest with owner-only permissions on Unix. Provision one database per deployed stage and use its printed database name for the Axum config. Run within the two-hour lifetime of the fixture owner sessions. The file contains the seed for disposable test identities and belongs outside the repository and report artifacts.
@@ -46,3 +113,7 @@ load --database-url "$FIXTURE_PG_DATABASE_URL" --base-url "$FIXTURE_PUBLIC_ORIGI
 ```
 
 Pass `--proxy-pid` when a separate edge proxy terminates the public connection on the host. The driver checks the dataset against the database and verifies the scoped owner session at the origin before applying load. It follows the declared origin for signed uploads and refuses redirects. Reprovision after each stage to avoid replaying an existing fixture's Anchors.
+
+[readiness-run]: https://github.com/rubixnet/bounty/actions/runs/49779082820
+[load-16]: https://github.com/rubixnet/bounty/actions/runs/49800423406
+[load-32]: https://github.com/rubixnet/bounty/actions/runs/49804176530

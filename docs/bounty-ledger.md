@@ -1,12 +1,14 @@
 # Step 6 bounty evidence ledger
 
-Evidence collected on 2026-12-16. The verified distribution candidate is **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The measured mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The reviewed Ticket 30 revision is **`6a86499878c3af56524078af78d24346c3979594`**. Final release revision, matching release evidence and human sign-off are pending. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Cost projection](#mixed-load-and-all-in-cost)
+Evidence collected on 2026-12-16. Verified distribution receipts below apply to **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The passing mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The reviewed Ticket 30 revision is **`6a86499878c3af56524078af78d24346c3979594`**. Release candidate **`90f8ba9238ed2c0b3025311f387f535d20212efe`** has a dispatched workflow with no verified conclusion at this check. Priced-host proof, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate workflow][release-90f8] · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
 
 ## Release candidate
 
+Run 49807024202 was queued with no conclusion reported when checked on 2026-12-16. The completed receipts in this section come from the earlier candidate. [Candidate run for `90f8ba9`][release-90f8]
+
 [Release run 49761784908, attempt 3][release] succeeded. Its [CI evidence matrix][ci] confirmed Rust, OpenCode plugin, design lint and Idle Budget on Linux, macOS and Windows. The [Linux Postgres 17 job][web] ran the server suites with S3 and built the standalone Next.js app with `npm run build -w apps/web`. It ran typecheck and packaged Chromium coverage through Axum on the same origin, including the landing and comparison pages, reviewer route, local OIDC, Project linking and merge, visibility and SVG embeds, and authenticated SSE with reconnect. The browser OIDC test uses the repository’s local issuer. [CI workflow at the candidate revision](https://github.com/rubixnet/bounty/blob/c80e0868890760faf0fef8c5e1807e2ee11b199c/.github/workflows/ci.yml)
 
-The [assembled candidate artifact][package] contains `SHA256SUMS`, `release.json`, the installers, source and native archives. All four native targets passed authenticated CLI smoke. The [aggregate verification job][verify] required the candidate revision and digests to match the CI and installer receipts. The [combined receipt][receipt] contains `release-evidence.json` with SHA-256 `85b1849556a9c2d8e2429484cfe616e04f952c6b370ea7d2bb682b102b2729e0`. The SHA-256 of the `SHA256SUMS` file is `3fd188897256fd365207f9a9ce89103c5b5ad5cb8d7aec6580f19fae94dedb90`. [Assembly job][assemble]
+The [assembled candidate artifact][package] contains `SHA256SUMS`, `release.json`, the installers, source and native archives. All four native targets passed authenticated CLI smoke. The [aggregate verification job][verify] required the candidate revision and digests to match the CI and installer receipts. The [combined receipt][receipt] contains `release-evidence.json` with SHA-256 `85b1849556a9c2d8e2429484cfe616e04f952c6b370ea7d2bb682b102b2729e0`. Both artifacts are listed on the run and require GitHub sign-in to download. The SHA-256 of the `SHA256SUMS` file is `3fd188897256fd365207f9a9ce89103c5b5ad5cb8d7aec6580f19fae94dedb90`. [Assembly job][assemble]
 
 | Target | SHA-256 of `traction-v0.1.0-<target>` archive | SHA-256 of `traction-server-v0.1.0-<target>` archive |
 |---|---|---|
@@ -67,17 +69,17 @@ tree based on `81aa13633da93c409c9fa2094235be38d79cc939`.
 
 | Final evidence | Status |
 |---|---|
-| Full release SHA | Reviewed Ticket 30 commit `6a86499878c3af56524078af78d24346c3979594`. Final release SHA pending. |
-| Matching candidate rebuild | Pending reviewer dispatch. Record the run URL and full SHA, the packaged Chromium and production build jobs, three-OS CI and Idle Budget, archive and source digests, and native installer and aggregate receipts. [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
+| Full release SHA | Dispatched candidate `90f8ba9238ed2c0b3025311f387f535d20212efe`. Final release approval is pending. [Candidate run][release-90f8] |
+| Matching candidate rebuild | Run 49807024202 is dispatched. Verify the packaged Chromium and production build jobs, three-OS CI and Idle Budget, archive and source digests, and native installer and aggregate receipts when available. [Candidate run][release-90f8] · [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
 | Fresh, unfamiliar reviewer | Pending the timed two-URL walkthrough. Record the SHA, order, elapsed seconds, answer, evidence cited and result. [Facilitator setup and result table](walkthrough-step-5.md) |
-| Full load and all-in monthly cost | Raw reports and projection recorded. Passing peak ingest and priced-host receipts pending. [Mixed load and cost](#mixed-load-and-all-in-cost) |
+| Full load and all-in monthly cost | The full mixed ladder and both amortized price checks passed. Direct capacity and deployment receipts for both priced hosts are pending. [Mixed load and cost](#mixed-load-and-all-in-cost) |
 | Maintainer sign-off | Pending review of the walkthrough, matching release evidence and remaining bounty criteria |
 
 ## Bounty criteria
 
-The numbers follow [the bounty criteria](criteria.md). Evidence from the release run applies to `c80e086` only. The corresponding regression jobs are linked alongside historical evidence.
+The numbers follow [the bounty criteria](criteria.md). Verified release receipts apply to `c80e086`. The corresponding regression jobs are linked alongside historical evidence.
 
-The later [regression run at `b36683a`][later-ci] has passed Postgres 17 with packaged Chromium, load smoke, Linux Rust and the three-OS design-seam, OpenCode plugin and Idle Budget jobs. macOS and Windows Rust and the aggregate result were still pending when checked.
+The regression run at `b36683a` passed Postgres 17 with packaged Chromium, load smoke, Rust, design seam, OpenCode plugin and Idle Budget on their configured platforms, and the aggregate CI evidence job. [Regression run][later-ci]
 
 | # | Requirement and evidence | Open evidence |
 |---|---|---|
@@ -91,7 +93,7 @@ The later [regression run at `b36683a`][later-ci] has passed Postgres 17 with pa
 | 8 | **Windows, macOS, Linux and low-spec use.** Six native installer runs passed on four targets. All three headless Idle Budget jobs passed with the Tray Helper accounted for separately. [Native installation](#native-installation-and-lifecycle) · [Idle Budget](#idle-budget) | Older Windows hardware, combined desktop overhead and final revision results. |
 | 9 | **Trustworthy submitted hours.** Deterministic verification checks signed Chains and Anchors, frame hashes, submission eligibility and overlap. Candidate Postgres tests cover the bounded post-Anchor tail, resubmission after sync and append-only Verdicts with legitimate account erasure. Step 5 tested attack detection and reviewer surfacing. Heuristic Triage runs first, and Jev can only escalate. [Step 4 gate evidence](gate-ledger.md#step-4-exit-gate) · [Step 5 report](redteam-step-5.md) · [Historical run at `7195279`][history] · [Candidate Postgres regression][web] | Automated fixtures establish the tested checks. The fraction of accepted hours that represents real Productive Struggle in ordinary use remains unmeasured. |
 | 10 | **External audit.** The reviewer UI exposes a Flamegraph, readable Anomaly Pins and submitted Frame evidence. The two four-hour Projects drive the first-paint and packaged Chromium checks in Postgres. The 2026-12-13 assisted attempt is recorded with unconfirmed familiarity and no time from the first URL. [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Existing walkthrough record](walkthrough-step-5.md#result-table) | Qualifying walkthrough and maintainer sign-off pending. A fresh reviewer must correctly identify the scripted Project and cite an Anomaly Pin or Flamegraph reason under 120 seconds from opening the first review URL. |
-| 11 | **All-in hosting.** The historical Step 4 ingest-only run reached 28.15 ms p95 and 126.31 MiB Axum RSS at 765 req/s, with zero request errors. Step 6 projects $168.518/month normal and $450.4908333/month peak from mixed-load reports. The peak stage failed at 866.717 ms ingest p95. [Step 4 full-scale run at `2daf396`][old-load] · [Step 6 cost and load evidence](#mixed-load-and-all-in-cost) | Passing peak ingest and measured fit on the two priced tiers. |
+| 11 | **All-in hosting.** The historical Step 4 ingest-only run reached 28.15 ms p95 and 126.31 MiB Axum RSS at 765 req/s, with zero request errors. The passing Step 6 mixed run recorded 21.647 ms ingest p95 and 149.969 MiB Axum RSS at 765 offered req/s, with zero errors. The strict calculation gives $168.518/month normal and $450.490833333…/month peak with amortized setup. [Step 4 full-scale run at `2daf396`][old-load] · [Step 6 cost and load evidence](#mixed-load-and-all-in-cost) | Direct deployment and measured fit on the two priced tiers. |
 
 ### Declared platform limits
 
@@ -101,28 +103,31 @@ The later [regression run at `b36683a`][later-ci] has passed Postgres 17 with pa
 
 ## Mixed load and all-in cost
 
-The first Ticket 27 run at `2746fc0e4aa8e09485fe269082e023edf16dbf31` failed at S3 readiness. The 16-connection run at `b36683a1ff16b1276c83c5e80430bde6e89b3212` published four raw reports. The 100, 200 and 400 offered req/s stages passed at 7.624, 8.506 and 19.392 ms ingest p95. The 765 req/s stage failed at 866.717 ms, with Postgres pool acquisition at 325.416 ms p95. All stages had zero ingest errors and passed the mixed sub-checks. The 32-connection rerun was in progress when this update was prepared and had no reports available here. [First run](https://github.com/rubixnet/bounty/actions/runs/49779082820) · [16-connection run and raw artifact][mixed] · [32-connection rerun][mixed-32] · [Raw digests and measurement details](step-6-cost.md#measured-github-actions-run)
+The first Ticket 27 run at `2746fc0` failed at S3 readiness. The 16-connection AMD EPYC 7763 run passed 100, 200 and 400 offered req/s and failed at 765 with 866.717 ms ingest p95. The 32-connection AMD EPYC 9V45 run at the same build revision passed the full 100/200/400/765 ladder with zero errors. Peak pool acquisition p95 moved from 325.416 to 1.182 ms. The two runner CPU models prevent isolating the effect of pool size. [First run](https://github.com/rubixnet/bounty/actions/runs/49779082820) · [16-connection run][mixed] · [32-connection run][mixed-32] · [Raw hashes and rate comparison](mixed-load.md#ticket-27-run-history)
 
-| Evidence | Normal (200 offered ingest req/s) | Peak (765 offered ingest req/s, ingest failed) |
-|---|---|---|
-| Stage report, ingest p95, Axum peak RSS | `mixed-load-7650ms.json`, 8.506 ms, 137.50 MiB | `mixed-load-2000ms.json`, 866.717 ms, 161.45 MiB |
-| Observed SSR visits / asset requests, SSE refreshes / reconnects | 176 / 1,409, 72 / 24 | 244 / 1,952, 288 / 96 |
-| Verified Archives and S3 operations | Six objects, 7,649,973 bytes, six PUT and six GET | Six objects, 7,649,905 bytes, six PUT and six GET |
-| Synchronized Axum + Next.js mean / peak RSS and CPU cores | 187.38 / 284.47 MiB, 0.3529058 / 1.6030 cores | 260.87 / 318.61 MiB, 1.0320561 / 2.0564 cores |
-| CI host mean / peak cores and peak used memory excluding generator | 1.2283 / 3.8449 cores, 1.522 GB | 3.6369 / 3.9605 cores, 1.581 GB |
-| Projected monthly host requests and wire traffic including backups | 7.270M, 1.288 TB | 19.634M, 3.135 TB |
+| Evidence from the passing run | Normal (200 offered ingest req/s) | Peak (765 offered ingest req/s) |
+|---|---:|---:|
+| Paced / all ingest req/s over full interval, ingest p95 | 184.840 / 220.323, 6.369 ms | 647.815 / 772.176, 21.647 ms |
+| Axum / Next.js peak RSS (MiB), mean CPU cores | 135.16 / 150.05, 0.17072 / 0.03632 | 149.97 / 163.83, 0.61296 / 0.14771 |
+| Synchronized Axum + Next.js mean / peak RSS and CPU cores | 182.26 / 284.11 MiB, 0.20704 / 1.35370 cores | 221.56 / 312.85 MiB, 0.76066 / 1.55346 cores |
+| Whole CI host mean / peak CPU cores and peak used RAM excluding generator | 0.7205 / 3.7534 cores, 1.572 GB | 2.6816 / 3.9017 cores, 1.639 GB |
+| Observed SSR visits / asset requests, SSE refreshes / reconnects | 173 / 1,385, 72 / 24 | 197 / 1,577, 288 / 96 |
+| Verified Audit Bundles and S3 operations | 6 objects, 7,649,187 bytes, 6 PUT and 6 GET | 6 objects, 7,649,005 bytes, 6 PUT and 6 GET |
+| Projected monthly host requests and wire traffic including backups | 7.271M, 1.288 TB | 19.805M, 3.135 TB |
+| CPU, RAM, month-12 disk demand and uplink screened against advertised limits | 3.753 cores / 8, 1.572 / 64 GB, 199.647 / 512 GB, 466.35 / 1,000 Mbit/s | 3.902 cores / 16, 1.639 / 128 GB, 232.060 / 1,920 GB, 787.05 / 1,000 Mbit/s |
 | Step 4 historical price / headroom | $167.95 / $132.05 | $450.28 / $49.72 |
-| Step 6 amortized projection / ceiling / headroom | $168.518 / $300 / $131.482 | $450.4908333 / $500 / $49.5091667 |
-| Full setup in one cash month at month-12 usage / headroom | $220.6213333 / $79.3786667 | $587.6608333 / −$87.6608333 |
-| Single priced host capacity including disk I/O, connections and public edge | Pending AX42-1, FSN1 | Pending AX102-1, FSN1 |
+| Exact amortized total, ceiling and headroom | 84259/500 USD ($168.518), $300, $131.482 | 540589/1200 USD ($450.490833333…), $500, $49.509166666… |
+| Full setup in one cash month at month-12 usage, headroom | 82733/375 USD ($220.621333333…), $79.378666666… | 705193/1200 USD ($587.660833333…), −$87.660833333… |
+| Strict calculator price / capacity / combined verdict | true / false / false | true / false / false |
+| Direct priced-host proof with public edge and mixed disk I/O | Pending AX42-1, FSN1 | Pending AX102-1, FSN1 |
 
-Ticket 28 prices 15,488 MAU and 109,759 logged hours/month at both load levels. The peak total is a projection from the failed 765 req/s report. The documented projection command emits both calculations and exits **1**. The default gate command exits **2** on that evidence. Capacity sign-off requires passing measurements on both priced hosts, deployment evidence and measurement of the public edge. [Cost reconciliation and supported invocation](step-6-cost.md#reproduce-the-projection) · [Calculator](../scripts/monthly_cost.py) · [Step 4 price model](cost-model.md)
+Ticket 28 prices 15,488 MAU and 109,759 logged hours/month in both scenarios. The strict command reproduced the saved receipt and exits **1** with passing prices and missing priced-host evidence. Both tiers require passing measurements with the public edge, deployment records and matched report hashes before hosting sign-off. [Measured resources and Frame mixes](mixed-load.md#passing-run-resource-measurements) · [Measured cost inputs and strict receipt](step-6-cost.md#measured-github-actions-run) · [Capacity screen](step-6-cost.md#capacity-screening) · [Step 4 price model](cost-model.md)
 
 ## Step 6 exit gates
 
-- [ ] **CI, design seam, AGPLv3 and cross-platform builds.** Candidate checks passed. Attach the final SHA, production build and browser results, three-OS CI and Idle Budget, refreshed archive digests and all advertised install receipts. Record final corresponding source and publication evidence when available. [Release candidate](#release-candidate)
-- [ ] **Hosting at or below $300/month normal and $500/month peak.** Raw run, digests and cost projections are recorded. Passing peak ingest and both priced-tier deployment and capacity receipts remain pending. [Mixed load and cost](#mixed-load-and-all-in-cost)
-- [ ] **All 11 criteria, including the passing walkthrough and recorded human sign-off.** Resolve or record the evidence gaps above. Ticket 30 owns the timed walkthrough on the revised UI, the final revision evidence and the handoff to the human signer. [Bounty criteria](#bounty-criteria) · [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md)
+- [ ] **CI, design seam, AGPLv3 and cross-platform builds.** The earlier candidate checks passed. Verify the dispatched `90f8ba9` run and record matching production build and browser results, three-OS CI and Idle Budget, archive digests, advertised install receipts, corresponding source and publication evidence. [Release candidate](#release-candidate)
+- [ ] **Hosting at or below $300/month normal and $500/month peak.** The mixed ladder and amortized price checks passed. Both priced-tier deployment and measured capacity receipts remain pending. [Mixed load and cost](#mixed-load-and-all-in-cost)
+- [ ] **All 11 criteria, including the passing walkthrough and recorded human sign-off.** Ticket 30 owns the fresh timed walkthrough on the revised UI, final revision evidence and handoff for human approval. The walkthrough and human sign-off are pending. [Bounty criteria](#bounty-criteria) · [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md)
 
 ## Step 5 dispositions and post-launch objective
 
@@ -130,14 +135,15 @@ The prior Step 5 record defers (a) the Verdict delete guard with account erasure
 
 The 1,000 weighted Projects figure is a post-launch adoption objective. [Step 6 objective](steps.md#step-6-strictly-last-nextjs-frontend-uiux--post-v1-expansion)
 
+[release-90f8]: https://github.com/rubixnet/bounty/actions/runs/49807024202
 [release]: https://github.com/rubixnet/bounty/actions/runs/49761784908/attempts/3
 [ci]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355662549
 [later-ci]: https://github.com/rubixnet/bounty/actions/runs/49800424163
 [web]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355736532
 [assemble]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355662517
-[package]: https://github.com/rubixnet/bounty/actions/runs/49761784908/artifacts/16984653991
+[package]: https://api.github.com/repos/rubixnet/bounty/actions/artifacts/16984653991
 [verify]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153361309497
-[receipt]: https://github.com/rubixnet/bounty/actions/runs/49761784908/artifacts/16990141408
+[receipt]: https://api.github.com/repos/rubixnet/bounty/actions/artifacts/16990141408
 [links]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355664749
 [linux-package]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355659187
 [linux-install]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355664095
