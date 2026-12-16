@@ -95,6 +95,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let blob_cap = usize::try_from(state.config.blob.max_bytes).unwrap_or(usize::MAX);
     Router::new()
         .merge(owner::routes())
+        .merge(web.routes())
         .route("/v1/pairings", post(pairing::start))
         .route("/v1/pairings/poll", post(pairing::poll))
         .route("/auth/login", get(pairing::login_page))
@@ -166,6 +167,11 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .route("/v1/blobs/{*key}", put(submission::local_put))
                 .layer(DefaultBodyLimit::max(blob_cap)),
         )
-        .fallback(move |request| web.clone().serve(request))
+        .fallback(
+            move |axum::extract::State(state): axum::extract::State<Arc<AppState>>, request| {
+                let web = web.clone();
+                async move { web.serve(&state, request).await }
+            },
+        )
         .with_state(state)
 }

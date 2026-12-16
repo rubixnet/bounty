@@ -227,7 +227,7 @@ jobs:
           npm ci
           npm run build -w apps/web
           npm exec -- playwright install --with-deps chromium --only-shell
-      - name: Test browser sign-in, Project connections and visibility withdrawal
+      - name: Test browser sign-in, Project controls and the live dashboard
         run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture --test-threads=1
 
   # Step 1e Exit Gate 6 ("spike first"): the Idle Budget. A release-built

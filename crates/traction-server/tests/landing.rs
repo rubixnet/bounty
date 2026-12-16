@@ -78,11 +78,25 @@ async fn reserved_paths_cannot_reach_the_web_server_after_normalization() {
 #[tokio::test]
 async fn connection_options_override_the_request_header_allowlist() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = serve(upstream.local_addr().unwrap().port()).await;
-    let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
-        for name in ["connection", "keep-alive", "user-agent", "rsc", "next-url"] {
+    let addr = upstream.local_addr().unwrap();
+    let origin = serve(addr.port()).await;
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| async move {
+        for name in [
+            "connection",
+            "keep-alive",
+            "user-agent",
+            "rsc",
+            "next-url",
+            "cookie",
+            "authorization",
+            "forwarded",
+            "x-forwarded-host",
+            "x-csrf-token",
+            "x-traction-dashboard-render",
+        ] {
             assert!(!headers.contains_key(name), "{name}");
         }
+        assert_eq!(headers["host"], addr.to_string());
         assert_eq!(headers["accept-language"], "en");
         assert_eq!(headers["if-none-match"], "\"asset\"");
         "ok"
@@ -93,6 +107,13 @@ async fn connection_options_override_the_request_header_allowlist() {
         ("connection", "RSC,\tNext-URL".into()),
         ("keep-alive", "timeout=5".into()),
         ("user-agent", "Windows".into()),
+        ("host", "elsewhere.invalid".into()),
+        ("forwarded", "host=elsewhere.invalid".into()),
+        ("x-forwarded-host", "elsewhere.invalid".into()),
+        ("cookie", "fixture=browser".into()),
+        ("authorization", "Bearer fixture".into()),
+        ("x-csrf-token", "fixture".into()),
+        ("x-traction-dashboard-render", "fixture".into()),
         ("rsc", "1".into()),
         ("next-url", "/".into()),
         ("accept-language", "en".into()),
@@ -122,13 +143,14 @@ async fn proxy_strips_all_connection_options_and_hop_by_hop_headers() {
             ("trailer", "X-Final"),
             ("upgrade", "h2c"),
             ("set-cookie", "local=1"),
-            ("cache-control", "no-store"),
+            ("cache-control", "public, max-age=3600"),
+            ("etag", "\"next\""),
         ]);
         (headers, "ok")
     });
     tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
     tokio::task::spawn_blocking(move || {
-        let mut reply = ureq::get(origin).call().unwrap();
+        let mut reply = ureq::get(format!("{origin}/connections")).call().unwrap();
         for name in [
             "connection",
             "x-first",
@@ -142,6 +164,7 @@ async fn proxy_strips_all_connection_options_and_hop_by_hop_headers() {
             "trailer",
             "upgrade",
             "set-cookie",
+            "etag",
         ] {
             assert!(!reply.headers().contains_key(name), "{name}");
         }

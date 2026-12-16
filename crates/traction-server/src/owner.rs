@@ -2,6 +2,7 @@
 //! and protects writes. Next.js receives no session credentials.
 
 mod connections;
+pub(crate) mod dashboard;
 mod visibility;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use crate::token::{hash_secret, hex_encode, random_hex, secure_eq};
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(connections::routes())
+        .merge(dashboard::routes())
         .merge(visibility::routes())
         .route("/auth/sign-in", get(sign_in))
         .route("/auth/session", get(current_owner))
@@ -109,6 +111,7 @@ pub(crate) struct OwnerSession {
     pub display_name: String,
     token_hash: [u8; 32],
     csrf_token: String,
+    expires_at_ms: i64,
 }
 
 pub(crate) async fn session(
@@ -117,15 +120,15 @@ pub(crate) async fn session(
 ) -> Result<OwnerSession, ApiError> {
     let token = session_token(state, headers).ok_or_else(ApiError::unauthorized)?;
     let token_hash = hash_secret(token);
-    let account: Option<(String, String)> = sqlx::query_as(
-        "SELECT u.id, u.display_name FROM owner_sessions s JOIN users u ON u.id = s.user_id
+    let account: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT u.id, u.display_name, s.expires_at_ms FROM owner_sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = $1 AND s.expires_at_ms > $2",
     )
     .bind(token_hash.as_slice())
     .bind(now_ms(state))
     .fetch_optional(&state.pool)
     .await?;
-    let (user_id, display_name) = account.ok_or_else(ApiError::unauthorized)?;
+    let (user_id, display_name, expires_at_ms) = account.ok_or_else(ApiError::unauthorized)?;
     // The browser can receive this proof without receiving the HttpOnly token.
     let csrf_token = hex_encode(&hash_secret(&format!("traction-owner-csrf:{token}")));
     Ok(OwnerSession {
@@ -133,6 +136,7 @@ pub(crate) async fn session(
         display_name,
         token_hash,
         csrf_token,
+        expires_at_ms,
     })
 }
 

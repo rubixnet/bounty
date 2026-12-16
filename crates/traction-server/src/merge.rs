@@ -152,13 +152,7 @@ pub(crate) async fn project_totals_in(
 /// Merged Logged Hours totals of a user: what live totals report.
 pub async fn user_totals(state: &AppState, user_id: &str) -> Result<Totals, sqlx::Error> {
     let by_project = project_totals(&state.pool, user_id).await?;
-    Ok(by_project
-        .values()
-        .fold(Totals::default(), |sum, t| Totals {
-            human_active_sec: sum.human_active_sec + t.human_active_sec,
-            struggle_credit_sec: sum.struggle_credit_sec + t.struggle_credit_sec,
-            agent_compute_sec: sum.agent_compute_sec + t.agent_compute_sec,
-        }))
+    Ok(Totals::sum(by_project.values()))
 }
 
 #[cfg(test)]

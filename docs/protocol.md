@@ -469,6 +469,8 @@ The server assigns a monotonic per-device `server_received_at` and stores the An
 
 Stored buckets and rollups are typed columns that round-trip exactly to `WorkBucket` and `ActivityRollup` (no JSONB), so the later submission cross-check is struct equality. Live Logged Hours totals (`GET /v1/live`, Server-Sent Events, event `totals`; `resync` after a missed update) are sums of these synced, unverified buckets and are never proof.
 
+The owner dashboard uses Axum's same-origin HttpOnly session. `GET /api/owner/dashboard` returns the display name, merged totals in seconds and named Projects with their merged totals. `GET /api/owner/live` emits a `refresh` SSE event when it connects, when new buckets arrive or when the fanout subscriber misses an update. Each refresh reads the current dashboard snapshot for the account identified by the session. Axum also uses this snapshot for the initial HTML and React responses, passing Next.js a one-time reference to the render data. The owner dashboard API, stream and personalized page responses use `no-store`.
+
 ## 4. Signed Hash-Chain & Redaction Tombstones
 
 Step 3a (`traction-core::chain`, sealed by the daemon's single writer, verified by the same code in the `verify` command and, from Step 4, the server). Step 3b (S1) fills `frame_digest` with the window's Frame Records (see **Frames** below); the format is unchanged, so 3a chains and devices with Visual Proof Mode off still verify byte for byte.

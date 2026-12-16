@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:net";
 import { chromium } from "playwright";
 import { withOidcDemo } from "./oidc-demo.mjs";
 import { withStandalone } from "./standalone.mjs";
 
 const [, , demo] = process.argv;
+const socket = createServer();
+await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
+const axumPort = socket.address().port;
+await new Promise((resolve) => socket.close(resolve));
 
 async function signIn(page, origin) {
   await page.goto(`${origin}/sign-in`);
@@ -34,7 +39,7 @@ await withStandalone(async (webPort) => {
   const browser = await chromium.launch();
   try {
     for (const invalid of ["issuer", "signature"]) {
-      await withOidcDemo(demo, webPort, async (origin) => {
+      await withOidcDemo(demo, axumPort, webPort, async (origin) => {
         await withContext(browser, async (context, page) => {
           const callback = await signIn(page, origin);
           assert.equal(callback.status(), 400);
@@ -44,7 +49,7 @@ await withStandalone(async (webPort) => {
         });
       }, invalid);
     }
-    await withOidcDemo(demo, webPort, async (origin) => {
+    await withOidcDemo(demo, axumPort, webPort, async (origin) => {
       await withContext(browser, async (context, page) => {
         const callback = await signIn(page, origin);
         assert.equal(callback.status(), 302);
@@ -74,4 +79,4 @@ await withStandalone(async (webPort) => {
   } finally {
     await browser.close();
   }
-});
+}, axumPort);

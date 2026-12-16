@@ -32,11 +32,11 @@ cd apps/web/.next/standalone &&
 HOSTNAME=127.0.0.1 PORT=3000 TRACTION_AXUM_PORT=8080 node apps/web/server.js
 ```
 
-Deploy the entire `standalone` directory, including hidden directories. Run that last command under a process supervisor without database or provider credentials. Keep the port private. Set `[server] web_port` to the same port and `public_url` to the public HTTPS origin. Omitting `web_port` keeps an API-only deployment. Axum always owns `/auth`, `/v1`, `/api`, `/review` and their descendants. It forwards public GET and HEAD requests, including `/_next/`, to loopback.
+Deploy the entire `standalone` directory, including hidden directories. Run that last command under a process supervisor without database or provider credentials. Keep the port private. Set `[server] web_port` to the same port and `public_url` to the public HTTPS origin. Omitting `web_port` keeps an API-only deployment. Axum always owns `/auth`, `/v1`, `/api`, `/review` and their descendants. It proxies web GET and HEAD requests, including `/_next/`, to loopback.
 
-Set `TRACTION_AXUM_PORT` to Axum’s loopback port when it differs from 8080. Next.js uses that port for the anonymous profile fetch. Keep profile HTML, React responses and Axum profile and visibility APIs out of shared caches by honoring the `no-store` cache directive.
+Set `TRACTION_AXUM_PORT` to Axum’s loopback port when it differs from 8080. Next.js uses that port for public profile reads and to redeem one-time dashboard render references. Honor Axum’s `no-store` directive on profile and owner pages, React responses and the corresponding APIs. Keep SSE responses streaming through any public reverse proxy.
 
-Account sign-in starts at `/sign-in` and uses the registered Hack Club redirect URI `<public_url>/auth/callback`. Axum sets a 30-minute host-only session and returns the browser to `/dashboard`. The dashboard gets its account data directly from Axum on the same origin. Set `public_url` to the exact browser origin so the CSRF-protected sign-out accepts browser requests. Device Pairing and reviewer sign-in retain their own entry points.
+Account sign-in starts at `/sign-in` and uses the registered Hack Club redirect URI `<public_url>/auth/callback`. Axum sets a 30-minute host-only session and returns the browser to `/dashboard`. Axum authenticates the initial page and the browser’s subsequent dashboard reads and SSE connection. Set `public_url` to the exact browser origin for same-origin dashboard reads and CSRF-protected sign-out. Device Pairing and reviewer sign-in retain their own entry points.
 
 Deploy only after `build:release` succeeds. The four [install commands](releases.md) download directly from the GitHub release for the Cargo workspace tag. Keep earlier tagged assets unchanged so copied commands keep working after web upgrades. The build compares the published installers with the matching source files, checks the release revision, verifies the installers, metadata, four client archives and Homebrew cask against the published `SHA256SUMS`, and checks both macOS URLs and hashes in the cask. The release workflow runs the same check after publication.
 
@@ -60,7 +60,7 @@ cargo run -p traction-server --features local-oidc --bin traction-oidc-demo -- -
 
 Open `http://127.0.0.1:8080/sign-in` and choose **Login with Hack Club**. The demo starts a separate loopback issuer with the fixture account Ada Lovelace. It runs the authorization-code and PKCE exchange through the real Axum callback, then opens the dashboard. `--invalid-token issuer` or `--invalid-token signature` makes the demo issuer send a token that Axum rejects.
 
-For the automated checks set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges. Run the commands below from the repository root. The tests run sign-in, Project connections and visibility withdrawal through the packaged Next.js app and Axum, with the local issuer and GitHub boundary.
+For the automated checks set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges. Run the commands below from the repository root. The tests run sign-in, Project connections, visibility withdrawal and live dashboard recovery through the packaged Next.js app and Axum, with the local issuer and GitHub boundary.
 
 ```sh
 npm ci

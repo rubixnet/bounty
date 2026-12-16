@@ -4,13 +4,21 @@
 mod common;
 #[path = "browser_oidc/connections.rs"]
 mod connections;
+#[path = "browser_oidc/dashboard.rs"]
+mod dashboard;
 #[path = "browser_oidc/visibility.rs"]
 mod visibility;
 
-use std::process::Command;
+use std::{io::BufRead, process::Command};
 
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+
+fn read_line(output: &mut impl BufRead) -> String {
+    let mut line = String::new();
+    assert_ne!(output.read_line(&mut line).unwrap(), 0, "browser stopped");
+    line.trim().to_owned()
+}
 
 #[tokio::test]
 #[ignore = "requires packaged Next.js, PostgreSQL 17, and Chromium"]

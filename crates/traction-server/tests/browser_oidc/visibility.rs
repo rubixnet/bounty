@@ -1,5 +1,5 @@
 //! One Axum/Next/Postgres stack, two OIDC owners and a credential-free reader.
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +8,7 @@ use serde_json::json;
 use traction_server::config::{Config, Github, ServerConfig};
 
 use super::connections::{NOW, Owner, body, bundle, track};
+use super::read_line;
 use crate::common::{self, PROJECT, TestServer, github, idp};
 
 fn project(byte: char) -> String {
@@ -25,7 +26,7 @@ async fn link(server: &TestServer, token: &str, project: &str) {
     assert_eq!(reply.status, 201, "{}", reply.body);
 }
 
-async fn seed_link(
+pub(super) async fn seed_link(
     server: &TestServer,
     owner: &Owner,
     project: &str,
@@ -55,12 +56,6 @@ async fn seed_link(
             .await
             .unwrap();
     }
-}
-
-fn read_line(output: &mut impl BufRead) -> String {
-    let mut line = String::new();
-    assert_ne!(output.read_line(&mut line).unwrap(), 0, "browser stopped");
-    line.trim().to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

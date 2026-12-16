@@ -230,9 +230,11 @@ async fn check_owner_boundaries(
 #[ignore = "requires packaged Next.js, PostgreSQL 17, and Chromium"]
 async fn packaged_next_links_and_merges_projects_through_axum() {
     let database = common::database_url().expect("set TRACTION_TEST_DATABASE_URL");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut browser = Command::new("node")
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web"))
         .arg("scripts/connections.test.mjs")
+        .arg(listener.local_addr().unwrap().port().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -278,7 +280,7 @@ async fn packaged_next_links_and_merges_projects_through_axum() {
         },
         ..Config::default()
     };
-    let server = common::start(&database, config, Some(clock_fn)).await;
+    let server = common::start_on(listener, &database, config, Some(clock_fn), None).await;
     let owner = Owner::login(&server).await;
     let (token_a, device_a) = track(&server, 1, PROJECT, "Main folder").await;
     let (token_b, device_b) = track(&server, 2, SECOND, "Local draft").await;

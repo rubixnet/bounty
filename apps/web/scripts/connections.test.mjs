@@ -12,7 +12,7 @@ await withStandalone(async (webPort) => {
     return;
   }
   throw new Error("Axum test fixture did not start");
-});
+}, process.argv[2]);
 
 async function exerciseForms({ origin, repo, project, draft, forbidden }) {
   const browser = await chromium.launch();
@@ -26,7 +26,8 @@ async function exerciseForms({ origin, repo, project, draft, forbidden }) {
         callbacks.push(response);
       }
     });
-    await page.route(`${origin}/api/owner/**`, async (route) => {
+    await page.route((url) => url.origin === origin &&
+      url.pathname.startsWith("/api/owner/") && url.pathname !== "/api/owner/live", async (route) => {
       const response = await route.fetch();
       apiReplies.push(JSON.stringify(response.headers()) + await response.text());
       await route.fulfill({ response });

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 /// What a user's stream carries.
@@ -18,11 +19,21 @@ pub enum LiveEvent {
 }
 
 /// Logged Hours: synced, unverified. Never proof (see the glossary).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Totals {
     pub human_active_sec: u64,
     pub struggle_credit_sec: u64,
     pub agent_compute_sec: u64,
+}
+
+impl Totals {
+    pub(crate) fn sum<'a>(totals: impl IntoIterator<Item = &'a Self>) -> Self {
+        totals.into_iter().fold(Self::default(), |sum, t| Self {
+            human_active_sec: sum.human_active_sec + t.human_active_sec,
+            struggle_credit_sec: sum.struggle_credit_sec + t.struggle_credit_sec,
+            agent_compute_sec: sum.agent_compute_sec + t.agent_compute_sec,
+        })
+    }
 }
 
 pub trait LiveFanout: Send + Sync {

@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline/promises";
 
-export async function withOidcDemo(binary, webPort, run, invalidToken) {
-  const args = ["--port", "0", "--web-port", String(webPort)];
+export async function withOidcDemo(binary, axumPort, webPort, run, invalidToken) {
+  const args = ["--port", String(axumPort), "--web-port", String(webPort)];
   if (invalidToken) args.push("--invalid-token", invalidToken);
   assert.ok(process.env.TRACTION_DEMO_DATABASE_URL, "a disposable demo database is required");
   const server = spawn(binary, args, { stdio: ["ignore", "pipe", "inherit"] });
