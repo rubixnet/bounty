@@ -521,22 +521,25 @@ impl Read for Sse {
 }
 
 pub fn assert_rendered_pin(page: &str, rank: usize, kind: &str, reason: &str, severity: &str) {
-    let (_, list) = page.split_once("<ol id=\"pin-list\">").expect("pin list");
+    let item = rendered_pin(page, rank);
+    for expected in [
+        format!("class=\"pin pin-{severity}\""),
+        format!("<span class=\"rank\">Rank #{rank}</span>"),
+        format!("<code class=\"kind\">{kind}</code>"),
+        format!("<code class=\"reason\">{reason}</code>"),
+        "<summary>Technical details</summary>".into(),
+    ] {
+        assert!(item.contains(&expected), "missing {expected} in {item}");
+    }
+}
+
+pub fn rendered_pin(page: &str, rank: usize) -> &str {
+    let (_, list) = page.split_once("<ol id=\"pin-list\"").expect("pin list");
     let (list, _) = list.split_once("</ol>").expect("closed pin list");
-    let item = list
-        .split("<li ")
+    list.split("<li ")
         .nth(rank)
         .expect("pin at rank")
         .split_once("</li>")
         .expect("closed pin")
-        .0;
-    for expected in [
-        format!("class=\"pin pin-{severity}\""),
-        format!("<span class=\"rank\">#{rank}</span>"),
-        format!("<span class=\"kind\">{kind}</span>"),
-        format!("<code class=\"reason\">{reason}</code>"),
-        format!("<strong class=\"sev\">{severity}</strong>"),
-    ] {
-        assert!(item.contains(&expected), "missing {expected} in {item}");
-    }
+        .0
 }

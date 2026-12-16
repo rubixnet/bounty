@@ -1,6 +1,6 @@
 # Step 6 bounty evidence ledger
 
-Evidence collected on 2026-12-16 for [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md). The verified distribution candidate is **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The dated price model and calculator are at **`5b622cdd91e60f68df940ac57f67146becf3805c`**. Final release revision, final matching evidence and human sign-off are pending [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md).
+Evidence collected on 2026-12-16 for [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md). The verified distribution candidate is **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The dated price model and calculator are at **`5b622cdd91e60f68df940ac57f67146becf3805c`**. Final release revision, matching release evidence and human sign-off are pending. [Ticket 30 evidence](#ticket-30-reviewer-evidence)
 
 ## Release candidate
 
@@ -42,6 +42,37 @@ The daemon watched one Project with Presence enabled, Visual Proof Mode off and 
 | macOS `phys_footprint` / `resident_size` | 5,604,800 / 19,202,048 / 0.076% | 9,652,096 / 45,236,224 / 0.046% | Pass · [macOS job][mac-idle] |
 | Windows `WorkingSetSize` / `PrivateUsage` | 12,300,288 / 3,850,240 / 0.000% | 11,436,032 / 2,048,000 / 0.000% | Pass · [Windows job][windows-idle] |
 
+## Ticket 30 reviewer evidence
+
+The two curated four-hour Projects now drive both the first-paint regression
+and the same-origin packaged Chromium check. These cover the four-finding
+submission's cloud AI and file-change findings and the one-finding
+submission's build signature finding. The Chromium check signs in through
+the reviewer session, uses Tab, Enter and Space, and checks the Flamegraph
+range and shared cursor against the selected pin. [First-paint regression](../crates/traction-server/tests/review_proxy.rs) · [Packaged Chromium check](../apps/web/scripts/landing.test.mjs)
+
+The four-finding page includes “Activity synced later” after the three stored
+Anomaly Pins. It uses the existing informational Triage reason and the
+buffered minutes recorded at submission. Its duration counts those minutes,
+and its selection spans the first through the last buffered minute.
+
+Local checks passed on macOS arm64 with Postgres 17 for the Ticket 30 working
+tree based on `81aa13633da93c409c9fa2094235be38d79cc939`.
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p traction-server --lib flamegraph` (7 tests).
+- Postgres targets `review_proxy` (1 automated test), `postgres_submission` (48 exercised, 1 MinIO round trip skipped because no S3 endpoint was configured), `postgres_verdicts` (16), and `redteam_attack1` through `redteam_attack4` (14 combined).
+- `npm run lint:design` (0 violations), `npm run test:design` (14 tests), and `npm run typecheck -w apps/web`.
+- `../../node_modules/.bin/next build --webpack && node scripts/package.mjs` from `apps/web`, followed by the Postgres-backed `landing -- --include-ignored --nocapture` test target (6 tests, including Chromium through Axum).
+- The walkthrough launcher served both reviewer URLs with the expected finding counts in a local smoke check. The timed human result stays pending.
+
+| Final evidence | Status |
+|---|---|
+| Full release SHA | Pending supervising review and commit of Ticket 30 |
+| Matching candidate rebuild | Pending reviewer dispatch. Record the run URL and full SHA, the packaged Chromium and production build jobs, three-OS CI and Idle Budget, archive and source digests, and native installer and aggregate receipts. [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
+| Fresh, unfamiliar reviewer | Pending the timed two-URL walkthrough. Record the SHA, order, elapsed seconds, answer, evidence cited and result. [Facilitator setup and result table](walkthrough-step-5.md) |
+| Full load and all-in monthly cost | Pending raw reports, cost projections and priced host receipts. [Mixed load and cost](#mixed-load-and-all-in-cost) |
+| Maintainer sign-off | Pending review of the walkthrough, matching release evidence and remaining bounty criteria |
+
 ## Bounty criteria
 
 The numbers follow [the bounty criteria](criteria.md). Evidence from the release run applies to `c80e086` only. The corresponding regression jobs are linked alongside historical evidence.
@@ -59,7 +90,7 @@ The later [regression run at `b36683a`][later-ci] has passed Postgres 17 with pa
 | 7 | **Harness coverage and open Adapter.** Real-derived fixtures cover Claude Code, OpenCode 1.x and 2.x, and Codex CLI/Desktop. The local-model path accepts offline work. The packaged community Adapter demo submits the same normalized observation via `traction ingest` and authenticated HTTP and checks one stored row under the resolved Project. T3's local linked-worktree demo at `fcb6162` records one native Codex turn and a distinct same-repo control. [Three-Harness CI at `6246027`][harness] · [Candidate Rust and plugin matrix][ci] · [Native package demo][linux-package] · [Open Ingestion Spec](open-ingestion.md#cli-and-working-example) · [Local T3 receipt and limits](t3-attribution.md#ticket-25-evidence) | Final revision regression is pending. The documented T3 native live coverage is macOS arm64 with Codex. |
 | 8 | **Windows, macOS, Linux and low-spec use.** Six native installer runs passed on four targets. All three headless Idle Budget jobs passed with the Tray Helper accounted for separately. [Native installation](#native-installation-and-lifecycle) · [Idle Budget](#idle-budget) | Older Windows hardware, combined desktop overhead and final revision results. |
 | 9 | **Trustworthy submitted hours.** Deterministic verification checks signed Chains and Anchors, frame hashes, submission eligibility and overlap. Candidate Postgres tests cover the bounded post-Anchor tail, resubmission after sync and append-only Verdicts with legitimate account erasure. Step 5 tested attack detection and reviewer surfacing. Heuristic Triage runs first, and Jev can only escalate. [Step 4 gate evidence](gate-ledger.md#step-4-exit-gate) · [Step 5 report](redteam-step-5.md) · [Historical run at `7195279`][history] · [Candidate Postgres regression][web] | Automated fixtures establish the tested checks. The fraction of accepted hours that represents real Productive Struggle in ordinary use remains unmeasured. |
-| 10 | **External audit.** The reviewer UI exposes a Flamegraph, Anomaly Pins and submitted Frame evidence. The two four-hour Projects drive the first-paint proxy regression in Postgres. The 2026-12-13 assisted attempt is recorded with unconfirmed familiarity and no time from the first URL. [First-paint regression](../crates/traction-server/tests/review_proxy.rs) · [Candidate Postgres job][web] · [Existing walkthrough record](walkthrough-step-5.md#result-table) | Qualifying walkthrough and human sign-off pending [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md). A fresh reviewer must correctly identify the scripted Project and cite an Anomaly Pin or Flamegraph reason under 120 seconds from opening the first review URL. |
+| 10 | **External audit.** The reviewer UI exposes a Flamegraph, readable Anomaly Pins and submitted Frame evidence. The two four-hour Projects drive the first-paint and packaged Chromium checks in Postgres. The 2026-12-13 assisted attempt is recorded with unconfirmed familiarity and no time from the first URL. [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Existing walkthrough record](walkthrough-step-5.md#result-table) | Qualifying walkthrough and maintainer sign-off pending. A fresh reviewer must correctly identify the scripted Project and cite an Anomaly Pin or Flamegraph reason under 120 seconds from opening the first review URL. |
 | 11 | **All-in hosting.** The historical Step 4 ingest-only run reached 28.15 ms p95 and 126.31 MiB Axum RSS at 765 req/s, with zero request errors. Step 6 adds packaged web and SSE plus actual verified Frame-bearing objects to the cost inputs. [Step 4 full-scale run at `2daf396`][old-load] · [Step 6 cost and load evidence](#mixed-load-and-all-in-cost) | Mixed-load raw reports, both projected totals and headroom, and measured fit on the two priced tiers. |
 
 ### Declared platform limits

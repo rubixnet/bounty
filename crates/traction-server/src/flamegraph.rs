@@ -14,7 +14,9 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use traction_core::{AnomalyPin, rank_pins};
+use traction_core::{AnomalyPin, MINUTE_MS, PinKind, PinSeverity, rank_pins};
+
+use crate::decision::{TriageInput, reasons};
 
 /// Stored pins in the shared ranking order (severity, magnitude, start).
 /// A stored list that no longer parses yields no pins rather than an error.
@@ -22,6 +24,33 @@ pub fn ranked_pins(stored: &Value) -> Vec<AnomalyPin> {
     let mut pins: Vec<AnomalyPin> = serde_json::from_value(stored.clone()).unwrap_or_default();
     rank_pins(&mut pins);
     pins
+}
+
+/// Presents the existing informational Triage reason on the review page.
+/// Its range covers the buffered minutes recorded at submission time.
+pub(crate) fn offline_sync_finding(input: &TriageInput) -> Option<AnomalyPin> {
+    let mut buffered = input
+        .slots
+        .iter()
+        .flat_map(|slot| &slot.minute_evidence)
+        .filter(|minute| minute.offline_buffered);
+    let first = buffered.next()?.minute_start_ms;
+    let (start, last, minutes) = buffered.fold((first, first, 1u32), |(start, last, n), minute| {
+        (
+            start.min(minute.minute_start_ms),
+            last.max(minute.minute_start_ms),
+            n + 1,
+        )
+    });
+    Some(AnomalyPin {
+        kind: PinKind::EngineReason,
+        severity: PinSeverity::Info,
+        reason_code: reasons::OFFLINE_BUFFERED.into(),
+        start_ms: start,
+        end_ms: last.saturating_add(MINUTE_MS),
+        minutes,
+        magnitude: None,
+    })
 }
 
 fn int(v: &Value, key: &str) -> i64 {
@@ -204,31 +233,132 @@ fn name_of<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
-/// The ranked pin list as markup: expanded, one button per pin carrying its
-/// stretch in `data-start-ms` / `data-end-ms` for the page script.
+fn pin_copy(pin: &AnomalyPin) -> (&'static str, &'static str) {
+    match (pin.kind, pin.reason_code.as_str()) {
+        (PinKind::ChainFailure, _) => (
+            "Submission evidence could not be verified",
+            "An integrity check failed. Open Technical details to see which check to investigate.",
+        ),
+        (PinKind::RedactedShare, _) => (
+            "Many screenshots were removed by the submitter",
+            "The submitter chose to hide these screenshots. Use the remaining timeline evidence to review the work.",
+        ),
+        (PinKind::ImpossibleOfflineCloudSession, _) => (
+            "Cloud AI time marked offline",
+            "Traction recorded cloud AI activity during this period, which the server marked as offline. Check the activity around this time.",
+        ),
+        (PinKind::SyntheticHid, _) => (
+            "Simulated keyboard or mouse input detected",
+            "The device flagged simulated input in this period. Check the timeline for other evidence of human activity.",
+        ),
+        (PinKind::ZeroChangeStretch, _) => (
+            "Activity without file changes",
+            "Traction recorded activity during this stretch without any recorded file changes or commits. Check what was running during this time.",
+        ),
+        (PinKind::StaticFrames, _) => (
+            "Screenshots repeat or show little detail",
+            "Several checked screenshots were nearly uniform or repeated. Review the screenshots alongside the recorded activity.",
+        ),
+        (PinKind::FrameCheckFailed, _) => (
+            "Screenshot check incomplete",
+            "Traction could not finish checking screenshots for repeats or low detail. Review the evidence that is available.",
+        ),
+        (PinKind::EngineReason, reasons::OFFLINE_BUFFERED) => (
+            "Activity synced later",
+            "This activity was uploaded later in a batch. Manual work and local AI can legitimately happen offline.",
+        ),
+        (PinKind::EngineReason, reasons::SELF_BUILT) => (
+            "Build signature unavailable",
+            "Traction could not verify a CI build signature for the daemon that collected this activity. This finding calls for a routine spot check.",
+        ),
+        (PinKind::EngineReason, reasons::CLOCK_SKEW) => (
+            "Device and server clocks disagreed",
+            "The recorded times differ from what the server expected. Check the order of activity on the timeline.",
+        ),
+        (PinKind::EngineReason, reasons::KEY_DISCONTINUITY) => (
+            "Device signing history has a break",
+            "The device's signed history contains a break. Review the evidence around the change.",
+        ),
+        (PinKind::EngineReason, reasons::LATE_ANCHOR) => (
+            "Live activity records arrived late",
+            "The server received some records marked as live after their expected arrival time. Check the timing of the work.",
+        ),
+        (PinKind::EngineReason, reasons::FRAME_TIMING_MISMATCH) => (
+            "Screenshot timing differed from the schedule",
+            "Some screenshots did not match the server's timing checks. Compare the submitted screenshots with the timeline.",
+        ),
+        (PinKind::EngineReason, reasons::MULTI_DEVICE_OVERLAP) => (
+            "Activity overlapped on multiple devices",
+            "More than one device recorded activity at the same time. Check the timeline when assessing the submitted hours.",
+        ),
+        (PinKind::EngineReason, reasons::LOW_CREDIT_RATIO) => (
+            "Limited evidence of productive struggle",
+            "Traction assigned little Productive Struggle credit relative to Human Active Time. Look for changes, testing, and debugging on the timeline.",
+        ),
+        (PinKind::EngineReason, reasons::UNANCHORED_TAIL) => (
+            "Recent activity was submitted before sync",
+            "The most recent records had no matching server receipt at submission. Check the end of the timeline.",
+        ),
+        (PinKind::EngineReason, reasons::ENGINE_ERROR) => (
+            "Automated review could not finish",
+            "An automated check failed to return a result. Review the available evidence manually.",
+        ),
+        (PinKind::EngineReason, reasons::FRAME_SKIP_SHARE) => (
+            "Some screenshots were skipped during automated review",
+            "The automated review could use only some of the supplied screenshots. Check the available screenshots and activity together.",
+        ),
+        (PinKind::EngineReason, _) => (
+            "Finding needs a closer look",
+            "A review check flagged this submission. Check the timeline for context and open Technical details for the exact reason code.",
+        ),
+    }
+}
+
+/// The ranked pin list as first-paint markup. Each button carries the
+/// interval in `data-start-ms` / `data-end-ms` for the page script.
 pub fn render_pins(pins: &[AnomalyPin]) -> String {
     if pins.is_empty() {
-        return "<p id=\"no-pins\">No Anomaly Pins: nothing anomalous was found.</p>".into();
+        return "<p id=\"no-pins\">0 findings. Traction found nothing to flag.</p>".into();
     }
-    let mut out = String::from("<ol id=\"pin-list\">");
+    let mut out = format!(
+        "<p id=\"pin-count\"><strong>{} {}</strong></p>\
+         <p>Traction found activity or build details worth checking. Findings are ranked within \
+         this submission. Select a finding to inspect its time range on the timeline.</p>\
+         <ol id=\"pin-list\" role=\"list\">",
+        pins.len(),
+        if pins.len() == 1 {
+            "finding"
+        } else {
+            "findings"
+        },
+    );
     for (rank, p) in pins.iter().enumerate() {
+        let (title, description) = pin_copy(p);
+        let severity = match p.severity {
+            PinSeverity::Info => "Informational",
+            PinSeverity::Yellow => "Yellow",
+            PinSeverity::Red => "Red",
+        };
         out.push_str(&format!(
             "<li class=\"pin pin-{sev}\"><button type=\"button\" data-start-ms=\"{start}\" \
-             data-end-ms=\"{end}\"><span class=\"rank\">#{rank}</span> \
-             <strong class=\"sev\">{sev}</strong> \
-             <span class=\"kind\">{kind}</span> \
-             <code class=\"reason\">{reason}</code> \
-             <span class=\"mins\">{minutes} min</span>{magnitude}</button></li>",
+             data-end-ms=\"{end}\"><span class=\"rank\">Rank #{rank}</span> \
+             <strong class=\"pin-title\">{title}</strong> \
+             <span class=\"pin-meta\">Severity {severity} · Duration {minutes} min</span> \
+             <span class=\"pin-description\">{description}</span></button>\
+             <details class=\"pin-details\"><summary>Technical details</summary>\
+             <div>Pin type <code class=\"kind\">{kind}</code></div>\
+             <div>Reason code <code class=\"reason\">{reason}</code></div>\
+             {magnitude}</details></li>",
             rank = rank + 1,
-            sev = escape(&name_of(&p.severity)),
+            sev = name_of(&p.severity),
             start = p.start_ms,
             end = p.end_ms,
-            kind = escape(&name_of(&p.kind)),
+            kind = name_of(&p.kind),
             reason = escape(&p.reason_code),
             minutes = p.minutes,
-            magnitude = p.magnitude.map_or(String::new(), |m| format!(
-                " <span class=\"mag\">weight {m}</span>"
-            )),
+            magnitude = p
+                .magnitude
+                .map_or(String::new(), |m| format!("<div>Ranking weight {m}</div>")),
         ));
     }
     out.push_str("</ol>");
@@ -245,11 +375,16 @@ pub fn review_page(
     pins: &[AnomalyPin],
     note_max_chars: usize,
 ) -> String {
-    let reasons = reasons
+    let reason_codes = reasons
         .iter()
         .map(|r| format!("<code>{}</code>", escape(r)))
         .collect::<Vec<_>>()
         .join(" ");
+    let triage_details = if reason_codes.is_empty() {
+        String::new()
+    } else {
+        format!("<details><summary>Triage reason codes</summary><p>{reason_codes}</p></details>")
+    };
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
@@ -259,8 +394,8 @@ pub fn review_page(
 <header><h1>Traction review</h1><a href=\"/review/\">All submissions</a></header>\n\
 <main>\n\
 <section aria-labelledby=\"pins-h\"><h2 id=\"pins-h\">Anomaly Pins</h2>\n\
-<p>Triage <strong class=\"colour colour-{colour}\">{colour}</strong> {reasons}</p>\n\
-{pins}\n<ul id=\"report-facts\"></ul>\n</section>\n\
+<p>Triage <strong class=\"colour colour-{colour}\">{colour}</strong></p>\n\
+{pins}\n{triage_details}\n<ul id=\"report-facts\"></ul>\n</section>\n\
 <section aria-labelledby=\"tracks-h\"><h2 id=\"tracks-h\">Struggle Flamegraph</h2>\n\
 <p id=\"status\">Loading the tracks.</p>\n\
 <button id=\"previous-page\" type=\"button\" hidden>Previous timeline page</button>\n\
@@ -276,7 +411,6 @@ aria-label=\"Tracks. Arrow keys move the cursor, Page Up and Page Down change pa
 </main>\n<script src=\"/review/app.js\"></script>\n</body>\n</html>\n",
         id = escape(bundle_id),
         colour = escape(colour),
-        reasons = reasons,
         pins = render_pins(pins),
     )
 }
@@ -464,6 +598,28 @@ mod tests {
         assert!(html.contains("data-note-max=\"2000\""));
         assert!(review_page("b", "green", &[], &[], 10).contains("data-note-max=\"10\""));
         assert!(!review_page("b", "green", &[], &[], 2000).contains("pin-list"));
-        assert!(review_page("b", "green", &[], &[], 2000).contains("No Anomaly Pins"));
+        assert!(
+            review_page("b", "green", &[], &[], 2000)
+                .contains("0 findings. Traction found nothing to flag.")
+        );
+    }
+
+    #[test]
+    fn unknown_engine_reason_is_readable_and_the_exact_code_is_escaped() {
+        let mut p = pin(PinKind::EngineReason, PinSeverity::Info, 0, 0);
+        p.reason_code = "future_<review>&check".into();
+        let html = render_pins(std::slice::from_ref(&p));
+        let (visible, details) = html.split_once("<details ").unwrap();
+        assert!(visible.contains("Finding needs a closer look"));
+        assert!(visible.contains("A review check flagged this submission."));
+        assert!(visible.contains("Severity Informational · Duration 1 min"));
+        assert!(!visible.contains("future_"));
+        assert!(!html.contains(&p.reason_code));
+        assert!(details.contains("<code class=\"reason\">future_&lt;review&gt;&amp;check</code>"));
+
+        p.reason_code = reasons::OFFLINE_BUFFERED.into();
+        let html = render_pins(&[p]);
+        assert!(html.contains("Activity synced later"));
+        assert!(html.contains("Manual work and local AI can legitimately happen offline."));
     }
 }

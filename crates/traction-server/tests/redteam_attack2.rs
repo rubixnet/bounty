@@ -98,7 +98,7 @@ impl Submitted {
 
 /// The first pin of the first-paint markup, before any script ran.
 fn top_pin(page: &str) -> &str {
-    assert!(page.contains("<ol id=\"pin-list\">"), "{page}");
+    assert!(page.contains("<ol id=\"pin-list\""), "{page}");
     let first = page.find("<li class=\"pin ").expect("a pin in the markup");
     &page[first..page[first..].find("</li>").unwrap() + first]
 }

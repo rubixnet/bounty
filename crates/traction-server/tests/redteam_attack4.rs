@@ -139,7 +139,7 @@ impl Case {
 /// The first pin of the first-paint markup is the Red failure `code`, ranked
 /// #1, before any script ran.
 fn assert_leads_with_red_pin(page: &str, code: &str) {
-    assert!(page.contains("<ol id=\"pin-list\">"), "{page}");
+    assert!(page.contains("<ol id=\"pin-list\""), "{page}");
     let first = page.find("<li class=\"pin ").expect("a pin in the markup");
     let end = page[first..].find("</li>").unwrap() + first;
     let top = &page[first..end];

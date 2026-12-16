@@ -6,13 +6,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
     sync::Arc,
-    time::Duration,
 };
 
-use common::review_fixtures::{
-    MIN, MINUTES, PROJECT_B, WINDOW, now_ms, seed_project_b, stack_with_config, submit_synced,
-    sync_project,
-};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -228,31 +223,19 @@ async fn standalone_landing_through_axum() {
     .await
     .unwrap();
     // Keep the public page tests runnable without Postgres (ADR 0006).
-    let stack = if let Some(url) = database {
-        let mut config = Config::default();
-        config.server.web_port = std::num::NonZeroU16::new(port);
-        config.auth.dev_display_name = "Landing reviewer".into();
-        config.roles.reviewers.push(config.auth.dev_sub.clone());
-        Some(stack_with_config(&url, config).await)
+    let fixtures = if let Some(url) = database {
+        Some(common::review_fixtures::build(&url, std::num::NonZeroU16::new(port)).await)
     } else {
         None
     };
-    let (origin, bundle_id) = match &stack {
-        Some(stack) => {
-            // Submit the scripted Project through the daemon so the browser can
-            // check its signed timeline and Zero-Change Stretch on the same origin.
-            let server = &stack.server;
-            let start = (now_ms() - (MINUTES + 10) * MIN) / WINDOW * WINDOW;
-            let synced =
-                sync_project(server, PROJECT_B, start, Duration::ZERO, seed_project_b).await;
-            (
-                server.base.clone(),
-                Some(submit_synced(server, &synced).await),
-            )
-        }
-        None => (serve(port).await, None),
+    let fixture = match &fixtures {
+        Some(f) => serde_json::json!({
+            "origin": f.stack.server.base,
+            "bundleA": f.bundle_a,
+            "bundleB": f.bundle_b,
+        }),
+        None => serde_json::json!({"origin": serve(port).await}),
     };
-    let fixture = serde_json::json!({"origin": origin, "bundleId": bundle_id});
     writeln!(child.stdin.take().unwrap(), "{fixture}").unwrap();
     let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
         .await

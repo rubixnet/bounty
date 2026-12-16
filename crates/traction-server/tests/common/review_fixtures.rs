@@ -20,6 +20,7 @@
 //! red-team attack 1.
 #![allow(dead_code)]
 
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,10 +42,9 @@ pub const PROJECT_B: &str = "dir:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 /// Chain Links (2 minute windows) per sync request.
 const LINKS_PER_REQUEST: usize = 30;
 
-/// A reviewer session cookie and the two submissions.
+/// A live stack and the two submissions.
 pub struct ReviewFixtures {
-    pub server: TestServer,
-    pub cookie: String,
+    pub stack: Stack,
     pub bundle_a: String,
     pub bundle_b: String,
     /// The 2-minute-aligned start of both Projects' work.
@@ -668,33 +668,27 @@ pub fn seed_frames(dir: &Path, t0: u64, windows: &[u64]) {
     }
 }
 
-/// Builds both submissions on one server with a reviewer signed in.
-pub async fn build(admin_url: &str) -> ReviewFixtures {
-    let blobs = tempfile::tempdir().unwrap();
+/// Builds both submissions on one server with a configured reviewer.
+pub async fn build(admin_url: &str, web_port: Option<NonZeroU16>) -> ReviewFixtures {
     let mut config = Config::default();
-    config.blob.local_dir = blobs.path().to_string_lossy().into_owned();
+    config.server.web_port = web_port;
     // Hours-old windows sent in real time must not be `late_anchor`: the
     // fixture's time is compressed, the policy under test is not.
     config.anchor_policy.max_anchor_lag_ms = 48 * 60 * MIN;
     config.auth.dev_sub = "rev".into();
+    config.auth.dev_display_name = "Fixture reviewer".into();
     config.roles.reviewers = vec!["rev".into()];
-    let github = github::start().await;
-    let app_key = tempfile::tempdir().unwrap();
-    let key_path = app_key.path().join("app.pem");
-    std::fs::write(&key_path, github::APP_KEY_PEM).unwrap();
-    config.github.api_base_url = github.base.clone();
-    config.github.app_id = github::APP_ID.into();
-    config.github.private_key_file = Some(key_path.to_string_lossy().into_owned());
-    let server = start(admin_url, config, None).await;
+    let stack = stack_with_config(admin_url, config).await;
+    let server = &stack.server;
 
     let t0 = (now_ms() - (HOURS * 60 + 10) * MIN) / WINDOW * WINDOW;
     // A: every window in real time. B: the first two of four sync requests
     // (the oldest 2 hours) are an offline backlog; the cut sits between
     // request 2 (about 188 minutes old) and request 3 (about 128).
     let day = Duration::from_secs(24 * 3600);
-    let bundle_a = submit(&server, PROJECT_A, t0, day, seed_project_a).await;
+    let bundle_a = submit(server, PROJECT_A, t0, day, seed_project_a).await;
     let bundle_b = submit(
-        &server,
+        server,
         PROJECT_B,
         t0,
         Duration::from_secs(160 * 60),
@@ -702,26 +696,8 @@ pub async fn build(admin_url: &str) -> ReviewFixtures {
     )
     .await;
 
-    let reply = http(
-        "GET",
-        format!("{}/auth/review", server.base),
-        None,
-        vec![],
-        None,
-    )
-    .await;
-    assert_eq!(reply.status, 302, "{}", reply.body);
-    let cookie = reply
-        .set_cookies
-        .iter()
-        .filter(|c| c.contains("Path=/review;"))
-        .map(|c| c.split(';').next().unwrap().to_owned())
-        .collect::<Vec<_>>()
-        .join("; ");
-    drop((blobs, app_key, github));
     ReviewFixtures {
-        server,
-        cookie,
+        stack,
         bundle_a,
         bundle_b,
         t0,

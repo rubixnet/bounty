@@ -34,12 +34,12 @@ use sqlx::PgConnection;
 use traction_core::{ArchiveLimits, frame_hash_hex, open_bundle};
 
 use crate::app::AppState;
-use crate::decision::TriageInput;
+use crate::decision::{TriageInput, reasons};
 use crate::error::ApiError;
 use crate::export::{
     ExportRecord, JsonAuditExporter, ProjectDbExporter, StoredTriage, StoredVerdict, build_record,
 };
-use crate::flamegraph::{build_series, ranked_pins, review_page};
+use crate::flamegraph::{build_series, offline_sync_finding, ranked_pins, review_page};
 use crate::github_api::SubmissionRepo;
 use crate::review::{asset_response, session_viewer, write_viewer};
 use crate::verdict::{VerdictKind, VerdictRequest, VerdictState, state_of, validate};
@@ -695,11 +695,25 @@ pub async fn page(
 ) -> Result<Response, ApiError> {
     session_viewer(&state, &headers).await?;
     let s = submission(&state, &bundle_id).await?;
+    let mut pins = ranked_pins(&s.pins);
+    // Append informational context after the stored priorities. Older
+    // evidence may lack the minutes needed to link it to the Flamegraph.
+    if s.reasons
+        .iter()
+        .any(|reason| reason == reasons::OFFLINE_BUFFERED)
+        && !pins
+            .iter()
+            .any(|pin| pin.reason_code == reasons::OFFLINE_BUFFERED)
+        && let Ok(input) = input_of(s.input)
+        && let Some(finding) = offline_sync_finding(&input)
+    {
+        pins.push(finding);
+    }
     let html = review_page(
         &bundle_id,
         &s.colour,
         &s.reasons,
-        &ranked_pins(&s.pins),
+        &pins,
         state.config.review.note_max_chars,
     );
     Ok(asset_response(

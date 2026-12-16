@@ -24,7 +24,7 @@ async function axumFixture(port) {
   }
 }
 
-async function checkRoutes(browser, origin, bundleId) {
+async function checkRoutes(browser, origin, bundleA, bundleB) {
   const url = (path) => origin + path;
   const license = await fetch(url("/legal/LICENSE"));
   assert.equal(license.status, 200);
@@ -58,40 +58,116 @@ async function checkRoutes(browser, origin, bundleId) {
   assert.equal(review.url, url("/review/"));
   assert.match(await review.text(), /\/review\/app.js/);
   if (process.env.TRACTION_REQUIRE_DB === "1") {
-    assert.ok(bundleId, "PostgreSQL checks require a submitted bundle");
+    assert.ok(bundleA && bundleB, "PostgreSQL checks require both walkthrough submissions");
   }
-  const submission = `/review/submissions/${bundleId ?? "unknown"}`;
-  const view = `/v1${submission}/view`;
-  assert.equal((await fetch(url(submission))).status, 401);
-  assert.equal((await fetch(url(view))).status, 401);
+  for (const bundle of [bundleA ?? "unknown", bundleB ?? "unknown"]) {
+    const submission = `/review/submissions/${bundle}`;
+    assert.equal((await fetch(url(submission))).status, 401);
+    assert.equal((await fetch(url(`/v1${submission}/view`))).status, 401);
+  }
   assert.equal((await fetch(url("/v1/review/me"))).status, 401);
-  if (bundleId) {
+  if (bundleA && bundleB) {
     const session = await browser.newContext({ baseURL: origin });
-    const login = await session.request.get("/auth/review", { maxRedirects: 0 });
-    assert.equal(login.status(), 302);
-    assert.equal(login.headers().location, "/review/");
-    const me = await session.request.get("/v1/review/me");
-    assert.equal(me.status(), 200);
-    assert.deepEqual(await me.json(), { display_name: "Landing reviewer", role: "reviewer" });
-
-    const page = await session.newPage();
-    const [data, response] = await Promise.all([
-      page.waitForResponse(url(view)),
-      page.goto(submission),
-    ]);
-    assert.equal(response.status(), 200);
-    assert.match(response.headers()["content-type"], /^text\/html/);
-    assert.equal(await page.locator("body").getAttribute("data-bundle"), bundleId);
-    assert.equal(data.status(), 200);
-    const { report, timeline_available } = await data.json();
-    assert.equal(report.bundle_id, bundleId);
-    assert.equal(timeline_available, true);
-    assert.ok(report.pins.some((pin) => pin.kind === "zero_change_stretch"));
-    await page.locator("#strip dl").waitFor();
-    await session.close();
+    try {
+      await checkReviewPins(session, bundleA, bundleB);
+    } finally {
+      await session.close();
+    }
   }
   assert.equal((await fetch(url("/"), { method: "POST" })).status, 405);
   assert.equal((await fetch(url("/"), { method: "HEAD" })).status, 200);
+}
+
+async function openSubmission(session, bundle) {
+  const page = await session.newPage();
+  const path = `/review/submissions/${bundle}`;
+  const [data, response] = await Promise.all([
+    page.waitForResponse((reply) => new URL(reply.url()).pathname === `/v1${path}/view`),
+    page.goto(path),
+  ]);
+  assert.equal(response.status(), 200);
+  assert.match(response.headers()["content-type"], /^text\/html/);
+  assert.equal(await page.locator("body").getAttribute("data-bundle"), bundle);
+  assert.equal(data.status(), 200);
+  const { report, timeline_available, extent } = await data.json();
+  assert.equal(report.bundle_id, bundle);
+  assert.equal(timeline_available, true);
+  await page.locator("#strip dl").waitFor();
+  return { page, pins: report.pins, extent };
+}
+
+async function checkInterval(page, pin) {
+  const axis = page.locator("#tracks .axis");
+  const cursor = new Date(pin.start_ms).toISOString().slice(0, 19).replace("T", " ");
+  await axis.getByText(`cursor ${cursor} UTC`, { exact: true }).waitFor();
+  const [from, , to] = await axis.locator("span").allTextContents();
+  const timestamp = (label) => Date.parse(label.replace(" ", "T").replace(" UTC", ":00Z"));
+  assert.ok(timestamp(from) <= pin.start_ms);
+  assert.ok(timestamp(to) >= pin.end_ms);
+  assert.equal(await page.locator("#tracks .lane").count(), 4);
+  assert.equal(await page.locator("#tracks").evaluate((tracks) => tracks === document.activeElement), true);
+  return timestamp(to) - timestamp(from);
+}
+
+async function checkReviewPins(session, bundleA, bundleB) {
+  const login = await session.request.get("/auth/review", { maxRedirects: 0 });
+  assert.equal(login.status(), 302);
+  assert.equal(login.headers().location, "/review/");
+  const me = await session.request.get("/v1/review/me");
+  assert.equal(me.status(), 200);
+  assert.deepEqual(await me.json(), { display_name: "Fixture reviewer", role: "reviewer" });
+
+  const a = await openSubmission(session, bundleA);
+  assert.equal(a.pins.length, 1);
+  assert.equal(a.pins[0].reason_code, "self_built");
+  assert.equal(await a.page.locator("#pin-count").innerText(), "1 finding");
+  const build = a.page.getByRole("button", { name: /Rank #1 Build signature unavailable/ });
+  assert.match(await build.innerText(), /could not verify a CI build signature/);
+  await a.page.keyboard.press("Tab"); // All submissions
+  await a.page.keyboard.press("Tab"); // Rank #1
+  assert.equal(await build.evaluate((button) => button === document.activeElement), true);
+  await a.page.keyboard.press("Enter");
+  await checkInterval(a.page, a.pins[0]);
+
+  const { page, pins, extent } = await openSubmission(session, bundleB);
+  assert.equal(await page.locator("#pin-count").innerText(), "4 findings");
+  assert.equal(pins[0].reason_code, "impossible_offline_cloud_session");
+  assert.equal(pins[1].reason_code, "zero_change_stretch");
+  const cloud = page.getByRole("button", { name: /Rank #1 Cloud AI time marked offline/ });
+  const noChanges = page.getByRole("button", { name: /Rank #2 Activity without file changes/ });
+  assert.match(await cloud.innerText(), /which the server marked as offline/);
+  assert.match(await noChanges.innerText(), /without any recorded file changes or commits/);
+  const details = page.locator("#pin-list li").first().locator("details");
+  const code = details.locator("code.reason");
+  assert.equal(await code.isVisible(), false);
+  await page.keyboard.press("Tab"); // All submissions
+  await page.keyboard.press("Tab"); // Rank #1
+  assert.equal(await cloud.evaluate((button) => button === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  const zoomed = await checkInterval(page, pins[0]);
+  assert.ok(zoomed < extent.to_ms - extent.from_ms, "selecting rank #1 zooms the Flamegraph");
+
+  await cloud.focus();
+  await page.keyboard.press("Tab"); // Technical details
+  assert.equal(await details.locator("summary").evaluate((summary) => summary === document.activeElement), true);
+  await page.keyboard.press("Enter");
+  assert.equal(await code.innerText(), "impossible_offline_cloud_session");
+  assert.equal(await code.isVisible(), true);
+  await page.keyboard.press("Tab"); // Rank #2
+  assert.equal(await noChanges.evaluate((button) => button === document.activeElement), true);
+  await page.keyboard.press("Space");
+  await checkInterval(page, pins[1]);
+
+  const syncedLater = page.getByRole("button", { name: /Rank #4 Activity synced later/ });
+  assert.match(await syncedLater.innerText(), /Severity Informational · Duration 120 min/);
+  await syncedLater.click();
+  await checkInterval(page, {
+    start_ms: extent.from_ms,
+    end_ms: extent.from_ms + 120 * 60_000,
+  });
+
+  await cloud.click();
+  assert.equal(await checkInterval(page, pins[0]), zoomed);
 }
 
 async function checkCommands(browser, origin) {
@@ -256,10 +332,10 @@ async function checkCopiedCommandAfterUpgrade(command) {
 }
 
 const copied = await withStandalone(async (port) => {
-  const { origin, bundleId } = await axumFixture(port);
+  const { origin, bundleA, bundleB } = await axumFixture(port);
   const browser = await chromium.launch();
   try {
-    await checkRoutes(browser, origin, bundleId);
+    await checkRoutes(browser, origin, bundleA, bundleB);
     await checkCommands(browser, origin);
     await checkComparison(browser, origin);
     return await checkClient(browser, origin);

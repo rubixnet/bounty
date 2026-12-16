@@ -5,13 +5,15 @@ main { padding: 1rem; }
 :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 h2 { font-size: 1rem; margin: 1rem 0 0.4rem; }
 code { font-family: ui-monospace, monospace; }
-.colour-red, .sev { text-transform: uppercase; }
+.colour-red { text-transform: uppercase; }
 .colour-red { color: #b00020; }
 .colour-yellow { color: #8a6d00; }
 .colour-green { color: #1b6e2b; }
 #pin-list { list-style: none; padding: 0; margin: 0; }
 #pin-list li { margin: 0 0 0.25rem; }
 #pin-list button { font: inherit; text-align: left; width: 100%; padding: 0.35rem 0.6rem; cursor: pointer; border: 1px solid #888; background: #fff; color: inherit; }
+.pin-meta, .pin-description { display: block; }
+.pin-details { padding: 0.25rem 0.6rem; overflow-wrap: anywhere; }
 .pin-red button { border-left: 6px solid #b00020; }
 .pin-yellow button { border-left: 6px solid #c79a00; }
 .pin-info button { border-left: 6px solid #6b7280; }

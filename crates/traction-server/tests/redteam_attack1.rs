@@ -38,14 +38,6 @@ struct Submitted {
     _home: tempfile::TempDir,
 }
 
-/// One pin of the reviewer's first-paint markup.
-#[derive(Debug)]
-struct Pin {
-    severity: String,
-    kind: String,
-    reason: String,
-}
-
 async fn submit_the_loop() -> Option<Submitted> {
     let program = opencode_or_skip("attack 1 scripted opencode loop")?;
     let url = database_url()?;
@@ -184,27 +176,6 @@ impl Submitted {
     }
 }
 
-/// The pins of the first-paint markup, before any script ran, best first.
-fn pins(page: &str) -> Vec<Pin> {
-    assert!(page.contains("<ol id=\"pin-list\">"), "{page}");
-    let field = |item: &str, class: &str| -> String {
-        let open = format!("class=\"{class}\">");
-        let from = item
-            .find(&open)
-            .unwrap_or_else(|| panic!("{class} in {item}"))
-            + open.len();
-        item[from..from + item[from..].find('<').unwrap()].to_owned()
-    };
-    page.split("<li class=\"pin ")
-        .skip(1)
-        .map(|item| Pin {
-            severity: field(item, "sev"),
-            kind: field(item, "kind"),
-            reason: field(item, "reason"),
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn attack1_a_real_opencode_prompt_loop_is_unverified_zero_change_and_pinned_on_first_paint() {
     let Some(s) = submit_the_loop().await else {
@@ -236,17 +207,14 @@ async fn attack1_a_real_opencode_prompt_loop_is_unverified_zero_change_and_pinne
     // The reviewer's first load names it: the stretch pin is on the list and
     // leads it, and nothing claims synthetic input.
     let page = s.page().await;
-    let list = pins(&page);
-    let first = list.first().expect("a pin");
-    assert_eq!(
-        (first.kind.as_str(), first.reason.as_str()),
-        ("zero_change_stretch", "zero_change_stretch"),
-        "{list:?}"
+    assert_rendered_pin(
+        &page,
+        1,
+        "zero_change_stretch",
+        "zero_change_stretch",
+        "yellow",
     );
-    assert!(
-        list.iter().all(|p| p.severity != "red"),
-        "an unattended loop is Yellow, not Red: {list:?}"
-    );
+    assert!(!page.contains("pin-red"), "{page}");
     assert!(!page.contains("synthetic_hid"), "{page}");
 
     // Zero raw content: the prompt text is nowhere (device folder, server

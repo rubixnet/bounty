@@ -2479,7 +2479,10 @@ async fn the_review_page_has_its_top_pin_in_the_first_paint_markup() {
     let page = page_get(&rig2, &clean, &cookie).await;
     assert_eq!(page.status, 200);
     assert!(!page.body.contains("pin-list"));
-    assert!(page.body.contains("No Anomaly Pins"));
+    assert!(
+        page.body
+            .contains("0 findings. Traction found nothing to flag.")
+    );
     assert_eq!(page_get(&rig2, "nope", &cookie).await.status, 404);
 }
 

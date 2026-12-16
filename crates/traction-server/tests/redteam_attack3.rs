@@ -200,7 +200,7 @@ impl Submitted {
 
 /// The markup of the pin carrying `code` in the first-paint list, if any.
 fn pin_with<'a>(page: &'a str, code: &str) -> Option<&'a str> {
-    let list = &page[page.find("<ol id=\"pin-list\">")?..];
+    let list = &page[page.find("<ol id=\"pin-list\"")?..];
     let list = &list[..list.find("</ol>")?];
     list.split("<li class=\"pin ")
         .skip(1)
@@ -233,7 +233,7 @@ async fn assert_forgery_caught(s: &Submitted, static_rank: usize) {
     );
     let pin = pin_with(&page, "self_built").expect("self-built pin");
     assert!(
-        pin.contains("<span class=\"kind\">engine_reason</span>"),
+        pin.contains("<code class=\"kind\">engine_reason</code>"),
         "{pin}"
     );
     assert!(!page.contains("pin-red"), "{page}");
@@ -288,7 +288,7 @@ async fn attack3_a_hash_verified_but_undecodable_frame_is_a_yellow_frame_check_f
     assert!(pin.starts_with("pin-yellow\">"), "{pin}");
     assert!(!page.contains("pin-red"), "{page}");
     assert!(
-        pin.contains("<span class=\"kind\">frame_check_failed</span>"),
+        pin.contains("<code class=\"kind\">frame_check_failed</code>"),
         "{pin}"
     );
     let frames_url = format!(

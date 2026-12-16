@@ -139,7 +139,7 @@
       return {
         start: Number(b.getAttribute("data-start-ms")),
         end: Number(b.getAttribute("data-end-ms")),
-        label: b.textContent.replace(/\s+/g, " ").trim(),
+        label: b.querySelector(".pin-title").textContent,
       };
     });
     var model = null;
@@ -464,7 +464,7 @@
         ++requestId;
         loading = null;
         rows = page.minutes;
-        status.textContent = "Click a pin to zoom to its stretch.";
+        status.textContent = pins.length ? "Select a finding to zoom to its time range." : "";
         renderStrip();
         renderTracks();
         renderScrubber();
