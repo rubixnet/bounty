@@ -686,7 +686,9 @@ pub async fn build(admin_url: &str, web_port: Option<NonZeroU16>) -> ReviewFixtu
     // (the oldest 2 hours) are an offline backlog; the cut sits between
     // request 2 (about 188 minutes old) and request 3 (about 128).
     let day = Duration::from_secs(24 * 3600);
+    eprintln!("[review fixtures] sealing, syncing and submitting Project A");
     let bundle_a = submit(server, PROJECT_A, t0, day, seed_project_a).await;
+    eprintln!("[review fixtures] sealing, syncing and submitting Project B");
     let bundle_b = submit(
         server,
         PROJECT_B,

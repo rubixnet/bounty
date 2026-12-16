@@ -47,6 +47,7 @@ image-webp.workspace = true
 jpeg-encoder.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["process"] }
 proptest.workspace = true
 rsa = { workspace = true, features = ["encoding"] }
 tempfile.workspace = true

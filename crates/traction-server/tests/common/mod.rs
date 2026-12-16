@@ -174,6 +174,7 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into()
 }
@@ -198,7 +199,14 @@ pub fn reply(mut response: ureq::http::Response<ureq::Body>) -> Reply {
             .filter_map(|v| v.to_str().ok().map(str::to_owned))
             .collect(),
         location: header("location"),
-        body: response.body_mut().read_to_string().unwrap_or_default(),
+        // Status-only callers also use this helper for binary Frame responses.
+        body: String::from_utf8(
+            response
+                .body_mut()
+                .read_to_vec()
+                .expect("read test HTTP response body"),
+        )
+        .unwrap_or_default(),
     }
 }
 
@@ -244,7 +252,7 @@ pub async fn http(
                 .send(text.as_str()),
             _ => apply(agent.post(&url)).send_empty(),
         };
-        reply(response.expect("the request completes"))
+        reply(response.unwrap_or_else(|error| panic!("{method} {url}: {error}")))
     })
     .await
     .unwrap()

@@ -3,14 +3,15 @@
 mod common;
 
 use std::{
-    io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
     sync::Arc,
+    time::Duration,
 };
 
 use sqlx::postgres::PgPoolOptions;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::time::{Instant, timeout, timeout_at};
 use traction_server::{app::router, config::Config};
 
 async fn serve(web_port: u16) -> String {
@@ -49,14 +50,17 @@ async fn reserved_paths_cannot_reach_the_web_server_after_normalization() {
         "/review%5cmissing",
         "/%252Freview/missing",
     ] {
-        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        socket.write_all(request.as_bytes()).await.unwrap();
-        let mut status = String::new();
-        tokio::io::BufReader::new(socket)
-            .read_line(&mut status)
-            .await
-            .unwrap();
+        let status = timeout(Duration::from_secs(15), async {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut status = String::new();
+            BufReader::new(socket).read_line(&mut status).await.unwrap();
+            status
+        })
+        .await
+        .unwrap_or_else(|_| panic!("GET {path} timed out waiting for the HTTP status line"));
         assert!(status.starts_with("HTTP/1.1 404 "), "{path}: {status}");
     }
     for path in [
@@ -145,7 +149,11 @@ async fn proxy_strips_all_connection_options_and_hop_by_hop_headers() {
     });
     tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
     tokio::task::spawn_blocking(move || {
-        let mut reply = ureq::get(format!("{origin}/connections")).call().unwrap();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .into();
+        let mut reply = agent.get(format!("{origin}/connections")).call().unwrap();
         for name in [
             "connection",
             "x-first",
@@ -200,33 +208,51 @@ async fn next_outage_leaves_axum_routes_and_reviewer_authorization_intact() {
     }
 }
 
-#[tokio::test]
+// The fixture daemon synchronously joins its sync thread at shutdown. Keep
+// Axum serving on a runtime worker while the test thread joins the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the packaged standalone app and Chromium (npm test -w apps/web)"]
 async fn standalone_landing_through_axum() {
     let database = common::database_url();
-    let (mut child, port) = tokio::task::spawn_blocking(|| {
-        let mut child = Command::new("node")
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web"))
-            .arg("scripts/landing.test.mjs")
-            .arg(concat!("v", env!("CARGO_PKG_VERSION")))
-            .env_remove("TRACTION_TEST_DATABASE_URL")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut port = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut port)
-            .unwrap();
-        (child, port.trim().parse().expect("standalone server port"))
-    })
-    .await
-    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(285);
+    let mut child = tokio::process::Command::new("node")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web"))
+        .arg("scripts/landing.test.mjs")
+        .arg(concat!("v", env!("CARGO_PKG_VERSION")))
+        .env_remove("TRACTION_TEST_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the landing Node harness");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut port_line = String::new();
+    timeout(Duration::from_secs(45), output.read_line(&mut port_line))
+        .await
+        .expect("timed out waiting for the standalone Next.js port")
+        .expect("read the standalone Next.js port");
+    let port = port_line.trim().parse().unwrap_or_else(|_| {
+        panic!("landing Node harness did not announce a Next.js port: {port_line:?}")
+    });
+
     // Keep the public page tests runnable without Postgres (ADR 0006).
-    let fixtures = if let Some(url) = database {
-        Some(common::review_fixtures::build(&url, std::num::NonZeroU16::new(port)).await)
-    } else {
-        None
+    eprintln!("[landing] preparing the Axum fixture");
+    let fixtures = tokio::select! {
+        biased;
+        status = child.wait() => panic!("landing Node harness exited during fixture setup: {status:?}"),
+        fixtures = timeout(Duration::from_secs(130), async {
+            match database {
+                Some(url) => Some(common::review_fixtures::build(&url, std::num::NonZeroU16::new(port)).await),
+                None => None,
+            }
+        }) => fixtures,
+    };
+    let Ok(fixtures) = fixtures else {
+        // Let Node close Next on EOF before falling back to kill-on-drop.
+        drop(input);
+        let status = timeout(Duration::from_secs(15), child.wait()).await;
+        panic!("timed out preparing the Axum fixture; landing Node shutdown: {status:?}");
     };
     let fixture = match &fixtures {
         Some(f) => serde_json::json!({
@@ -236,11 +262,23 @@ async fn standalone_landing_through_axum() {
         }),
         None => serde_json::json!({"origin": serve(port).await}),
     };
-    writeln!(child.stdin.take().unwrap(), "{fixture}").unwrap();
-    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+    eprintln!("[landing] sending the Axum fixture to Node");
+    timeout(
+        Duration::from_secs(5),
+        input.write_all(format!("{fixture}\n").as_bytes()),
+    )
+    .await
+    .expect("timed out sending the Axum fixture to Node")
+    .expect("send the Axum fixture to Node");
+    drop(input);
+    let status = timeout_at(deadline, child.wait())
         .await
+        .expect("landing Node harness did not exit before the 285-second deadline")
         .unwrap();
-    assert!(status.success());
+    assert!(
+        status.success(),
+        "landing Node harness exited with {status}"
+    );
 }
 
 #[test]

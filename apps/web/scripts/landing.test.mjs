@@ -6,76 +6,102 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline/promises";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
-import { withStandalone } from "./standalone.mjs";
+import { within, withStandalone } from "./standalone.mjs";
 
 const [, , tag] = process.argv;
 const downloads = "https://github.com/rubixnet/bounty/releases/download";
 const shellCommand = (url) =>
   `(installer=$(curl -qfsSL --proto-redir '=https' ${url}) && sh -c "$installer" sh ${tag})`;
+const HTTP_TIMEOUT = 15_000;
+const BROWSER_TIMEOUT = 15_000;
+const CLOSE_TIMEOUT = 5_000;
 
 async function axumFixture(port) {
   // Reserve stdout for the bound port. Rust replies with the Axum fixture.
   const input = createInterface({ input: process.stdin });
+  const closed = once(input, "close").then(() => {
+    throw new Error("Rust closed stdin before sending the Axum fixture");
+  });
   console.log(port);
   try {
-    return JSON.parse(await input.question("", { signal: AbortSignal.timeout(30_000) }));
+    const signal = AbortSignal.timeout(150_000);
+    return JSON.parse(await Promise.race([input.question("", { signal }), closed]));
+  } catch (error) {
+    throw new Error("Waiting for the Axum fixture failed", { cause: error });
   } finally {
     input.close();
+    process.stdin.destroy();
   }
 }
 
-async function checkRoutes(browser, origin, bundleA, bundleB) {
+async function loopback(url, options = {}) {
+  try {
+    const response = await fetch(url, { ...options, signal: AbortSignal.timeout(HTTP_TIMEOUT) });
+    // Consume even status-only responses so their sockets can be released.
+    return { status: response.status, url: response.url, body: Buffer.from(await response.arrayBuffer()) };
+  } catch (error) {
+    throw new Error(`${options.method ?? "GET"} ${url} failed (headers/body deadline ${HTTP_TIMEOUT} ms)`, {
+      cause: error,
+    });
+  }
+}
+
+async function checkRoutes(origin, bundleA, bundleB) {
   const url = (path) => origin + path;
-  const license = await fetch(url("/legal/LICENSE"));
+  const license = await loopback(url("/legal/LICENSE"));
   assert.equal(license.status, 200);
-  assert.match(await license.text(), /GNU AFFERO GENERAL PUBLIC LICENSE/);
-  const notices = await fetch(url("/legal/NOTICE"));
+  assert.match(license.body.toString(), /GNU AFFERO GENERAL PUBLIC LICENSE/);
+  const notices = await loopback(url("/legal/NOTICE"));
   assert.equal(notices.status, 200);
-  assert.match(await notices.text(), /The Hack Foundation/);
-  const inventory = await fetch(url("/legal/web-dependencies.json"));
+  assert.match(notices.body.toString(), /The Hack Foundation/);
+  const inventory = await loopback(url("/legal/web-dependencies.json"));
   assert.equal(inventory.status, 200);
-  const { revision, dependencies } = await inventory.json();
+  const { revision, dependencies } = JSON.parse(inventory.body.toString());
   assert.match(revision, /^[a-f0-9]{40}$/);
   const reviewed = JSON.parse(await readFile(new URL("../../../docs/notices/web-sources.json", import.meta.url)));
   for (const [name, upstream] of Object.entries(reviewed)) {
     assert.ok(dependencies[name]?.integrity);
     assert.equal(dependencies[name].source, upstream.source);
   }
-  const landing = await fetch(url("/"));
-  assert.ok((await landing.text()).includes(
+  const landing = await loopback(url("/"));
+  assert.ok(landing.body.toString().includes(
     `href="${downloads}/${tag}/traction-source-${revision}.tar.gz"`,
   ));
-  assert.equal((await fetch(url("/_next/image?url=%2Frobots.txt&w=640&q=75"))).status, 404);
-  const robots = await fetch(url("/robots.txt"));
+  assert.equal((await loopback(url("/_next/image?url=%2Frobots.txt&w=640&q=75"))).status, 404);
+  const robots = await loopback(url("/robots.txt"));
   assert.equal(robots.status, 200);
-  assert.match(await robots.text(), /Disallow: \/review\//);
+  assert.match(robots.body.toString(), /Disallow: \/review\//);
   for (const path of ["/api/miss", "/auth/miss", "/v1/miss", "/review/miss"]) {
-    const response = await fetch(url(path));
+    const response = await loopback(url(path));
     assert.equal(response.status, 404);
-    assert.equal(await response.text(), "", path);
+    assert.equal(response.body.toString(), "", path);
   }
-  const review = await fetch(url("/review"));
+  const review = await loopback(url("/review"));
   assert.equal(review.url, url("/review/"));
-  assert.match(await review.text(), /\/review\/app.js/);
+  assert.match(review.body.toString(), /\/review\/app.js/);
   if (process.env.TRACTION_REQUIRE_DB === "1") {
     assert.ok(bundleA && bundleB, "PostgreSQL checks require both walkthrough submissions");
   }
   for (const bundle of [bundleA ?? "unknown", bundleB ?? "unknown"]) {
     const submission = `/review/submissions/${bundle}`;
-    assert.equal((await fetch(url(submission))).status, 401);
-    assert.equal((await fetch(url(`/v1${submission}/view`))).status, 401);
+    assert.equal((await loopback(url(submission))).status, 401);
+    assert.equal((await loopback(url(`/v1${submission}/view`))).status, 401);
   }
-  assert.equal((await fetch(url("/v1/review/me"))).status, 401);
+  assert.equal((await loopback(url("/v1/review/me"))).status, 401);
+  assert.equal((await loopback(url("/"), { method: "POST" })).status, 405);
+  assert.equal((await loopback(url("/"), { method: "HEAD" })).status, 200);
+}
+
+async function checkReviewer(browser, origin, bundleA, bundleB) {
   if (bundleA && bundleB) {
     const session = await browser.newContext({ baseURL: origin });
+    session.setDefaultTimeout(BROWSER_TIMEOUT);
     try {
       await checkReviewPins(session, bundleA, bundleB);
     } finally {
-      await session.close();
+      await within(CLOSE_TIMEOUT, "Closing the reviewer context", () => session.close());
     }
   }
-  assert.equal((await fetch(url("/"), { method: "POST" })).status, 405);
-  assert.equal((await fetch(url("/"), { method: "HEAD" })).status, 200);
 }
 
 async function openSubmission(session, bundle) {
@@ -89,7 +115,9 @@ async function openSubmission(session, bundle) {
   assert.match(response.headers()["content-type"], /^text\/html/);
   assert.equal(await page.locator("body").getAttribute("data-bundle"), bundle);
   assert.equal(data.status(), 200);
-  const { report, timeline_available, extent } = await data.json();
+  const { report, timeline_available, extent } = await within(
+    HTTP_TIMEOUT, `Reading /v1${path}/view`, () => data.json(),
+  );
   assert.equal(report.bundle_id, bundle);
   assert.equal(timeline_available, true);
   await page.locator("#strip dl").waitFor();
@@ -110,10 +138,10 @@ async function checkInterval(page, pin) {
 }
 
 async function checkReviewPins(session, bundleA, bundleB) {
-  const login = await session.request.get("/auth/review", { maxRedirects: 0 });
+  const login = await session.request.get("/auth/review", { maxRedirects: 0, timeout: HTTP_TIMEOUT });
   assert.equal(login.status(), 302);
   assert.equal(login.headers().location, "/review/");
-  const me = await session.request.get("/v1/review/me");
+  const me = await session.request.get("/v1/review/me", { timeout: HTTP_TIMEOUT });
   assert.equal(me.status(), 200);
   assert.deepEqual(await me.json(), { display_name: "Fixture reviewer", role: "reviewer" });
 
@@ -186,6 +214,7 @@ async function checkCommands(browser, origin) {
       extraHTTPHeaders: { "x-traction-origin": "https://untrusted.invalid" },
       viewport: { width: 360, height: 800 },
     });
+    page.setDefaultTimeout(BROWSER_TIMEOUT);
     const response = await page.goto(origin);
     assert.equal(response.status(), 200);
     assert.equal(await page.locator("input:checked").getAttribute("value"), preferred);
@@ -204,7 +233,7 @@ async function checkCommands(browser, origin) {
       }
       assert.ok(await visible.evaluate((el) => el.getBoundingClientRect().right <= innerWidth));
     }
-    await page.close();
+    await within(CLOSE_TIMEOUT, `Closing the ${preferred} installer page`, () => page.close());
   }
 }
 
@@ -213,6 +242,7 @@ async function checkComparison(browser, origin) {
     javaScriptEnabled: false,
     viewport: { width: 360, height: 800 },
   });
+  page.setDefaultTimeout(BROWSER_TIMEOUT);
   try {
     await page.goto(origin);
     const [response] = await Promise.all([
@@ -221,7 +251,8 @@ async function checkComparison(browser, origin) {
     ]);
     assert.equal(response.status(), 200);
     assert.match(response.headers()["content-type"], /^text\/html/);
-    assert.match(await response.text(), /<h1[^>]*>Compare time trackers<\/h1>/);
+    const html = await within(HTTP_TIMEOUT, "Reading the comparison response", () => response.text());
+    assert.match(html, /<h1[^>]*>Compare time trackers<\/h1>/);
     await page.getByRole("heading", { name: "Compare time trackers" }).waitFor();
     for (const tracker of ["Traction", "Hackatime", "Kairos", "Lapse", "Lookout", "Hack Hour"]) {
       await page.getByRole("heading", { name: tracker, exact: true }).waitFor();
@@ -235,12 +266,13 @@ async function checkComparison(browser, origin) {
     await page.getByRole("link", { name: "Step 5 walkthrough log" }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   } finally {
-    await page.close();
+    await within(CLOSE_TIMEOUT, "Closing the comparison page", () => page.close());
   }
 }
 
 async function checkClient(browser, origin) {
   const page = await browser.newPage({ permissions: ["clipboard-read", "clipboard-write"] });
+  page.setDefaultTimeout(BROWSER_TIMEOUT);
   const responses = [];
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -248,7 +280,9 @@ async function checkClient(browser, origin) {
   await page.goto(origin);
   await page.locator("hc-button:visible [part=arrow]").waitFor();
   await page.locator("hc-badge [part=badge]").waitFor();
-  await page.evaluate(() => document.fonts.ready);
+  await within(BROWSER_TIMEOUT, "Waiting for landing page fonts", () =>
+    page.evaluate(() => document.fonts.ready),
+  );
   await page.setViewportSize({ width: 375, height: 800 });
   await page.getByText("Windows", { exact: true }).click();
   assert.ok(await page.getByRole("button").isVisible());
@@ -256,7 +290,9 @@ async function checkClient(browser, origin) {
   await page.getByText("Homebrew", { exact: true }).click();
   await page.getByRole("button", { name: "Copy command" }).click();
   await page.getByText("Copied!").waitFor();
-  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  const copied = await within(BROWSER_TIMEOUT, "Reading the copied command from Chromium", () =>
+    page.evaluate(() => navigator.clipboard.readText()),
+  );
   assert.equal(copied, await page.locator("fieldset code:visible").innerText());
   for (const response of responses) {
     assert.equal(new URL(response.url()).origin, origin);
@@ -297,20 +333,26 @@ async function checkCopiedCommandAfterUpgrade(command) {
     const bytes = assets.get(req.url);
     res.writeHead(bytes ? 200 : 404).end(bytes);
   });
-  mirror.listen(0, "127.0.0.1");
-  await once(mirror, "listening");
-  const base = `http://127.0.0.1:${mirror.address().port}`;
-  const download = async (path) => {
-    const response = await fetch(base + path);
-    assert.equal(response.status, 200);
-    return Buffer.from(await response.arrayBuffer());
-  };
   try {
-    // Run the copied command only against harmless loopback fixtures.
-    const run = (path) => promisify(execFile)("sh", ["-c", command.replace(url.href, base + path)], {
-      env: { PATH: "/usr/bin:/bin" },
-      timeout: 10_000,
+    await within(CLOSE_TIMEOUT, "Starting the installer mirror", () => {
+      const listening = once(mirror, "listening");
+      mirror.listen(0, "127.0.0.1");
+      return listening;
     });
+    const base = `http://127.0.0.1:${mirror.address().port}`;
+    const download = async (path) => {
+      const response = await loopback(base + path);
+      assert.equal(response.status, 200);
+      return response.body;
+    };
+    // Run the copied command only against harmless loopback fixtures.
+    const run = (path) => within(12_000, `Running the installer probe at ${path}`, () =>
+      promisify(execFile)("sh", ["-c", command.replace(url.href, base + path)], {
+        env: { PATH: "/usr/bin:/bin" },
+        timeout: 10_000,
+        killSignal: "SIGKILL",
+      }),
+    );
     await assert.rejects(run("/missing"), { code: 22, stdout: "" });
     await assert.rejects(run("/partial"), { code: 18, stdout: "" });
     assets.set("/complete", 'echo "$1"\n');
@@ -327,20 +369,65 @@ async function checkCopiedCommandAfterUpgrade(command) {
     assert.notDeepEqual(await download(next), before);
     assert.deepEqual(await download(url.pathname), before);
   } finally {
-    mirror.close();
+    const closed = new Promise((resolve) => mirror.close(resolve));
+    mirror.closeAllConnections();
+    await within(CLOSE_TIMEOUT, "Closing the installer mirror", () => closed);
   }
 }
 
+let phase = "starting standalone Next.js";
+const exitWatchdog = setTimeout(() => {
+  console.error(`[landing] Node exceeded the harness deadline while ${phase}`, process.getActiveResourcesInfo());
+  process.exit(1);
+}, 270_000).unref();
+
+function step(label, run) {
+  phase = label;
+  console.error(`[landing] ${phase}`);
+  return run();
+}
+
 const copied = await withStandalone(async (port) => {
+  phase = "waiting for the Axum fixture";
   const { origin, bundleA, bundleB } = await axumFixture(port);
-  const browser = await chromium.launch();
+  const server = await step("launching Chromium", () =>
+    chromium.launchServer({ host: "127.0.0.1", timeout: BROWSER_TIMEOUT }),
+  );
   try {
-    await checkRoutes(browser, origin, bundleA, bundleB);
-    await checkCommands(browser, origin);
-    await checkComparison(browser, origin);
-    return await checkClient(browser, origin);
+    const browser = await chromium.connect(server.wsEndpoint(), { timeout: BROWSER_TIMEOUT });
+    return await within(90_000, "Running landing browser checks", async () => {
+      await step("checking loopback routes", () => checkRoutes(origin, bundleA, bundleB));
+      await step("checking reviewer fixtures and keyboard navigation", () =>
+        checkReviewer(browser, origin, bundleA, bundleB),
+      );
+      await step("checking installer commands", () => checkCommands(browser, origin));
+      await step("checking the comparison page", () => checkComparison(browser, origin));
+      return step("checking landing hydration and clipboard", () => checkClient(browser, origin));
+    });
+  } catch (error) {
+    throw new Error(`Landing test failed while ${phase}`, { cause: error });
   } finally {
-    await browser.close();
+    const pid = server.process().pid;
+    try {
+      await step(`closing Chromium (pid ${pid})`, () =>
+        within(CLOSE_TIMEOUT, `Closing Chromium (pid ${pid})`, () => server.close()),
+      );
+    } catch (error) {
+      console.error(`[landing] ${error.message}. Forcing Chromium to exit.`);
+      await within(CLOSE_TIMEOUT, `Reaping Chromium (pid ${pid})`, () => server.kill());
+      throw error;
+    } finally {
+      phase = "stopping standalone Next.js";
+      console.error(`[landing] ${phase}`);
+    }
   }
 });
-await checkCopiedCommandAfterUpgrade(copied);
+await step("checking the copied command against the installer mirror", () =>
+  checkCopiedCommandAfterUpgrade(copied),
+);
+clearTimeout(exitWatchdog);
+// Leave enough time for idle HTTP clients to release their handles naturally.
+setTimeout(() => {
+  console.error("[landing] Assertions finished but Node is still active", process.getActiveResourcesInfo());
+  process.exit(1);
+}, 10_000).unref();

@@ -1,14 +1,26 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
+import { createInterface } from "node:readline";
+
+export async function within(ms, operation, run) {
+  let timer;
+  try {
+    return await Promise.race([
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${operation} timed out after ${ms} ms`)), ms);
+      }),
+      Promise.resolve().then(run),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function withStandalone(run, axumPort) {
   const root = await mkdtemp(join(tmpdir(), "traction-web-"));
-  let server;
   try {
     // Prove the bundle has no dependency on the checkout's node_modules or assets.
     await cp(".next/standalone", root, { recursive: true, verbatimSymlinks: true });
@@ -18,8 +30,13 @@ export async function withStandalone(run, axumPort) {
     const source = await readFile(entry, "utf8");
     const fallback = "parseInt(process.env.PORT, 10) || 3000";
     assert.ok(source.includes(fallback), "Next.js port handling changed");
-    await writeFile(entry, source.replace(fallback, "parseInt(process.env.PORT, 10)"));
-    server = spawn(process.execPath, [entry], {
+    // The IPC channel also closes when the test runner is killed, so Next
+    // cannot outlive its owner even when the runner's finally block is skipped.
+    await writeFile(entry,
+      'process.once("disconnect", () => process.exit(1));\n' +
+      source.replace(fallback, "parseInt(process.env.PORT, 10)"),
+    );
+    const server = spawn(process.execPath, [entry], {
       cwd: root,
       env: {
         HOSTNAME: "127.0.0.1",
@@ -27,21 +44,53 @@ export async function withStandalone(run, axumPort) {
         NEXT_TELEMETRY_DISABLED: "1",
         ...(axumPort && { TRACTION_AXUM_PORT: axumPort }),
       },
-      stdio: ["ignore", "pipe", "inherit"],
+      stdio: ["ignore", "pipe", "inherit", "ipc"],
     });
 
-    const logs = createInterface({ input: server.stdout, signal: AbortSignal.timeout(30_000) });
-    for await (const line of logs) {
-      console.error(line);
-      const match = line.match(/Local:\s+http:\/\/127\.0\.0\.1:(\d+)/);
-      if (match) return await run(Number(match[1]));
+    // Subscribe before the child can exit and keep draining stdout during the
+    // test and shutdown. Only the calling script owns the fixture stdout pipe.
+    const exited = new Promise((resolve, reject) => {
+      server.once("exit", (code, signal) => resolve(signal ?? code));
+      server.on("error", reject);
+    });
+    const logs = createInterface({ input: server.stdout });
+    const boundPort = new Promise((resolve) => {
+      logs.on("line", (line) => {
+        console.error(line);
+        const match = line.match(/Local:\s+http:\/\/127\.0\.0\.1:(\d+)/);
+        if (match) resolve(Number(match[1]));
+      });
+    });
+    const forceStop = () => server.kill("SIGKILL");
+    process.once("exit", forceStop);
+    try {
+      const stopped = exited.then((status) => {
+        throw new Error(`Standalone Next.js (pid ${server.pid}) exited early (${status})`);
+      });
+      const port = await within(30_000, "Waiting for standalone Next.js to bind", () =>
+        Promise.race([boundPort, stopped]),
+      );
+      return await run(port);
+    } finally {
+      try {
+        if (server.pid && server.exitCode === null && server.signalCode === null) {
+          server.kill("SIGTERM");
+          try {
+            await within(5_000, `Stopping standalone Next.js (pid ${server.pid})`, () => exited);
+          } catch (error) {
+            console.error(`[standalone] ${error.message}. Sending SIGKILL.`);
+            forceStop();
+            await within(5_000, `Reaping standalone Next.js (pid ${server.pid})`, () => exited);
+            throw error;
+          }
+        }
+      } finally {
+        logs.close();
+        server.stdout.destroy();
+        process.removeListener("exit", forceStop);
+      }
     }
-    throw new Error("Standalone server failed to start");
   } finally {
-    if (server && server.exitCode === null && server.signalCode === null) {
-      server.kill();
-      await once(server, "exit");
-    }
     await rm(root, { recursive: true, force: true });
   }
 }

@@ -9,7 +9,7 @@
     "build:release": "npm run build && node scripts/verify-release.mjs",
     "typecheck": "tsc --noEmit",
     "pretest": "npm run build",
-    "test": "cargo test -p traction-server --test landing -- --include-ignored --nocapture"
+    "test": "node --test scripts/standalone.test.mjs && cargo test -p traction-server --test landing -- --include-ignored --nocapture"
   },
   "dependencies": {
     "@traction/ui": "*",

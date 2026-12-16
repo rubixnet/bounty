@@ -267,8 +267,12 @@ jobs:
           npm run build -w apps/web
           npm exec -- playwright install --with-deps chromium --only-shell
       - name: Test the landing and comparison pages in Chromium
-        run: cargo test -p traction-server --test landing -- --include-ignored --nocapture
+        timeout-minutes: 6
+        run: |
+          (cd apps/web && node --test scripts/standalone.test.mjs)
+          cargo test -p traction-server --test landing -- --include-ignored --nocapture
       - name: Test browser sign-in, Project controls and the live dashboard
+        timeout-minutes: 10
         run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture --test-threads=1
 
       - name: Record packaged web verification

@@ -148,6 +148,7 @@ def verify_web_source_links():
         subprocess.run([
             "curl", "--disable", "--fail", "--silent", "--show-error", "--head", "--location",
             "--proto", "=https", "--proto-redir", "=https", "--max-time", "30",
+            "--retry", "2", "--retry-delay", "1", "--retry-max-time", "90",
             url,
         ], stdout=subprocess.DEVNULL, check=True)
 
