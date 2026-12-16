@@ -113,7 +113,7 @@ describe("V1 hooks", () => {
     assert.equal(by("session_start").body.cwd, "/proj/sub");
     assert.deepEqual(
       { ...by("prompt").body, ts: 0 },
-      { major: 1, kind: "prompt", session_id: "s1", message_id: "m1", cwd: "/proj/sub", model_id: "opus", provider_id: "anthropic", prompt: "hello\nworld", ts: 0 },
+      { major: 1, kind: "prompt", session_id: "s1", message_id: "m1", cwd: "/proj/sub", model_id: "opus", provider_id: "anthropic", prompt: "hello\nworld", ts: 0, pid: process.pid },
     );
     assert.equal(by("tool_post").body.exit_code, 3);
     assert.equal(by("tool_pre").body.call_id, "c1");

@@ -8,6 +8,8 @@
 
 **Scope:** [Step 6 spec](../spec.md#web-privacy-and-expansion). Work one ticket at a time in the same checkout. Run Cargo invocations serially.
 
+**Verification record:** [T3 Code ancestry attribution](../../../docs/t3-attribution.md#ticket-25-evidence).
+
 ## Acceptance criteria
 
 - [ ] Demonstrate a real T3-orchestrated supported child working in a linked Git worktree. Resolve parent-process ancestry and the canonical repo with existing hardened read-only Git plumbing. Route observations to one Project.

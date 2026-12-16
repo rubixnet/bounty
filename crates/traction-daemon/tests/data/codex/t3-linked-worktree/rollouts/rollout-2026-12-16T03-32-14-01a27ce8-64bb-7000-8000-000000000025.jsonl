@@ -1,0 +1,5 @@
+{"timestamp":"2026-12-16T03:32:14.736Z","type":"session_meta","payload":{"id":"01a27ce8-64bb-7000-8000-000000000025","timestamp":"2026-12-16T03:32:14.736Z","cwd":"<REPO>","originator":"T3 Code","cli_version":"0.175.0","source":"vscode","model_provider":"traction-fixture"}}
+{"timestamp":"2026-12-16T03:32:14.742Z","type":"event_msg","payload":{"type":"task_started","turn_id":"01a27ce8-64bb-7000-8000-000000000125"}}
+{"timestamp":"2026-12-16T03:32:14.748Z","type":"turn_context","payload":{"turn_id":"01a27ce8-64bb-7000-8000-000000000125","cwd":"<REPO>","model":"fixture-model"}}
+{"timestamp":"2026-12-16T03:32:14.751Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"TRACTION-CANARY-t3-linked-worktree"}]}}
+{"timestamp":"2026-12-16T03:32:19.799Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"01a27ce8-64bb-7000-8000-000000000125","duration_ms":5057}}

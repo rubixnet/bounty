@@ -1,0 +1,13 @@
+{
+  "scenario": "t3-linked-worktree",
+  "codex_version": "0.175.0",
+  "t3_version": "0.1.16",
+  "captured_at": "2026-12-16",
+  "os": "macos",
+  "os_release": "26.5.2",
+  "simulated": false,
+  "note": "Reduced to the replayable lifecycle records of a real T3 Code app-server turn in a linked worktree. The loopback provider, identifiers, paths and prompt are synthetic.",
+  "originators": ["T3 Code"],
+  "thread_ids": ["01a27ce8-64bb-7000-8000-000000000025"],
+  "rollouts": ["rollout-2026-12-16T03-32-14-01a27ce8-64bb-7000-8000-000000000025.jsonl"]
+}

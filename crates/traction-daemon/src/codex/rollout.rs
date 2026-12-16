@@ -60,10 +60,9 @@ const MAX_OPEN_CALLS: usize = 1024;
 /// `originator` values that are Codex Desktop.
 const DESKTOP_ORIGINATORS: [&str; 3] = ["Codex Desktop", "codex_desktop", "codex_work_desktop"];
 
-/// Every other `originator` codex-rs (`rust-v0.171.0`) is known to write;
-/// all map to `codex-cli`, and anything else is logged (by reason code)
-/// each time a rollout's session is learned.
-const CLI_ORIGINATORS: [&str; 9] = [
+/// Other known Codex originators, including the T3 Code app-server client.
+/// The originator selects the Harness. Process evidence decides ancestry.
+const CLI_ORIGINATORS: [&str; 10] = [
     "codex_cli_rs",
     "codex-tui",
     "codex-cli",
@@ -73,6 +72,7 @@ const CLI_ORIGINATORS: [&str; 9] = [
     "codex_sdk_py",
     "codex_app_server",
     "codex_mcp_server",
+    "T3 Code",
 ];
 
 /// Built-in local model providers (`model_provider`).

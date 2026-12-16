@@ -49,6 +49,7 @@ mod storage;
 mod submit;
 mod symbol_index;
 mod sync;
+mod t3;
 mod tail;
 mod token;
 mod watcher;

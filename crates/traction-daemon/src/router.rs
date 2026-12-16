@@ -70,6 +70,7 @@ use crate::storage::{
     SessionRow, StoredRegistry, TailedBatch, TailerStartRow, TranscriptOffset, WriteOp,
     final_alias,
 };
+use crate::t3::{self, Orchestrator, PluginProcess};
 use crate::writer::WriterSender;
 
 /// How long a folder's resolution is reused before Git is asked again.
@@ -742,7 +743,7 @@ impl Router {
     }
 
     /// Routes `event` and queues it for the writer.
-    fn handle_event(&mut self, event: TractionEvent) {
+    fn handle_event(&mut self, event: TractionEvent, process: Option<PluginProcess>) {
         // Device Pause drops the event before anything learns from it: no
         // window, session or hook coverage (see `Self::device_paused`).
         if self.live_device_paused(event.timestamp_ms) {
@@ -770,20 +771,26 @@ impl Router {
             return;
         }
         self.note_hook(&event);
-        if let Some(row) = self.routed_row(event) {
+        let parent = process.and_then(|process| t3::plugin_ancestor(process, event.timestamp_ms));
+        if let Some(row) = self.routed_row(event, parent) {
             self.write(WriteOp::Event(Box::new(row)));
         }
     }
 
     /// Routes `event`, feeds it to the attribution windows and converts it
     /// to a row. `None` when it is dropped.
-    fn routed_row(&mut self, event: TractionEvent) -> Option<EventRow> {
+    fn routed_row(
+        &mut self,
+        event: TractionEvent,
+        parent: Option<Orchestrator>,
+    ) -> Option<EventRow> {
         if event.event_type == EventType::SessionStart
             && let (Some(harness), Some(session)) = (event.harness_id, &event.session_id)
         {
             self.started.insert((harness, session.clone()));
         }
-        let event = self.route(event)?;
+        let mut event = self.route(event)?;
+        t3::annotate(&mut event, parent, &self.secret);
         self.windows
             .observe(&event, u64::try_from(now_ms()).unwrap_or_default());
         if self.is_paused(&event) {
@@ -847,7 +854,7 @@ impl Router {
     /// (Claude Code records one only when no hook handled it), and its
     /// write is queued before the offset that passes it.
     fn handle_tailed(&mut self, items: Vec<TailedItem>, offset: TranscriptOffset) {
-        let rows = self.route_tailed(items);
+        let rows = self.route_tailed(items, Some(&offset));
         self.write(WriteOp::Tailed(TailedBatch {
             events: rows,
             offset,
@@ -857,7 +864,7 @@ impl Router {
     /// Routes what the OpenCode DB poller read from one table set, like
     /// [`Self::handle_tailed`], with the set's new cursor in the same write.
     fn handle_polled(&mut self, items: Vec<TailedItem>, cursor: PollCursor) {
-        let rows = self.route_tailed(items);
+        let rows = self.route_tailed(items, None);
         self.write(WriteOp::Polled(PolledBatch {
             events: rows,
             cursor,
@@ -866,15 +873,39 @@ impl Router {
 
     /// The rows a tailed or polled batch keeps, in order. A recorded pause
     /// command is applied (and its write queued) on the way.
-    fn route_tailed(&mut self, items: Vec<TailedItem>) -> Vec<EventRow> {
+    fn route_tailed(
+        &mut self,
+        items: Vec<TailedItem>,
+        log: Option<&TranscriptOffset>,
+    ) -> Vec<EventRow> {
         let mut rows = Vec::with_capacity(items.len());
+        let mut evidence = None;
         for item in items {
             match item {
                 TailedItem::Event(event) => {
-                    if !self.device_paused(&event)
-                        && self.keeps_tailed(&event)
-                        && let Some(row) = self.routed_row(*event)
-                    {
+                    if self.device_paused(&event) || !self.keeps_tailed(&event) {
+                        continue;
+                    }
+                    let parent = log.and_then(|log| {
+                        let age = crate::clock::now_ms().checked_sub(event.timestamp_ms)?;
+                        if age > t3::LIVE_LOG_MS {
+                            return None;
+                        }
+                        let (parent, first_proven_ms) = *evidence.get_or_insert_with(|| {
+                            (
+                                t3::log_ancestor(
+                                    log.harness_id,
+                                    &log.file_identity,
+                                    event.timestamp_ms,
+                                ),
+                                event.timestamp_ms,
+                            )
+                        });
+                        (event.timestamp_ms >= first_proven_ms)
+                            .then_some(parent)
+                            .flatten()
+                    });
+                    if let Some(row) = self.routed_row(*event, parent) {
                         rows.push(row);
                     }
                 }
@@ -1062,7 +1093,7 @@ fn pin_key(common_dir: &Path) -> String {
 pub type RegisterReply = Result<String, RegisterError>;
 
 enum RouterMessage {
-    Event(Box<TractionEvent>),
+    Event(Box<TractionEvent>, Option<PluginProcess>),
     /// A held watcher `FILE_MUTATION` whose hold just ended.
     Mutation(Box<TractionEvent>),
     Pause(Pause, oneshot::Sender<Result<(), PauseStorageError>>),
@@ -1127,7 +1158,15 @@ pub struct PauseStorageError;
 impl RouterSender {
     /// Queues an accepted event for routing and storage.
     pub fn try_route(&self, event: TractionEvent) -> Result<(), RouterBusy> {
-        self.try_send(RouterMessage::Event(Box::new(event)))
+        self.try_send(RouterMessage::Event(Box::new(event), None))
+    }
+
+    pub(crate) fn try_route_plugin(
+        &self,
+        event: TractionEvent,
+        process: Option<PluginProcess>,
+    ) -> Result<(), RouterBusy> {
+        self.try_send(RouterMessage::Event(Box::new(event), process))
     }
 
     /// Queues a Session Pause command, in order with the session's events.
@@ -1246,7 +1285,7 @@ pub fn spawn(router: Router, capacity: usize) -> io::Result<(RouterSender, Route
 fn run(mut router: Router, receiver: &Receiver<RouterMessage>) {
     for message in receiver {
         match message {
-            RouterMessage::Event(event) => router.handle_event(*event),
+            RouterMessage::Event(event, process) => router.handle_event(*event, process),
             RouterMessage::Mutation(mutation) => router.handle_mutation(*mutation),
             RouterMessage::Pause(pause, reply) => {
                 let _ = reply.send(router.handle_pause(pause));

@@ -25,6 +25,7 @@ use crate::codex::rollout::LOCAL_PROVIDERS;
 use crate::content_metrics::{self, TextMetrics};
 use crate::event_id::{derived_event_id, fresh_event_id};
 use crate::symbol_index::SymbolIndexes;
+use crate::t3::PluginProcess;
 
 /// The bus route the plugin posts to.
 pub const PLUGIN_PATH: &str = "/v1/hooks/opencode";
@@ -66,7 +67,7 @@ pub fn is_local_provider(provider_id: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginAction {
     Nothing,
-    Event(Box<TractionEvent>),
+    Event(Box<TractionEvent>, Option<PluginProcess>),
     Pause {
         action: PauseAction,
         session_id: String,
@@ -105,6 +106,10 @@ struct Payload {
     #[serde(default, deserialize_with = "lenient_integer")]
     major: Option<i64>,
     kind: String,
+    #[serde(default, deserialize_with = "lenient_integer")]
+    pid: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_integer")]
+    ts: Option<i64>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -246,6 +251,14 @@ fn map_payload(payload: Payload, received_ms: u64, symbols: &SymbolIndexes) -> P
             session_id: event.session_id.unwrap_or_default(),
             at_ms: received_ms,
         },
-        Mapping::Event(..) => PluginAction::Event(Box::new(event)),
+        Mapping::Event(..) => {
+            let process = payload.pid.and_then(|pid| {
+                Some(PluginProcess {
+                    pid: pid.try_into().ok()?,
+                    sent_ms: payload.ts?.try_into().ok()?,
+                })
+            });
+            PluginAction::Event(Box::new(event), process)
+        }
     }
 }

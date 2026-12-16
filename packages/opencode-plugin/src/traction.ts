@@ -35,9 +35,10 @@ export interface Payload {
   provider_id?: string;
   prompt?: string;
   ts: number;
+  pid?: number;
 }
 
-type Fields = Omit<Payload, "major" | "ts">;
+type Fields = Omit<Payload, "major" | "ts" | "pid">;
 
 export interface V1Input {
   directory?: string;
@@ -114,7 +115,7 @@ async function forward(major: 1 | 2, fields: Fields): Promise<boolean> {
     const token = process.env.TRACTION_TOKEN;
     if (!token) return false;
     const port = portOf();
-    const body: Payload = { major, ts: Date.now(), ...fields };
+    const body: Payload = { major, ts: Date.now(), pid: process.pid, ...fields };
     // Drop undefined keys so the body only carries fields that are present.
     for (const k of Object.keys(body) as (keyof Payload)[]) if (body[k] === undefined) delete body[k];
     const res = await fetch(`http://127.0.0.1:${port}/v1/hooks/opencode`, {

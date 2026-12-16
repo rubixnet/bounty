@@ -704,6 +704,7 @@ fn originators_pick_the_harness_and_local_providers_are_local_models() {
         ("codex_desktop", "openai", "codex-desktop", "cloud_api"),
         ("codex_work_desktop", "openai", "codex-desktop", "cloud_api"),
         ("codex_cli_rs", "openai", "codex-cli", "cloud_api"),
+        ("T3 Code", "openai", "codex-cli", "cloud_api"),
         ("some_future_client", "openai", "codex-cli", "cloud_api"),
         ("codex_exec", "ollama", "codex-cli", "local_model"),
         ("codex_exec", "lmstudio", "codex-cli", "local_model"),
@@ -735,25 +736,106 @@ fn originators_pick_the_harness_and_local_providers_are_local_models() {
 }
 
 #[test]
-fn sqlite_files_under_the_sessions_folder_are_never_opened() {
+fn t3_capture_routes_to_the_canonical_project_and_retries_without_merging_sessions() {
     let mut daemon = TestDaemon::start_with(fast);
+    let home = daemon.home();
+    let repo = repo_under(&home);
+    let worktree = fixtures::worktree(&repo, &home.join("code/linked"), "t3-fixture");
+    let project = fixtures::git_id(&repo, None);
+    let day = day_folder(&home);
+    let (name, lines) = rollout("t3-linked-worktree", &worktree, &home);
+    let path = day.join(name);
+    let thread = "01a27ce8-64bb-7000-8000-000000000025";
+    let split = lines.len() - 1;
+    append_lines(&path, &lines[..split]);
+    let live = wait_for_events(&daemon, 2);
+    assert!(
+        live.iter()
+            .all(|row| row.project_id.as_deref() == Some(&project))
+    );
+    wait_for_offset(&daemon.live_db(), &path, file_len(&path));
+
+    // Completion after the daemon stops is replayed into the existing native
+    // session. The same-repo direct invocation keeps its own session.
+    daemon.shutdown();
+    append_lines(&path, &lines[split..]);
+    let (name, lines) = rollout("normal-multi-tool", &repo, &home);
+    append_lines(&day.join(name), &lines);
+    let daemon = daemon.restart_with(fast);
+    wait_for_events(&daemon, 8);
+    wait_for_offset(&daemon.live_db(), &path, file_len(&path));
+    let mut daemon = daemon.restart_with(fast);
+    let db = daemon.shutdown_and_open_db();
+    let rows = stored(&db);
+    assert_eq!(rows.len(), 8);
+    assert!(
+        rows.iter()
+            .all(|row| row.project_id.as_deref() == Some(&project))
+    );
+    assert_eq!(
+        shapes(&sessions_of(&rows, thread)),
+        vec![
+            shape("SESSION_START", None, None),
+            shape("PROMPT_SUBMIT", None, None),
+            shape("TURN_END", Some("completed"), None),
+        ]
+    );
+    assert_eq!(
+        sessions_of(&rows, "01a232f6-5b64-7a33-bb63-685f99c9ea37").len(),
+        5
+    );
+    let attributed: i64 = db
+        .query_row(
+            "SELECT count(*) FROM traction_event WHERE parent_orchestrator_id LIKE 't3:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attributed, 0, "replay has no live process evidence");
+    assert_eq!(
+        common::sentinel_hits_in_tables(&db, "TRACTION-CANARY-t3-linked-worktree"),
+        0
+    );
+}
+
+#[test]
+fn codex_and_t3_sqlite_canaries_are_outside_the_rollout_reader() {
+    let mut daemon = TestDaemon::start_with(fast);
+    daemon.shutdown();
     let home = daemon.home();
     let repo = repo_under(&home);
     let day = day_folder(&home);
     let planted = [
+        home.join(".codex").join("state_5.sqlite"),
         home.join(".codex").join("sessions").join("state_5.sqlite"),
         day.join("rollout-2026-12-02T00-00-00-x.sqlite"),
         day.join("rollout-2026-12-02T00-00-00-x.sqlite-wal"),
+        home.join("statev2.sqlite"),
     ];
     for path in &planted {
         fs::write(path, b"SQLite format 3\0").expect("planted file");
-        // No read permission: opening it would fail (and be noticed).
-        #[cfg(unix)]
+        // On macOS, an unexpected open should fail without exposing the file.
+        // On Linux, use readable canaries so inotify reports any actual open.
+        #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod");
         }
     }
+    #[cfg(target_os = "linux")]
+    let (mut watcher, opens, barrier) = {
+        use notify::{Config, EventKindMask, InotifyWatcher, RecursiveMode, Watcher};
+        let barrier = home.join("open-watch-control");
+        fs::write(&barrier, b"control").unwrap();
+        let (send, opens) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+        let config = Config::default().with_event_kinds(EventKindMask::ACCESS_OPEN);
+        let mut watcher = InotifyWatcher::new(send, config).unwrap();
+        for path in planted.iter().chain(std::iter::once(&barrier)) {
+            watcher.watch(path, RecursiveMode::NonRecursive).unwrap();
+        }
+        (watcher, opens, barrier)
+    };
+    let mut daemon = daemon.restart_with(fast);
     let (name, lines) = rollout("normal-multi-tool", &repo, &home);
     let path = day.join(name);
     append_lines(&path, &lines);
@@ -769,6 +851,24 @@ fn sqlite_files_under_the_sessions_folder_are_never_opened() {
         )]
     );
     daemon.shutdown();
+    #[cfg(target_os = "linux")]
+    {
+        use notify::Watcher;
+        fs::File::open(&barrier).unwrap();
+        let event = opens.recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(event.paths, vec![barrier], "a database canary was opened");
+        for path in &planted {
+            watcher.unwatch(path).unwrap();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for path in &planted {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for path in planted {
+        assert_eq!(fs::read(path).unwrap(), b"SQLite format 3\0");
+    }
 }
 
 /// Codex may rename and delete a rollout while the daemon reads it; on

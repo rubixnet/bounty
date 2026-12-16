@@ -1,8 +1,9 @@
 # Codex fixtures
 
-Real Codex rollouts, captured from the real `codex exec` CLI with synthetic prompts on a
-throwaway Git repo. The Codex rollout tailer tests (`tests/codex_rollouts.rs`) build on them.
-They never come from anyone's real work.
+Codex rollouts captured with synthetic prompts on throwaway Git repos. Most are from
+`codex exec`. The `t3-linked-worktree` fixture uses lifecycle records from Codex app-server
+under T3 Code with a loopback provider. See the [capture evidence](../../../../../docs/t3-attribution.md#ticket-25-evidence).
+The Codex rollout tailer tests (`tests/codex_rollouts.rs`) replay the captures.
 
 ## Usage
 

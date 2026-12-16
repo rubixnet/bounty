@@ -556,7 +556,7 @@ impl Bus {
                     PauseAction::Resume => r#"{"resumed":true}"#,
                 }));
             }
-            PluginAction::Event(event) => self.router.try_route(*event),
+            PluginAction::Event(event, process) => self.router.try_route_plugin(*event, process),
         };
         if queued.is_err() {
             let count = self.dropped_hooks.fetch_add(1, Ordering::Relaxed) + 1;
