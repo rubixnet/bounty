@@ -63,7 +63,14 @@ async function readPublic(page, origin, userId, handle, projects, total, forbidd
   assert.equal(api.status(), missing ? 404 : 200);
   noStore(api);
   expectPublicText(await api.text());
-  assert.deepEqual(await api.json(), missing ? { error: "not_found" } : { handle, projects, totals: total });
+  assert.deepEqual(await api.json(), missing ? { error: "not_found" } : {
+    handle, projects, totals: total,
+    progress: {
+      as_of_day_ms: projects.length ? Date.UTC(2026, 10, 30) : null,
+      deep_flow_streak_days: 0,
+      comfort_zone_growth: null,
+    },
+  });
 
   const legacy = await page.request.get(`${origin}/v1/users/${userId}/projects`);
   assert.equal(legacy.status(), 200);

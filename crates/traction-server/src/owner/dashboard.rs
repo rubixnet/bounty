@@ -17,6 +17,7 @@ use crate::craft::{Craft, project_craft_in};
 use crate::error::ApiError;
 use crate::fanout::{Totals, next_event};
 use crate::merge::project_totals_in;
+use crate::progress::{Progress, progress_in};
 use crate::store::read_snapshot;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -30,6 +31,7 @@ pub(crate) struct Dashboard {
     display_name: String,
     totals: Totals,
     projects: Vec<Project>,
+    progress: Progress,
 }
 
 #[derive(Serialize)]
@@ -53,6 +55,7 @@ pub(crate) async fn snapshot(state: &AppState, owner: OwnerSession) -> Result<Da
     let aliases = aliases::load(&mut *tx, &owner.user_id).await?;
     let by_project = project_totals_in(&mut tx, &owner.user_id, &aliases, None).await?;
     let mut craft = project_craft_in(&mut tx, &owner.user_id, &aliases, None).await?;
+    let progress = progress_in(&mut tx, &owner.user_id, None).await?;
     tx.commit().await?;
     let projects = rows
         .into_iter()
@@ -68,6 +71,7 @@ pub(crate) async fn snapshot(state: &AppState, owner: OwnerSession) -> Result<Da
         display_name: owner.display_name,
         totals: Totals::sum(by_project.values()),
         projects,
+        progress,
     })
 }
 

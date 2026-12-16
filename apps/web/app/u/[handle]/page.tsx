@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { BuildStory } from "../../build-story";
+import { WorkProgress, type Progress } from "../../progress";
 
 export const metadata: Metadata = { title: "Traction — Public profile" };
 export const dynamic = "force-dynamic";
@@ -18,6 +19,7 @@ type PublicProfile = {
     verification_loop_minute_start_ms?: number;
   } & PublicTotals)[];
   totals: PublicTotals;
+  progress: Progress;
 };
 
 async function readProfile(handle: string): Promise<PublicProfile> {
@@ -47,6 +49,7 @@ export default async function Profile({ params }: { params: Promise<{ handle: st
       <h1 className="mt-4 break-words text-title leading-tight tracking-tight">{profile.handle}</h1>
       <p className="text-md text-muted">Logged Human Active Time</p>
       <p className="text-lg font-bold">{seconds.format(profile.totals.human_active_sec)}</p>
+      <WorkProgress progress={profile.progress} />
       <h2 className="mt-6 text-lg font-bold">Shared Projects</h2>
       {profile.projects.length === 0 ? (
         <p className="text-muted">No shared Projects yet.</p>

@@ -16,6 +16,7 @@ use crate::error::ApiError;
 use crate::fanout::Totals;
 use crate::github::valid_repo_name;
 use crate::merge::project_totals_in;
+use crate::progress::{Progress, progress_in};
 use crate::store::read_snapshot;
 
 #[derive(sqlx::FromRow)]
@@ -133,6 +134,8 @@ pub(crate) struct PublicProfile {
     handle: String,
     pub(crate) projects: Vec<PublicProject>,
     totals: PublicTotals,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<Progress>,
 }
 
 pub(crate) enum AccountLookup<'a> {
@@ -146,7 +149,7 @@ pub(crate) async fn public_profile(
 ) -> Result<Option<PublicProfile>, sqlx::Error> {
     let mut tx = read_snapshot(pool).await?;
     // The legacy Projects list serves names and time only.
-    let include_story = matches!(account, AccountLookup::Handle(_));
+    let by_handle = matches!(account, AccountLookup::Handle(_));
     let (query, value) = match account {
         AccountLookup::Handle(handle) => (
             "SELECT id, public_handle FROM users WHERE profile_public AND public_handle = $1",
@@ -171,6 +174,7 @@ pub(crate) async fn public_profile(
         handle,
         projects: Vec::new(),
         totals: PublicTotals::default(),
+        progress: by_handle.then(Progress::default),
     };
     if !groups.is_empty() {
         let allowed: Vec<_> = groups
@@ -178,7 +182,8 @@ pub(crate) async fn public_profile(
             .flat_map(|g| g.members.iter().cloned())
             .collect();
         let mut totals = project_totals_in(&mut tx, &user_id, &aliases, Some(&allowed)).await?;
-        let mut craft = if include_story {
+        let mut craft = if by_handle {
+            profile.progress = Some(progress_in(&mut tx, &user_id, Some(&allowed)).await?);
             project_craft_in(&mut tx, &user_id, &aliases, Some(&allowed)).await?
         } else {
             BTreeMap::new()

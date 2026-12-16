@@ -47,7 +47,82 @@ async function readDashboard(page, origin, options, expected) {
   return data.projects;
 }
 
-async function exercise({ origin, owner }, synchronize) {
+function progress(as_of_day_ms, deep_flow_streak_days, comfort_zone_growth = null) {
+  return { as_of_day_ms, deep_flow_streak_days, comfort_zone_growth };
+}
+
+async function checkProgress(browser, owner, origin, day, synchronize) {
+  const { hidden } = await synchronize("progress-history");
+  const settings = await (await owner.request.get(origin + "/api/owner/visibility")).json();
+  const profilePath = `/u/${settings.handle}`;
+  const profileApi = `/api/public/profiles/${settings.handle}`;
+  const ownerSsr = await browser.newPage({
+    javaScriptEnabled: false,
+    storageState: await owner.context().storageState(),
+  });
+  const reader = await browser.newPage({ javaScriptEnabled: false });
+  const earlier = (days) => day - days * 86_400_000;
+  const firstDays = progress(earlier(3), 0);
+  const returned = progress(day, 1, { baseline_per_mille: 333, observation_per_mille: 395 });
+  const withHidden = progress(day, 2, { baseline_per_mille: 333, observation_per_mille: 566 });
+
+  async function read(page, path, apiPath, expected, streak, growth) {
+    const html = await page.goto(origin + path);
+    assert.equal(html.status(), 200);
+    noStore(html);
+    const flow = page.getByRole("region", { name: "Deep-flow streak" });
+    const comfort = page.getByRole("region", { name: "Comfort-zone growth" });
+    assert.ok(await flow.getByText(streak, { exact: true }).isVisible());
+    assert.ok(await comfort.getByText(growth, { exact: true }).isVisible());
+    assert.equal(await page.locator("time[datetime]").last().getAttribute("datetime"),
+      new Date(expected.as_of_day_ms).toISOString().slice(0, 10));
+    const api = await page.request.get(origin + apiPath);
+    noStore(api);
+    assert.deepEqual((await api.json()).progress, expected);
+    return html.text();
+  }
+
+  await read(reader, profilePath, profileApi, firstDays, "No recorded streak.", "Insufficient evidence.");
+  await synchronize("progress-gap");
+  await read(reader, profilePath, profileApi, firstDays, "No recorded streak.", "Insufficient evidence.");
+  await synchronize("progress-overlap");
+  await read(reader, profilePath, profileApi, firstDays, "No recorded streak.", "Insufficient evidence.");
+  await read(ownerSsr, "/dashboard", dashboardPath, progress(earlier(1), 1), "1 day", "Insufficient evidence.");
+
+  await synchronize("progress-return");
+  await owner.getByRole("region", { name: "Comfort-zone growth" })
+    .getByText("+23.3 percentage points", { exact: true }).waitFor();
+  const publicRead = () => read(reader, profilePath, profileApi, returned, "1 day", "+6.2 percentage points");
+  const ownerRead = () => read(ownerSsr, "/dashboard", dashboardPath, withHidden, "2 days", "+23.3 percentage points");
+  const beforeSharing = await publicRead();
+  await ownerRead();
+  const ownerRegions = await ownerSsr.locator("section[aria-labelledby='deep-flow'], section[aria-labelledby='comfort-growth']").allTextContents();
+  await ownerRead();
+  assert.deepEqual(await ownerSsr.locator("section[aria-labelledby='deep-flow'], section[aria-labelledby='comfort-growth']").allTextContents(),
+    ownerRegions);
+
+  await synchronize("progress-publish");
+  await read(reader, profilePath, profileApi, withHidden, "2 days", "+23.3 percentage points");
+  const publishedFlight = await reader.request.get(origin + profilePath, { headers: { RSC: "1" } });
+  assert.ok((await publishedFlight.text()).includes("+23.3 percentage points"));
+
+  const withdrawn = await owner.request.post(`${origin}/api/owner/visibility/projects/${encodeURIComponent(hidden)}`, {
+    headers: { Origin: origin, "X-CSRF-Token": settings.csrf_token },
+    data: { share_on_profile: false },
+  });
+  assert.equal(withdrawn.status(), 204);
+  const afterWithdrawal = await publicRead();
+  const flight = await reader.request.get(origin + profilePath, { headers: { RSC: "1" } });
+  noStore(flight);
+  assert.match(flight.headers()["content-type"], /^text\/x-component/);
+  for (const content of [beforeSharing, afterWithdrawal, await flight.text()]) {
+    assert.ok(content.includes("+6.2 percentage points"));
+    excludes(content, ["+23.3 percentage points", "Extra-progress", "Private progress folder", hidden]);
+  }
+  await ownerRead();
+}
+
+async function exercise({ origin, owner, day }, synchronize) {
   const browser = await chromium.launch();
   try {
     const noJs = await browser.newPage({ javaScriptEnabled: false });
@@ -70,6 +145,8 @@ async function exercise({ origin, owner }, synchronize) {
     await signIn(noJs, origin);
     await renderedTotals(noJs, ["0s", "0s", "0s"]);
     assert.ok(await noJs.getByText("No synced work yet.").isVisible());
+    assert.ok(await noJs.getByText("No synced Human Active Time yet.").isVisible());
+    assert.ok(await noJs.getByText("Insufficient evidence.").isVisible());
     assert.ok(await noJs.getByText("Projects appear here as your devices sync.").isVisible());
     await signIn(page, origin);
     await page.getByRole("status").getByText("Live", { exact: true }).waitFor();
@@ -197,6 +274,7 @@ async function exercise({ origin, owner }, synchronize) {
       handle,
       projects: [{ project_name: "Dashboard-public", ...totals(140, 70, 80) }],
       totals: totals(140, 70, 80),
+      progress: progress(day, 0),
     };
     assert.deepEqual(await publicApi.json(), publicControl);
     const { minute } = await synchronize("craft");
@@ -263,6 +341,7 @@ async function exercise({ origin, owner }, synchronize) {
     await anonymous.getByText("Retried after a change", { exact: true }).waitFor();
     const legacy = await anonymous.request.get(`${origin}/v1/users/${owner}/projects`);
     assert.ok((await legacy.json()).projects.every((p) => p.verification_loop_minute_start_ms === undefined));
+    await checkProgress(browser, other, origin, day, synchronize);
   } finally {
     await browser.close();
   }

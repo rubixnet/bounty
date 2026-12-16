@@ -1,14 +1,14 @@
 //! Browser renders and reconnects through the packaged web app and real ingest.
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use serde_json::json;
 use traction_core::sync::{SyncMode, TimelineMark};
 use traction_core::{
-    AttributionSource, EndReason, EventType, HarnessId, MetricsOnly, MutationKind, NetworkClass,
-    PresenceMinute, RollupInput, SCHEMA_VERSION, TRACTION_RULES_1, TelemetryTier, TractionEvent,
-    rollup, uuid_v7,
+    AttributionSource, EndReason, EventType, HarnessId, MINUTE_MS, MetricsOnly, MutationKind,
+    NetworkClass, PresenceMinute, RollupInput, SCHEMA_VERSION, StruggleAxes, TRACTION_RULES_1,
+    TelemetryTier, TractionEvent, WorkBucket, rollup, uuid_v7,
 };
 use traction_server::config::{Config, ServerConfig};
 
@@ -18,6 +18,142 @@ use crate::common::{self, PROJECT, idp};
 
 const HIDDEN: &str = "dir:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const CRAFT_WINDOW: u64 = WINDOW + 120_000;
+const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+const DAY: u64 = WINDOW / DAY_MS * DAY_MS;
+
+fn active_minutes(start: u64, count: u64, seconds: u32, axes: StruggleAxes) -> Vec<WorkBucket> {
+    (0..count)
+        .map(|minute| {
+            let mut bucket = common::bucket(start + minute * MINUTE_MS, seconds);
+            bucket.struggle_axes = axes;
+            bucket
+        })
+        .collect()
+}
+
+async fn sync_history(
+    server: &common::TestServer,
+    seed: u8,
+    token: &str,
+    seq: u64,
+    project: (&str, &str),
+    mut buckets: Vec<WorkBucket>,
+) {
+    let key = common::device_key(seed);
+    let mut request = common::heartbeat(&key, seq, 'a', WINDOW, NOW);
+    request.sync_mode = SyncMode::OfflineBuffered;
+    request.projects[0].project_id = project.0.into();
+    request.projects[0].project_name = project.1.into();
+    for bucket in &mut buckets {
+        bucket.project_id = project.0.into();
+    }
+    request.work_buckets = buckets;
+    request.activity_rollups.clear();
+    let reply = common::send_heartbeat(server, token, &request).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(body(&reply)["rejected"], json!([]));
+}
+
+async fn progress_fixture(
+    server: &common::TestServer,
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+) {
+    let owner = Owner::login(server).await;
+    let (first, _) = common::pair(server, &common::device_key(3), None).await;
+    let (second, _) = common::pair(server, &common::device_key(4), None).await;
+    let open = (PROJECT, "Progress local folder");
+    let hidden = (HIDDEN, "Private progress folder");
+    let calm = StruggleAxes {
+        comfort_delta: 1_000,
+        ..Default::default()
+    };
+    let friction = StruggleAxes {
+        friction: TRACTION_RULES_1.friction_revert_milli,
+        ..calm
+    };
+    let specific = StruggleAxes {
+        specificity: 300,
+        ..calm
+    };
+    let earlier = |days: u64| DAY - days * DAY_MS;
+
+    // Thirty consecutive minutes cross midnight, split 15/15 between days.
+    // The oldest day is outside the final baseline, and the first snapshot
+    // has too few baseline minutes even though it sees three different days.
+    let mut history = Vec::new();
+    for (ago, minutes, axes) in [
+        (37, 1, friction),
+        (36, 10, friction),
+        (12, 10, calm),
+        (7, 10, calm),
+    ] {
+        history.extend(active_minutes(earlier(ago), minutes, 60, axes));
+    }
+    history.extend(active_minutes(earlier(3) - 15 * MINUTE_MS, 30, 60, calm));
+    sync_history(server, 3, &first, 0, open, history).await;
+    seed_link(
+        server,
+        &owner,
+        PROJECT,
+        (92, "fixture/Progress", false, NOW as i64),
+    )
+    .await;
+    writeln!(input, "{}", json!({"hidden": HIDDEN})).unwrap();
+
+    assert_eq!(read_line(output), "progress-gap");
+    let gap = earlier(3) + 15 * MINUTE_MS;
+    let mut history = active_minutes(gap, 1, 0, friction);
+    history.extend(active_minutes(gap + MINUTE_MS, 15, 60, calm));
+    // Later agent-only work cannot move the reference day.
+    history.extend(active_minutes(earlier(2), 1, 0, friction));
+    sync_history(server, 3, &first, 1, open, history).await;
+    writeln!(input, "null").unwrap();
+
+    assert_eq!(read_line(output), "progress-overlap");
+    // Simultaneous full rows count once. Two more simultaneous partial
+    // buckets at the gap cannot establish 60 distinct seconds.
+    let mut overlaps = active_minutes(earlier(3), 15, 60, calm);
+    overlaps.extend(active_minutes(gap, 1, 30, calm));
+    sync_history(server, 4, &second, 0, open, overlaps).await;
+    let mut partial = active_minutes(gap, 1, 30, calm);
+    partial[0].ruleset_id = "traction-rules/2".into();
+    partial[0].file_mutations = Some(0);
+    partial[0].agent_cloud_sec = Some(0);
+    sync_history(server, 3, &first, 2, open, partial).await;
+    sync_history(
+        server,
+        4,
+        &second,
+        1,
+        hidden,
+        active_minutes(earlier(1), 30, 60, friction),
+    )
+    .await;
+    writeln!(input, "null").unwrap();
+
+    assert_eq!(read_line(output), "progress-return");
+    sync_history(
+        server,
+        3,
+        &first,
+        3,
+        open,
+        active_minutes(DAY, 30, 60, specific),
+    )
+    .await;
+    writeln!(input, "null").unwrap();
+
+    assert_eq!(read_line(output), "progress-publish");
+    seed_link(
+        server,
+        &owner,
+        HIDDEN,
+        (93, "fixture/Extra-progress", false, NOW as i64),
+    )
+    .await;
+    writeln!(input, "null").unwrap();
+}
 
 fn debugging_fixture() -> traction_core::RollupOutput {
     let event = |offset, kind, metrics, manual: bool| TractionEvent {
@@ -134,7 +270,7 @@ async fn packaged_next_dashboard_renders_and_resyncs_through_axum() {
     writeln!(
         input,
         "{}",
-        json!({"origin": server.base, "owner": owner.id})
+        json!({"origin": server.base, "owner": owner.id, "day": DAY})
     )
     .unwrap();
 
@@ -240,6 +376,9 @@ async fn packaged_next_dashboard_renders_and_resyncs_through_axum() {
     )
     .await;
     writeln!(input, "null").unwrap();
+    assert_eq!(read_line(&mut output), "progress-history");
+    issuer.set_subject("hc-user-2");
+    progress_fixture(&server, &mut input, &mut output).await;
     drop(input);
     assert!(
         browser.wait().unwrap().success(),

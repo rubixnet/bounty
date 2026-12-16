@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { BuildStory } from "../../build-story";
+import { WorkProgress, type Progress } from "../../progress";
 
 type Totals = {
   human_active_sec: number;
@@ -23,6 +24,7 @@ export type DashboardData = {
   display_name: string;
   totals: Totals;
   projects: Project[];
+  progress: Progress;
 };
 
 const clocks = [
@@ -230,6 +232,7 @@ export function OwnerDashboard({ initial }: { initial: DashboardData }) {
           </div>
         )}
       </section>
+      <WorkProgress progress={dashboard.progress} />
       <section aria-labelledby="projects" className="mt-8">
         <h2 id="projects" className="mt-0 mb-4 text-lg font-bold">Projects</h2>
         {projects.length === 0 ? (
