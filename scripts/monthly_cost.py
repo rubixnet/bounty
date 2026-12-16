@@ -20,6 +20,7 @@ MONTHS = 12
 DAYS = 30
 ACTIVE_SECONDS = DAYS * 2 * 3_600
 GB = 10**9
+INGEST_P95_LIMIT_MS = 50
 EUR_USD = Fraction("1.16")
 R2_STORAGE = Fraction("0.0185")
 R2_HISTORICAL = Fraction("0.015")
@@ -112,14 +113,18 @@ def read_report(path):
         raise EvidenceError(f"{path}: {error}") from error
 
 
-def validate(report, scenario, revision, run_id=None):
-    for field in ("pass", "mixed.pass", "mixed.web.pass", "mixed.submissions.pass",
+def validate(report, scenario, revision, run_id=None, *, projection_only=False):
+    stage_pass = at(report, "pass")
+    require(stage_pass is True or (projection_only and stage_pass is False), "failed pass")
+    for field in ("mixed.pass", "mixed.web.pass", "mixed.submissions.pass",
                   "mixed.resources.full_host_counters"):
         require(at(report, field) is True, f"failed {field}")
     for field in ("mixed.web.errors", "mixed.sse.errors", "mixed.submissions.errors"):
         require(at(report, field) == [], f"failed {field}")
     require(quantity(report, "errors.count", 0) == 0, "ingest errors")
-    require(quantity(report, "ingest_ms.p95", 0, whole=False) < 50, "ingest p95 meets or exceeds 50 ms")
+    ingest_pass = quantity(report, "ingest_ms.p95", 0, whole=False) < INGEST_P95_LIMIT_MS
+    require(ingest_pass or (projection_only and stage_pass is False), "ingest p95 meets or exceeds 50 ms")
+    require(stage_pass is ingest_pass, "failed pass without an ingest latency failure")
     require(quantity(report, "server_rss_mb.peak", whole=False) < 512, "Axum RSS meets or exceeds 512 MiB")
     require(quantity(report, "scale.enrolled_devices") == MAU, "wrong fixture scale")
     require(quantity(report, "scale.peak_concurrent_devices") == 1530, "wrong peak device count")
@@ -374,10 +379,10 @@ def host_demand(mixed):
         "observed_host_memory_bytes": memory_total,
         "observed_logical_cpu_count": quantity(mixed, "settings.versions.logical_cpu_count"),
         "synchronized_axum_next_peak_rss_bytes": quantity(combined, "peak_concurrent_rss_bytes"),
-        "synchronized_axum_next_cpu_seconds": quantity(combined, "cpu_sec", whole=False),
-        "synchronized_axum_next_average_cpu_cores": quantity(combined, "average_cpu_cores", whole=False),
-        "synchronized_axum_next_peak_cpu_cores": quantity(combined, "peak_sampled_cpu_cores", whole=False),
-        "host_excluding_generator_average_cpu_cores": quantity(host, "average_cpu_cores", whole=False),
+        "synchronized_axum_next_cpu_seconds": quantity(combined, "cpu_sec", 0, whole=False),
+        "synchronized_axum_next_average_cpu_cores": quantity(combined, "average_cpu_cores", 0, whole=False),
+        "synchronized_axum_next_peak_cpu_cores": quantity(combined, "peak_sampled_cpu_cores", 0, whole=False),
+        "host_excluding_generator_average_cpu_cores": quantity(host, "average_cpu_cores", 0, whole=False),
         "host_excluding_generator_peak_cpu_cores": host_peak_cpu,
         "host_excluding_generator_peak_memory_bytes": quantity(host, "peak_used_memory_bytes"),
         "largest_device_sampled_disk_bytes_per_second": disk_peak,
@@ -549,6 +554,7 @@ def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
     old = {name: Fraction(value) for name, value in zip(LINES, scenario.old_usd)}
     total = sum(prices.values())
     baseline = sum(old.values())
+    upfront_setup_total = total + prices["setup"] * (MONTHS - 1)
     traffic_bytes = (
         usage["web"]["page_body_bytes"] + usage["web"]["sse_body_bytes"]
         + usage["non_web_body_bytes"] + r2["backup_upload_bytes_per_month"] + r2["backup_restore_bytes_per_month"]
@@ -566,6 +572,7 @@ def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
                      "backup_multiple_of_base": scenario.backup_multiple},
         "monthly_usd": total, "monthly_usd_exact": str(total),
         "monthly_delta_usd": total - baseline, "headroom_usd": scenario.cap - total,
+        "headroom_with_upfront_setup_usd": scenario.cap - upfront_setup_total,
         "ceiling_usd": scenario.cap, "price_pass": total <= scenario.cap,
         "pass": verdict(total, scenario.cap, sizing["pass"]),
         "lines": {line: {"old_usd": old[line], "new_usd": prices[line], "delta_usd": prices[line] - old[line]}
@@ -581,7 +588,7 @@ def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
             "hetzner_usd_billing": total - prices["host"] - prices["setup"]
             + Fraction(scenario.monthly_usd_excluding_ip) + IPV4_USD + Fraction(scenario.setup_usd, MONTHS),
             "steady_state_after_setup": total - prices["setup"],
-            "month_12_usage_with_upfront_setup": total + prices["setup"] * (MONTHS - 1),
+            "month_12_usage_with_upfront_setup": upfront_setup_total,
         },
         "frame_web_sse_break_even": break_even(scenario, prices, usage, r2["retained_backup_gb"]),
     }
@@ -595,10 +602,13 @@ def as_decimal(value):
         return str(Decimal(value.numerator) / value.denominator)
 
 
-def load_usage(path, scenario, revision, run_id=None):
+def load_usage(path, scenario, revision, run_id=None, *, projection_only=False):
     report, digest = read_report(path)
     try:
-        return monthly_usage(report, validate(report, scenario, revision, run_id), scenario), digest
+        mixed = validate(report, scenario, revision, run_id, projection_only=projection_only)
+        stage = {"pass": report["pass"], "ingest_p95_ms": Fraction(report["ingest_ms"]["p95"]),
+                 "ingest_p95_limit_ms": INGEST_P95_LIMIT_MS}
+        return monthly_usage(report, mixed, scenario), digest, stage
     except EvidenceError as error:
         raise EvidenceError(f"{path}: {error}") from error
 
@@ -628,27 +638,35 @@ def main():
     parser.add_argument("--peak-host-report", type=Path, help="same stage repeated on the priced peak tier")
     parser.add_argument("--base-deployment", type=Path, help="deployment details for the priced base report")
     parser.add_argument("--peak-deployment", type=Path, help="deployment details for the priced peak report")
+    parser.add_argument("--projection-only", action="store_true",
+                        help="price CI reports even if ingest latency alone failed, and always exit nonzero")
     args = parser.parse_args()
     try:
         require(re.fullmatch(r"[0-9a-f]{40}", args.revision), "expected full Git revision")
         run = re.fullmatch(r"https://github\.com/rubixnet/bounty/actions/runs/([0-9]+)", args.run_url)
         require(run, "expected a canonical Traction GitHub Actions run URL")
-        result = {"revision": args.revision, "run": args.run_url, "pricing_checked": "2026-12-16"}
+        require(not args.projection_only or not any((args.base_host_report, args.peak_host_report,
+                                                    args.base_deployment, args.peak_deployment)),
+                "projection-only mode cannot use priced-host reports or deployment details")
+        result = {"revision": args.revision, "run": args.run_url, "pricing_checked": "2026-12-16",
+                  "projection_only": args.projection_only}
         for key, scenario, path, host_path, deployment_path in (
             ("base", BASE, args.base, args.base_host_report, args.base_deployment),
             ("peak", PEAK, args.peak, args.peak_host_report, args.peak_deployment),
         ):
-            usage, digest = load_usage(path, scenario, args.revision, run.group(1))
+            usage, digest, stage = load_usage(path, scenario, args.revision, run.group(1),
+                                              projection_only=args.projection_only)
             target = target_digest = None
             deployment = deployment_digest = None
             if host_path is not None:
-                target, target_digest = load_usage(host_path, scenario, args.revision)
+                target, target_digest, _ = load_usage(host_path, scenario, args.revision)
                 require(target_digest != digest, f"{host_path}: priced-host report must come from a separate measurement")
             if deployment_path is not None:
                 deployment, deployment_digest = load_deployment(deployment_path, target_digest)
             if key == "base":
                 baseline_db = max(item["postgres"]["month_12_bytes"] for item in (usage, target or usage))
             result[key] = evaluate(scenario, usage, baseline_db, target, deployment)
+            result[key]["stage"] = stage
             result[key]["report_sha256"] = digest
             result[key]["priced_host_report_sha256"] = target_digest
             result[key]["deployment_details_sha256"] = deployment_digest

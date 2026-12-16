@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -190,6 +191,41 @@ class MonthlyCostTest(unittest.TestCase):
                 with self.assertRaisesRegex(EvidenceError, error):
                     usage_for(stage, BASE)
 
+    def test_cpu_usage_accepts_fractional_observations(self):
+        stage = synthetic_stage(BASE)
+        resources = stage["mixed"]["resources"]
+        resources["combined_axum_next"].update(cpu_sec=Decimal("0.8"),
+                                               average_cpu_cores=Decimal("0.3529058"),
+                                               peak_sampled_cpu_cores=Decimal("0.75"))
+        resources["host_excluding_generator_estimate"]["average_cpu_cores"] = Decimal("0.65")
+        usage = usage_for(stage, BASE)["host_demand"]
+        self.assertEqual(usage["synchronized_axum_next_cpu_seconds"], Fraction("0.8"))
+        self.assertEqual(usage["synchronized_axum_next_average_cpu_cores"], Fraction("0.3529058"))
+        self.assertEqual(usage["synchronized_axum_next_peak_cpu_cores"], Fraction("0.75"))
+        self.assertEqual(usage["host_excluding_generator_average_cpu_cores"], Fraction("0.65"))
+        resources["combined_axum_next"]["average_cpu_cores"] = 0
+        self.assertEqual(usage_for(stage, BASE)["host_demand"]["synchronized_axum_next_average_cpu_cores"], 0)
+        resources["combined_axum_next"]["average_cpu_cores"] = Decimal("-0.01")
+        with self.assertRaisesRegex(EvidenceError, "invalid average_cpu_cores"):
+            usage_for(stage, BASE)
+
+    def test_projection_only_keeps_other_stage_checks(self):
+        for change, error in (
+            (lambda r: r["ingest_ms"].update(p95=49), "failed pass without an ingest latency failure"),
+            (lambda r: r.update({"pass": True}), "ingest p95"),
+            (lambda r: r["errors"].update(count=1), "ingest errors"),
+            (lambda r: r["mixed"].update({"pass": False}), "failed mixed.pass"),
+            (lambda r: r["ingest_ms"].update(requests=1), "incomplete ingest requests"),
+            (lambda r: r["server_rss_mb"].update(peak=512), "Axum RSS"),
+        ):
+            with self.subTest(error=error):
+                stage = synthetic_stage(PEAK)
+                stage["pass"] = False
+                stage["ingest_ms"]["p95"] = 50
+                change(stage)
+                with self.assertRaisesRegex(EvidenceError, error):
+                    validate(stage, PEAK, REVISION, RUN_ID, projection_only=True)
+
     def test_capacity_failure_prevents_a_cost_pass(self):
         usage = usage_for(synthetic_stage(BASE), BASE)
         db = usage["postgres"]["month_12_bytes"]
@@ -271,6 +307,40 @@ class MonthlyCostTest(unittest.TestCase):
             self.assertEqual(completed.returncode, 2, completed.stderr)
             self.assertEqual(completed.stdout, "")
             self.assertIn("base.json", completed.stderr)
+
+    def test_cli_projects_failed_latency_stage_with_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, peak = Path(tmp) / "base.json", Path(tmp) / "peak.json"
+            base.write_text(json.dumps(synthetic_stage(BASE)))
+            peak_stage = synthetic_stage(PEAK)
+            peak_stage["pass"] = False
+            peak_stage["ingest_ms"]["p95"] = 866.717
+            peak.write_text(json.dumps(peak_stage))
+            command = [sys.executable, str(Path(__file__).with_name("monthly_cost.py")),
+                       "--revision", REVISION, "--run-url", f"https://github.com/rubixnet/bounty/actions/runs/{RUN_ID}",
+                       "--base", str(base), "--peak", str(peak)]
+            strict = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(strict.returncode, 2, strict.stderr)
+            self.assertEqual(strict.stdout, "")
+            self.assertIn("failed pass", strict.stderr)
+
+            command.append("--projection-only")
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            result = json.loads(completed.stdout)
+            self.assertTrue(result["projection_only"])
+            self.assertTrue(result["base"]["stage"]["pass"])
+            self.assertFalse(result["peak"]["stage"]["pass"])
+            self.assertEqual(result["peak"]["stage"]["ingest_p95_ms"], "866.717")
+            self.assertEqual(result["peak"]["report_sha256"], sha256(peak.read_bytes()).hexdigest())
+            self.assertTrue(result["peak"]["price_pass"])
+            self.assertFalse(result["peak"]["pass"])
+            self.assertLess(Decimal(result["peak"]["headroom_with_upfront_setup_usd"]), 0)
+
+            completed = subprocess.run(command + ["--peak-host-report", str(peak)],
+                                       capture_output=True, text=True, check=False)
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            self.assertIn("projection-only mode", completed.stderr)
 
 
 if __name__ == "__main__":
