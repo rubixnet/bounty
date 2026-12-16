@@ -6,6 +6,13 @@ The release candidate is **`9d6a508d8fd3314fe2b4798b93b5a8488d81e13c`**. The pas
 
 Candidate `9d6a508` passed three-OS CI, including Idle Budget and the production standalone Chromium checks through Axum. The same candidate passed all four native package builds, archive assembly and rendered source and installer link checks. The assembled `SHA256SUMS` file has SHA-256 `583f58b6cb1f7872c9c2946098261f12834f3d2264d7f5f7c5dc5f26b9505fad`. The corresponding source archive for `9d6a508` has SHA-256 `2346458cd7e6f3468e42c592d07549c92b2b81970641f0eab4301dd2debf0fb7`. [Three-OS CI](https://github.com/rubixnet/bounty/actions/runs/49815970444/attempts/2) · [Release and assembled archives][release-current]
 
+| Target for `9d6a508` | Client archive SHA-256 | Server archive SHA-256 |
+|---|---|---|
+| `x86_64-unknown-linux-gnu` | `f920ddcaa43ec36f8bac7b235a9baec0db83aebbb0f7be16f4f246cd87ef48ae` | `3d00632005f826fb18a67baab7fdd462bf2074aa7599236f606a896b71515c79` |
+| `x86_64-pc-windows-msvc` | `718d492583a71edfe889a9b5fa10bb57b11cdafe382722ad8016ac84ad06e09d` | `73568907337717a093109ffdae1b142094f27e92bc32f04c7d3e37e4d8e3e3a5` |
+| `x86_64-apple-darwin` | `d74c797404a85b6232669d1125dd12a8704d3b7ca40b6abea9e9db8d9a04f431` | `30d202ce352848ad6518035acf419a715407c156dd6a345d035d9f86fa5de4f4` |
+| `aarch64-apple-darwin` | `a17fac5ef8173119955147c72069c9f76de61172eeaf8977ca0a0fbc8f276a09` | `94e963f60441b5ad65467e83984f0ff5031486f4da3942869ac9ed400b6a321b` |
+
 | Native installer for `9d6a508` | Verification environment | Time to authenticated health |
 |---|---|---:|
 | Linux shell | Hosted CI | 0.559 s |
@@ -15,7 +22,7 @@ Candidate `9d6a508` passed three-OS CI, including Idle Budget and the production
 | Apple Silicon shell | Local native Mac, exact assembled CI archive | 1.314 s |
 | Apple Silicon Homebrew | Local native Mac, exact assembled CI archive | 2.217 s |
 
-Both local Apple Silicon lifecycles passed, including the prior-version upgrade fixture. GitHub canceled its Apple Silicon installer jobs for hosted runner capacity, and the targeted retry was queued when these local receipts were recorded. The aggregate hosted gate and publication remain open. Commit `831982f` records the cash-cap calculation and hosting plan. [Targeted Apple Silicon retry](https://github.com/rubixnet/bounty/actions/runs/49815969297/attempts/4) · [Earlier candidate run for `90f8ba9`][release-90f8]
+Both local Apple Silicon lifecycles passed, including the prior-version upgrade fixture. GitHub canceled three Apple Silicon installer attempts for hosted runner capacity. The aggregate hosted gate and publication remain open. Commit `831982f` records the cash-cap calculation and hosting plan. The later browser harness fix at `c36b777` passed three-OS CI, including the Postgres and Chromium suites and the shutdown regression. The reduced ingest smoke passed on retry at 10.864 ms p95 after an initial 122.857 ms result. [Last Apple Silicon attempt](https://github.com/rubixnet/bounty/actions/runs/49815969297/attempts/4) · [Latest code CI](https://github.com/rubixnet/bounty/actions/runs/49873790214/attempts/2) · [Hosted browser job](https://github.com/rubixnet/bounty/actions/runs/49873790214/job/153690767074) · [Earlier candidate run for `90f8ba9`][release-90f8]
 
 ### Historical complete release run
 
