@@ -9,11 +9,15 @@ The [Release workflow](../.github/workflows/release.yml) builds these targets on
 | Linux x64 | `traction-vVERSION-x86_64-unknown-linux-gnu.tar.gz` |
 | Windows x64 | `traction-vVERSION-x86_64-pc-windows-msvc.zip` |
 
-Each archive includes `traction`, the compatible `traction-daemon` executable, the separate `traction-tray` executable, and the AGPLv3 license. On Windows, executable names end in `.exe`. The `traction` and `traction-daemon` files contain the same executable. On Linux, the Tray Helper uses GTK 3 and Ayatana AppIndicator libraries. See the deployment guide for the separate `traction-server-vVERSION-<target>` archives. [Server deployment](deploy.md)
+Each archive includes `traction`, the compatible `traction-daemon` executable, the separate `traction-tray` executable, the AGPLv3 license, notices, and a revision-specific source offer. On Windows, executable names end in `.exe`. The `traction` and `traction-daemon` files contain the same executable. On Linux, the Tray Helper uses GTK 3 and Ayatana AppIndicator libraries. See the deployment guide for the separate `traction-server-vVERSION-<target>` archives. [Server deployment](deploy.md)
+
+## Corresponding source
+
+Download `traction-source-<full-commit>.tar.gz` from the same release as the binaries. Use the filename and hash in `release.json` and verify it against `SHA256SUMS`. The bundle includes the tracked source, build and installer scripts, both Cargo lockfiles, vendored Rust dependencies with their notices, and the npm lockfile. See the [source distribution policy](source-distribution.md) for the web dependency source references and notices.
 
 ## Verify before unpacking
 
-Download your archive, `SHA256SUMS` and `release.json` from the same Traction GitHub Release. Use that release as your trusted channel for the checksum manifest. Check that `release.json` identifies the version and source commit you intend to use. The manifest lists SHA-256 hashes for every archive and for `release.json`, which records the version, tag, source commit, target architecture and authenticated CLI smoke result.
+Download your archive, `SHA256SUMS` and `release.json` from the same Traction GitHub Release. Use that release as your trusted channel for the checksum manifest. Check that `release.json` identifies the version and source commit you intend to use. The manifest lists SHA-256 hashes for the native archives, the source archive, license and notices, and `release.json`. The release metadata records the version, tag, source commit, target architecture and authenticated CLI smoke result.
 
 On macOS or Linux, set `archive` to the downloaded filename. This verifies both files before opening the archive.
 
@@ -164,7 +168,7 @@ If removal fails, resolve the reported issue and repeat the preview and confirma
 
 ## Release evidence
 
-A manual workflow dispatch uploads the verified release set to Actions. Pushing a `vVERSION` tag matching the Cargo workspace version publishes the same verified files to GitHub Releases after every target passes. Each job verifies the end-user archive before extraction and runs both executable names from the archive against an isolated temporary profile. It drives Device Pause over authenticated loopback HTTP, runs the community Adapter example through `traction ingest` and HTTP, and checks SQLite for one routed row per event ID. The workflow verifies every archive again after gathering all four native results and before publication. The Actions summary and `release.json` retain each target's OS, OS version, architecture, packaged version and source commit. [Open Traction Ingestion Spec v1](open-ingestion.md)
+A manual Release dispatch produces candidate evidence in Actions. On a version tag, publication depends on the same evidence gate. Each job verifies the end-user archive before extraction and runs both executable names from the archive against an isolated temporary profile. It drives Device Pause over authenticated loopback HTTP, runs the community Adapter example through `traction ingest` and HTTP, and checks SQLite for one routed row per event ID. The workflow verifies every archive again after gathering all four native results and before publication. The Actions summary and `release.json` retain each target's OS, OS version, architecture, packaged version and source commit. [Open Traction Ingestion Spec v1](open-ingestion.md)
 
 `SHA256SUMS` covers the final archives and `release.json`. Its authenticity comes from the GitHub Release download. `release.json` records `platform_signing` for each target separately. With no credentials, macOS and Windows report `not_performed` and Linux reports `not_applicable`. The macOS linker may apply an ad hoc signature in the `not_performed` build. A signed macOS target reports `developer_id_notarized` with Apple's accepted submission ID, and a signed Windows target reports `authenticode_verified`. Each signed target records the native verification tool and all four verified executable names in `platform_verification`.
 
@@ -234,6 +238,32 @@ The Windows job installs the pinned Microsoft Artifact Signing client from NuGet
 3. Once the dispatch passes, publish through the standard matching `vVERSION` tag. The tag run builds and verifies its own artifacts. Keep credential values in Actions secrets and trusted signing sessions. CI failures report the failed stage and exit code. For an Apple rejection with a submission ID, obtain the submission log using `xcrun notarytool log` with your notary credentials in a private session. For Windows, check the account region, profile role assignment and client secret expiry in Azure.
 
 ## Local release check
+
+### Run and verify a release candidate
+
+From the reviewed checkout after its branch has been pushed, dispatch Release from that branch. The workflow reuses the CI verification matrix, including Idle Budget, and exercises the assembled archive bytes with the Linux shell, both macOS shell and Homebrew architectures, and Windows PowerShell installers. Each upgrade starts from the explicitly identified `0.0.0` fixture built from the same revision. The six reports contain authenticated Doctor results, archive hashes, signing and provenance state, and cold-install seconds against 15 seconds. Idle Budget reports contain separate daemon and Tray Helper measurements. Only the daemon has an Idle Budget threshold.
+
+```sh
+repo=rubixnet/bounty
+branch=$(git branch --show-current)
+revision=$(git rev-parse HEAD)
+gh workflow run release.yml -R "$repo" --ref "$branch"
+gh run list -R "$repo" --workflow release.yml --event workflow_dispatch --commit "$revision" \
+  --limit 5 --json databaseId,headSha,conclusion,url
+```
+
+Use the dispatch's run ID from the list and verify the full commit before downloading. Run the verifier with Python 3.12 or later from the same checkout.
+
+```sh
+run=YOUR_RUN_ID
+test "$(gh run view "$run" -R "$repo" --json headSha --jq .headSha)" = "$revision"
+gh run watch "$run" -R "$repo" --exit-status
+evidence_dir=$(mktemp -d)
+gh run download "$run" -R "$repo" --pattern "*-$revision" --dir "$evidence_dir"
+python3 scripts/release_evidence.py verify all "$revision" "$evidence_dir" "$evidence_dir/verified.json"
+```
+
+Dispatch measures downloads through local mirrors and verifies the source and installer links against assembled release assets. GitHub download latency, interactive Gatekeeper approval and production provider credentials are outside that run. The Windows installer reports whether its standard-user session had a desktop shell. A 15-second overrun remains visible in the timing report. A missing proof, hash mismatch or failing required check fails the gate.
 
 To reproduce the release check from source on a native target, use Python 3.12 or later and the pinned Rust toolchain. Install the applicable native build dependencies first. Give the build a new output directory outside the checkout.
 

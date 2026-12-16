@@ -27,6 +27,49 @@ def sha256(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def check_doctor(cli, env=None):
+    result = subprocess.run([cli, "doctor", "--json"], env=env, capture_output=True, text=True, timeout=25)
+    # Doctor also diagnoses optional Harness and desktop setup in the fixture.
+    assert result.returncode in (0, 1), result.stderr
+    report = json.loads(result.stdout)
+    assert any(check["code"] == "bus_authenticated" and check["status"] == "ok"
+               for check in report["checks"]), report
+
+
+def check_purge(cli, data, env=None):
+    # This runs only in the installer's disposable profile, after the retained
+    # data and upgrade assertions. Preserve a user file with an unowned name.
+    original_key = (data / "signing.key").read_bytes()
+    neighbor = data / "release-user-sentinel"
+    neighbor.write_bytes(b"unowned release fixture")
+    command = [cli, "uninstall", "--purge-local"]
+    subprocess.run([*command, "--dry-run"], env=env, capture_output=True, check=True, timeout=30)
+    assert (data / "signing.key").read_bytes() == original_key
+    purge = subprocess.run(command, env=env, input="PURGE\n", capture_output=True, text=True, timeout=60)
+    assert purge.returncode == 0 and "Local purge complete." in purge.stdout, purge.stderr
+    assert not (data / "traction.db").exists() and not (data / "signing.key").exists()
+    assert neighbor.read_bytes() == b"unowned release fixture"
+    return original_key
+
+
+def installer_evidence(release, name, record, fixtures):
+    expected = record["sha256"][name]
+    assert sha256(release / name) == expected, f"assembled archive hash differs for {name}"
+    evidence = {
+        "archive": name,
+        "archive_sha256": expected,
+        "platform_signing": record["platform_signing"],
+        "daemon_build_provenance": record["daemon_build_provenance"],
+    }
+    if fixtures.is_dir():
+        evidence["prior_version_fixture"] = {
+            "version": PRIOR,
+            "source_commit": record["git_commit"],
+            "description": "Rebuilt Traction daemon with an explicitly lower version using the locked source revision",
+        }
+    return evidence
+
+
 def build_fixtures(target, release, output):
     from release import ROOT, TARGETS, archive_names, homebrew_cask, verify_and_unpack, write_archive
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]

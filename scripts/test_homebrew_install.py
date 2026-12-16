@@ -26,7 +26,7 @@ from test_macos_install import (
     bus_request, harness_fixtures, launchctl, process_ids, run, wait_for,
 )
 
-from test_release_upgrade import exercise_upgrade
+from test_release_upgrade import check_doctor, check_purge, exercise_upgrade, installer_evidence
 
 TAP = "rubixnet/traction/traction"
 NAMES = ("traction", "traction-daemon", "traction-tray")
@@ -190,6 +190,7 @@ esac
     assert all((prefix / "bin" / name).is_symlink() for name in NAMES)
     assert all((prefix / "bin" / name).resolve().parent == cli.resolve().parent for name in NAMES)
     assert run(cli, "pause-status", env=env) == "Tracking"
+    check_doctor(cli, env)
     assert run(cli, "visual-proof", "status", env=env) == "visual proof: off"
     assert not any((data / name).exists() for name in ("visual_proof.json", "vault.key", "server.token"))
     token = (data / "daemon.token").read_text().strip()
@@ -260,6 +261,15 @@ esac
     assert bus_request("GET", "/v1/pause", token)[0] == 200
     assert run(control) == "unrelated package"
     assert all(path.read_bytes() == contents for path, contents in preserved.items())
+    # Exercise a clean reinstall while the LaunchAgents are still owned.
+    # The legacy upgrade fixture below deliberately removes their receipt.
+    erased_key = check_purge(cli, data, env)
+    assert not cli.is_file() and not any(path.exists() for path in jobs)
+    install(tag, env)
+    assert (data / "signing.key").read_bytes() != erased_key
+    assert all(path.read_bytes() == contents for path, contents in preserved.items())
+    assert_harnesses_record(data, (data / "daemon.token").read_text().strip(), project, rollout)
+
     if fixtures.is_dir():
         invocation = itertools.count()
 
@@ -306,6 +316,7 @@ def main():
     checksum_only = record["platform_signing"] == "not_performed"
     name = f"traction-{tag}-{target}.tar.gz"
     fixtures = args.release / "upgrade-fixtures" / target
+    evidence = installer_evidence(args.release, name, record, fixtures)
     if args.require_upgrade:
         assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
 
@@ -341,22 +352,23 @@ def main():
                         run(LAUNCHCTL, "bootout", f"{domain}/{label}")
 
     report = {
+        **evidence,
         "git_commit": manifest["git_commit"], "worktree_dirty": manifest["worktree_dirty"],
         "tag": tag, "os": platform.platform(), "arch": platform.machine(), "target": target,
         "homebrew": brew_version, "collected_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "platform_signing": record["platform_signing"],
         "quarantine": ("cleared on checksum-verified fixture executables only" if checksum_only
                        else "Homebrew default"),
-        "cold_seconds_to_authenticated_health": round(cold, 3),
+        "cold_seconds_to_authenticated_health": cold,
         "target_seconds": 15, "within_target": cold <= 15,
         "download": "cold cask/archive cache, warm Homebrew API metadata, loopback HTTP, warm runner disk, no WAN/TLS",
         "archive_bytes": (args.release / name).stat().st_size,
         "checks": ["altered cask and archive refused", "native architecture and all three executables",
-                   "authenticated HTTP health", "running daemon and Aqua Tray Helper",
+                   "authenticated HTTP health", "doctor authenticated daemon", "running daemon and Aqua Tray Helper",
                    "real Claude, OpenCode and Codex ingestion", "visual proof off and unpaired",
                    "idempotent rerun and owner-only receipt", "remove and reinstall via Homebrew",
                    "local history, device identity, edited config and unrelated cask preserved"],
     }
+    report["checks"].append("confirmed local purge and fresh identity on reinstall")
     if fixtures.is_dir():
         report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")
     args.report.write_text(json.dumps(report, indent=2) + "\n")

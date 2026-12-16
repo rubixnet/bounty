@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from threading import Thread
 import unittest
@@ -16,16 +17,21 @@ import zipfile
 
 import release_signing
 from verify_landing import verify_landing
+from release_evidence import (CI_CHECKS, INSTALLERS as INSTALLER_REPORTS, SYSTEMS, UPGRADE,
+                              verify_ci, verify_release, write)
+from release_source import SOURCE_FILES, add_bytes, source_name, verify_source
 from release import (
     ARTIFACT_PREFIX,
     INSTALLERS,
     RELEASE_DOWNLOADS,
     TARGETS,
+    ROOT,
     archive_names,
     assemble,
     build,
     package_release,
     sha256,
+    source_offer,
     shipped_executables,
     verify_and_unpack,
     write_archive,
@@ -46,6 +52,40 @@ class ReleaseTests(unittest.TestCase):
             "git_commit": "a" * 40,
             "worktree_dirty": False,
         }
+
+    def source_fixture(self, omit=None):
+        commit = self.identity["git_commit"]
+        path = self.root / source_name(commit)
+        files = {name: b"fixture" for name in SOURCE_FILES}
+        files.update({
+            "Cargo.lock": b'version = 4\n[[package]]\nname = "fixture"\nversion = "1.0.0"\n'
+                          b'source = "registry+https://example.invalid"\nchecksum = "digest"\n',
+            "crates/traction-tray/Cargo.lock": b'version = 4\npackage = []\n',
+            "SOURCE-REVISION": commit.encode("ascii"),
+            ".cargo/config.toml": b'[source.vendored-sources]\ndirectory = "vendor"\n',
+            "RUST-DEPENDENCIES.json": b'{"fixture-1.0.0":{"notices":["LICENSE"]}}',
+            "vendor/fixture-1.0.0/.cargo-checksum.json": b'{"package":"digest","files":{"src/lib.rs":"hash"}}',
+            "vendor/fixture-1.0.0/Cargo.toml": b"manifest",
+            "vendor/fixture-1.0.0/LICENSE": b"license",
+            "vendor/fixture-1.0.0/src/lib.rs": b"source",
+        })
+        with tarfile.open(path, "w:gz", pax_headers={"comment": commit}) as archive:
+            for name, contents in files.items():
+                if name != omit:
+                    add_bytes(archive, name, contents)
+        return path
+
+    def test_missing_source_item_or_revision_fails(self):
+        verify_source(self.source_fixture(), self.identity["git_commit"])
+        for name in SOURCE_FILES | {"SOURCE-REVISION", "RUST-DEPENDENCIES.json", ".cargo/config.toml"}:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing source archive"):
+                verify_source(self.source_fixture(omit=name), self.identity["git_commit"])
+        for name in ("LICENSE", "src/lib.rs"):
+            path = f"vendor/fixture-1.0.0/{name}"
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"vendored fixture-1.0.0/{name}"):
+                verify_source(self.source_fixture(omit=path), self.identity["git_commit"])
+        with self.assertRaisesRegex(ValueError, "Git metadata"):
+            verify_source(self.source_fixture(), "b" * 40)
 
     def test_changed_archive_is_rejected_before_unpacking(self):
         payload = self.root / "payload"
@@ -74,7 +114,9 @@ class ReleaseTests(unittest.TestCase):
             checksums = {}
             for name in archive_names(self.identity["version"], target):
                 artifact = folder / name
-                artifact.write_bytes(name.encode("ascii"))
+                payload = folder / "SOURCE.txt"
+                payload.write_bytes(source_offer(self.identity).encode("ascii"))
+                write_archive(artifact, {"LICENSE": ROOT / "LICENSE", "NOTICE": ROOT / "NOTICE", "SOURCE.txt": payload})
                 checksums[name] = sha256(artifact)
             (folder / "evidence.json").write_text(json.dumps({
                 **self.identity,
@@ -82,14 +124,71 @@ class ReleaseTests(unittest.TestCase):
                 "os": system,
                 "architecture": arch,
                 "authenticated_cli_smoke": "passed",
+                "daemon_build_provenance": {"state": "self_built"},
                 "platform_signing": "not_applicable" if system == "Linux" else "not_performed",
                 "sha256": checksums,
             }), encoding="utf-8")
         return downloads
 
+    def test_evidence_gate_requires_each_job_and_installer_report(self):
+        commit = self.identity["git_commit"]
+        release = self.root / f"traction-release-{commit}"
+        assemble(self.identity, self.target_evidence(), release, self.source_fixture())
+        manifest = json.loads((release / "release.json").read_text())
+        required_release = []
+        for channel, (target, removal) in INSTALLER_REPORTS.items():
+            path = self.root / f"{channel}-{commit}" / f"{channel.split('-')[0]}-install.json"
+            record = next(entry for entry in manifest["targets"] if entry["target"] == target)
+            archive = archive_names(self.identity["version"], target)[0]
+            write(path, {
+                "git_commit": commit, "worktree_dirty": False, "target": target,
+                "archive": archive, "tag": self.identity["tag"],
+                "archive_sha256": record["sha256"][archive], "archive_bytes": (release / archive).stat().st_size,
+                "platform_signing": record["platform_signing"], "daemon_build_provenance": record["daemon_build_provenance"],
+                "prior_version_fixture": {"version": "0.0.0", "source_commit": commit},
+                "checks": [UPGRADE, "doctor authenticated daemon", "authenticated HTTP health", removal,
+                           "confirmed local purge and fresh identity on reinstall"],
+                "cold_seconds_to_authenticated_health": 14, "target_seconds": 15, "within_target": True,
+            })
+            required_release.append(path)
+        links = self.root / f"release-links-{commit}" / "proof.json"
+        write(links, {"git_commit": commit, "source": manifest["corresponding_source"],
+                      "verification": "rendered links and assembled bytes"})
+        required_release.extend((links, release / source_name(commit), release / "NOTICE"))
+        required_ci = []
+        for suite, checks in CI_CHECKS.items():
+            for system in ("ubuntu-latest",) if suite == "web" else SYSTEMS:
+                folder = self.root / f"ci-{suite}-{system}-{commit}"
+                proof = folder / "proof.json"
+                write(proof, {"git_commit": commit, "system": system, "checks": checks})
+                required_ci.append(proof)
+                if suite == "web":
+                    path = folder / "web-dependencies.json"
+                    write(path, {"revision": commit, "dependencies": {"next": {}, "@hackclub/icons": {}}})
+                    required_ci.append(path)
+                if suite == "budget":
+                    path = folder / "budget-report.json"
+                    metrics = {"gated": {"peak": 10}, "recorded": {"peak": 10},
+                               "cpu": {"ratio": 0, "wall_ns": 100}, "samples": [{}, {}]}
+                    write(path, {"os": SYSTEMS[system], "pass": True, "failures": [],
+                                 "config": {"warmup_secs": 30, "window_secs": 60},
+                                 **metrics, "extra": metrics})
+                    required_ci.append(path)
+
+        for verify, required in ((verify_ci, required_ci), (verify_release, required_release)):
+            verify(self.root, commit)
+            for path in required:
+                with self.subTest(absent=path.name, artifact=path.parent.name):
+                    moved = path.rename(path.with_suffix(".missing"))
+                    try:
+                        with self.assertRaises(FileNotFoundError):
+                            verify(self.root, commit)
+                    finally:
+                        moved.rename(path)
+
     def test_manifest_covers_the_exact_archives_and_release_identity(self):
         output = self.root / "release"
-        assemble(self.identity, self.target_evidence(), output)
+        assemble(self.identity, self.target_evidence(), output, self.source_fixture())
         manifest = output / "release.json"
         identity = json.loads(manifest.read_text(encoding="utf-8"))
         self.assertEqual(identity["git_commit"], self.identity["git_commit"])
@@ -97,7 +196,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual({entry["target"] for entry in identity["targets"]}, set(TARGETS))
         sums = dict(line.split("  ")[::-1]
                     for line in (output / "SHA256SUMS").read_text().splitlines())
-        self.assertEqual(len(sums), 14)
+        self.assertEqual(len(sums), 17)
         self.assertIn("install-linux.sh", sums)
         self.assertIn("install-macos.sh", sums)
         self.assertIn("install-homebrew.sh", sums)
@@ -119,7 +218,7 @@ class ReleaseTests(unittest.TestCase):
     def test_landing_requires_the_published_distribution(self):
         mirror = self.root / "downloads-public"
         published = mirror / self.identity["tag"]
-        assemble(self.identity, self.target_evidence(), published)
+        assemble(self.identity, self.target_evidence(), published, self.source_fixture())
         scripts = self.root / "scripts"
         scripts.mkdir()
         for name in INSTALLERS:
@@ -145,6 +244,8 @@ class ReleaseTests(unittest.TestCase):
                 ("windows", f'Invoke-WebRequest -UseBasicParsing &quot;{base}/v0.1.0/install-windows.ps1&quot;'),
             ]
         ) + "</fieldset><code>traction doctor</code>"
+        source = source_name(self.identity["git_commit"])
+        page += f'<a id="corresponding-source" href="{base}/v0.1.0/{source}">Corresponding source</a>'
 
         def check(identity=self.identity, html=page):
             verify_landing(identity, html, scripts, base)
@@ -166,15 +267,17 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot download v0.0.1/SHA256SUMS"):
             check(self.identity | {"version": "0.0.1"}, page.replace("v0.1.0/", "v0.0.1/"))
         with self.assertRaisesRegex(ValueError, "revision"):
-            check(self.identity | {"git_commit": "b" * 40})
+            check(self.identity | {"git_commit": "b" * 40}, page.replace(source, source_name("b" * 40)))
+        with self.assertRaisesRegex(ValueError, "Corresponding Source link"):
+            check(html=page.replace(source, source_name("b" * 40)))
         script = scripts / "install-linux.sh"
         script.write_bytes(b"stale")
         with self.assertRaisesRegex(ValueError, "install-linux.sh differs from source"):
             check()
         shutil.copyfile(published / script.name, script)
 
-        archives = [archive_names(self.identity["version"], target)[0] for target in TARGETS]
-        for name in ("SHA256SUMS", "release.json", *INSTALLERS, "traction.rb", *archives):
+        archives = [name for target in TARGETS for name in archive_names(self.identity["version"], target)]
+        for name in ("SHA256SUMS", "release.json", *INSTALLERS, "traction.rb", "LICENSE", "NOTICE", source, *archives):
             with self.subTest(missing=name):
                 path = published / name
                 saved = path.rename(self.root / name)
@@ -207,7 +310,7 @@ class ReleaseTests(unittest.TestCase):
     def test_assembly_refuses_evidence_from_another_revision(self):
         downloads = self.target_evidence()
         with self.assertRaisesRegex(ValueError, "release identity mismatch"):
-            assemble(self.identity | {"git_commit": "b" * 40}, downloads, self.root / "release")
+            assemble(self.identity | {"git_commit": "b" * 40}, downloads, self.root / "release", self.source_fixture())
 
     def test_assembly_refuses_bytes_that_differ_from_the_smoke_tested_release(self):
         downloads = self.target_evidence()
@@ -215,7 +318,7 @@ class ReleaseTests(unittest.TestCase):
         archive, _ = archive_names(self.identity["version"], target)
         (downloads / f"{ARTIFACT_PREFIX}{target}" / archive).write_bytes(b"changed in transit")
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-            assemble(self.identity, downloads, self.root / "release")
+            assemble(self.identity, downloads, self.root / "release", self.source_fixture())
 
     def test_assembly_requires_complete_and_platform_specific_signing_evidence(self):
         downloads = self.target_evidence()
@@ -237,9 +340,9 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(bad_fields=bad_fields), tempfile.TemporaryDirectory(dir=self.root) as work:
                 record_path.write_text(json.dumps(record | bad_fields), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "invalid platform signing evidence"):
-                    assemble(self.identity, downloads, Path(work) / "release")
+                    assemble(self.identity, downloads, Path(work) / "release", self.source_fixture())
         record_path.write_text(json.dumps(record), encoding="utf-8")
-        assemble(self.identity, downloads, self.root / "release")
+        assemble(self.identity, downloads, self.root / "release", self.source_fixture())
 
 
 class ReleaseSigningTests(unittest.TestCase):
@@ -255,7 +358,8 @@ class ReleaseSigningTests(unittest.TestCase):
             (self.bin_dir / name).write_bytes(name.encode("ascii"))
         target = next(target for target, (os_name, _) in TARGETS.items() if os_name == system)
         self.archive_names = archive_names("0.1.0", target)
-        return package_release(system, credentials, self.bin_dir, self.output, *self.archive_names)
+        return package_release(system, credentials, self.bin_dir, self.output, *self.archive_names,
+                               {"version": "0.1.0", "git_commit": "a" * 40})
 
     def check_packaged_bytes(self, system, checksums, suffix):
         cli, daemon, tray, server = shipped_executables(system)
@@ -263,7 +367,7 @@ class ReleaseSigningTests(unittest.TestCase):
         for archive, members in zip(self.archive_names, ((cli, daemon, tray), (server,)), strict=True):
             self.assertEqual(checksums[archive], sha256(self.output / archive))
             verify_and_unpack(self.output / archive, checksums[archive], unpacked / archive)
-            self.assertEqual({f.name for f in (unpacked / archive).iterdir()}, {*members, "LICENSE"})
+            self.assertEqual({f.name for f in (unpacked / archive).iterdir()}, {*members, "LICENSE", "NOTICE", "SOURCE.txt"})
             for name in members:
                 source = self.bin_dir / (daemon if name == cli else name)
                 self.assertEqual((unpacked / archive / name).read_bytes(), source.read_bytes() + suffix)

@@ -56,6 +56,14 @@ pub(super) fn remove_value(kind: Kind, path: &Path) -> io::Result<()> {
 /// Windows can rename a running executable but can keep its image mapped
 /// until exit. Move it out of the installed path before allowing a reinstall.
 pub(super) fn remove_binary(fingerprint: &Fingerprint, path: &Path) -> io::Result<()> {
+    // Rust's Windows remove_file can ignore the read-only attribute on
+    // modern Windows. Keep a user-protected executable in place for retry.
+    if path.symlink_metadata()?.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "installed executable is read-only",
+        ));
+    }
     let current = std::env::current_exe()?.canonicalize()?;
     if fingerprint.target != current {
         return fs::remove_file(path);

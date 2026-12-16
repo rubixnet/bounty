@@ -76,6 +76,13 @@ pub(crate) fn record_sidecars(data: &Path) {
 }
 
 fn slot(path: &Path) -> String {
+    // Writers and directory enumeration can spell the same Windows export
+    // with different separators. Keep the key tied to the same path components.
+    let normalized: std::path::PathBuf = path.components().collect();
+    slot_for_spelling(&normalized)
+}
+
+fn slot_for_spelling(path: &Path) -> String {
     let hash: String = Sha256::digest(path.as_os_str().as_encoded_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -110,7 +117,22 @@ impl Ownership {
     }
 
     pub(crate) fn digest(&self, path: &Path) -> Option<[u8; 32]> {
-        self.files.get(&slot(path)).copied()
+        let digest = self.files.get(&slot(path)).copied();
+        #[cfg(windows)]
+        if digest.is_none()
+            && let Some(name) = path.file_name()
+            && path.parent() == Some(Path::new(crate::review::frames::EXPORTS_DIR))
+        {
+            // Schema 1 originally hashed the raw path spelling. A direct
+            // export could have been recorded with a forward slash.
+            let mut legacy = std::ffi::OsString::from("exports/");
+            legacy.push(name);
+            return self
+                .files
+                .get(&slot_for_spelling(Path::new(&legacy)))
+                .copied();
+        }
+        digest
     }
 
     // Under the ownership lock. A later purge from an unpacked CLI can
@@ -194,4 +216,27 @@ pub(crate) fn write_owner_only(dir: &Path, name: &str, bytes: &[u8]) -> io::Resu
     fsutil::write_owner_only(dir, name, bytes)?;
     record(dir, Path::new(name), bytes);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_export_slots_match_for_both_separators_and_legacy_records() {
+        let slash = Path::new("exports/작업.traction-bundle");
+        let native = Path::new(r"exports\작업.traction-bundle");
+        assert_eq!(slot(slash), slot(native));
+        let mut owner = Ownership {
+            root: String::new(),
+            files: BTreeMap::from([(slot_for_spelling(slash), [1; 32])]),
+        };
+        assert_eq!(owner.digest(native), Some([1; 32]));
+        owner.files.insert(slot(native), [2; 32]);
+        assert_eq!(owner.digest(slash), Some([2; 32]));
+        assert_eq!(
+            owner.digest(Path::new(r"exports\unowned.traction-bundle")),
+            None
+        );
+    }
 }

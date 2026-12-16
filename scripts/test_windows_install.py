@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 
-from test_release_upgrade import exercise_upgrade
+from test_release_upgrade import check_doctor, check_purge, exercise_upgrade, installer_evidence
 
 if sys.platform == "win32":
     import winreg
@@ -261,6 +261,7 @@ def exercise(base, tag, archive, home, desktop, fixtures):
     assert bus_request("GET", "/v1/pause")[0] == 401
     assert bus_request("GET", "/v1/pause", token)[0] == 200
     assert run(cli, "pause-status") == "Tracking"
+    check_doctor(cli)
     assert run(cli, "visual-proof", "status") == "visual proof: off"
     assert not (data / "server.token").exists()
     assert registry_value(ENV_KEY, "TRACTION_TOKEN") == (token, winreg.REG_SZ)
@@ -386,6 +387,10 @@ def exercise(base, tag, archive, home, desktop, fixtures):
         assert registry_value(ENV_KEY, "UnrelatedSetting") == (42, winreg.REG_DWORD)
         if desktop:
             assert len(wait_for(lambda: process_ids(tray))) == 1
+    erased_key = check_purge(cli, data)
+    wait_for(lambda: not list(bin_dir.glob(".traction-uninstall-*")))
+    invoke_installer(base, tag)
+    assert (data / "signing.key").read_bytes() != erased_key
     return cold
 
 
@@ -419,6 +424,7 @@ def main():
     record = next(entry for entry in manifest["targets"] if entry["target"] == TARGET)
     name = f"traction-{tag}-{TARGET}.zip"
     fixtures = args.release / "upgrade-fixtures" / TARGET
+    evidence = installer_evidence(args.release, name, record, fixtures)
     if args.require_upgrade:
         assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
     # Exercise write access to the new profile without tempfile's fallback to the working directory.
@@ -442,20 +448,21 @@ def main():
                         subprocess.run(["taskkill.exe", "/PID", str(pid), "/F"], capture_output=True, timeout=10)
 
     report = {
+        **evidence,
         "git_commit": manifest["git_commit"], "worktree_dirty": manifest["worktree_dirty"],
         "tag": tag, "os": platform.platform(), "arch": platform.machine(), "target": TARGET,
         "collected_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "platform_signing": record["platform_signing"],
-        "cold_seconds_to_authenticated_health": round(cold, 3),
+        "cold_seconds_to_authenticated_health": cold,
         "target_seconds": 15, "within_target": cold <= 15,
         "download": "fresh Windows profile and staging, loopback HTTP, warm runner disk, no WAN/TLS",
         "archive_bytes": (args.release / name).stat().st_size,
         "tray": "started and authenticated" if desktop else "login registered, no desktop shell available",
-        "checks": ["standard user profile with spaces", "altered archive refused", "authenticated HTTP health",
+        "checks": ["standard user profile with spaces", "altered archive refused", "authenticated HTTP health", "doctor authenticated daemon",
                    "Claude and OpenCode bus ingestion", "Codex rollout ingestion", "visual proof off and unpaired",
                    "preserved registry values and shared configuration", "idempotent rerun and owner-only receipt",
                    "preview, uninstall and reinstall"],
     }
+    report["checks"].append("confirmed local purge and fresh identity on reinstall")
     if fixtures.is_dir():
         report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -1,0 +1,9 @@
+Traction is distributed under GNU AGPL version 3. See LICENSE.
+
+The corresponding-source download for a release is identified by its full
+commit in release.json and is available with the binary archives. It contains
+the build, installation and deployment scripts, lockfiles, and vendored Rust
+source and upstream notices. See docs/source-distribution.md for the
+distribution policy and web dependency notices.
+
+Third-party components retain their own license terms and copyright notices.

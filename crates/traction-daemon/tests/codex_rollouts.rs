@@ -824,12 +824,12 @@ fn codex_and_t3_sqlite_canaries_are_outside_the_rollout_reader() {
     }
     #[cfg(target_os = "linux")]
     let (mut watcher, opens, barrier) = {
-        use notify::{Config, EventKindMask, InotifyWatcher, RecursiveMode, Watcher};
+        use notify::{Config, EventKindMask, INotifyWatcher, RecursiveMode, Watcher};
         let barrier = home.join("open-watch-control");
         fs::write(&barrier, b"control").unwrap();
         let (send, opens) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
         let config = Config::default().with_event_kinds(EventKindMask::ACCESS_OPEN);
-        let mut watcher = InotifyWatcher::new(send, config).unwrap();
+        let mut watcher = INotifyWatcher::new(send, config).unwrap();
         for path in planted.iter().chain(std::iter::once(&barrier)) {
             watcher.watch(path, RecursiveMode::NonRecursive).unwrap();
         }

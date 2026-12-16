@@ -1,5 +1,4 @@
 @import "@hackclub/tokens/tailwind.css";
-@import "@hackclub/theme/fonts.css";
 @import "@hackclub/theme/base.css" layer(base);
 
 @theme inline {

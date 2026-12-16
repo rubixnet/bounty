@@ -10,7 +10,14 @@ export const metadata: Metadata = {
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" data-theme="light">
-      <body className="min-h-screen bg-canvas text-ink">{children}</body>
+      <body className="min-h-screen bg-canvas text-ink">
+        {children}
+        <footer className="mx-auto flex max-w-6xl flex-wrap gap-4 px-6 py-4 text-sm">
+          <a id="corresponding-source" href={process.env.TRACTION_SOURCE_URL}>Corresponding source</a>
+          <a href="/legal/LICENSE">AGPLv3 license</a>
+          <a href="/legal/NOTICE">Third-party notices</a>
+        </footer>
+      </body>
     </html>
   );
 }

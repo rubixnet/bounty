@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 
-from test_release_upgrade import bus_stop, exercise_upgrade, wait_for as wait_for_upgrade
+from test_release_upgrade import bus_stop, check_doctor, check_purge, exercise_upgrade, installer_evidence, wait_for as wait_for_upgrade
 
 
 DAEMON = "dev.traction.daemon"
@@ -189,6 +189,7 @@ def exercise(base, tag, archive, target, home, domain, fixtures):
     assert status == 200 and not body["paused"]
     cli = bin_dir / "traction"
     assert run(cli, "pause-status", env=env) == "Tracking"
+    check_doctor(cli, env)
     assert run(cli, "visual-proof", "status", env=env) == "visual proof: off"
     assert not any((data / name).exists() for name in ("visual_proof.json", "vault.key", "server.token"))
     assert run("/usr/bin/lipo", "-archs", cli) == target.split("-")[0].replace("aarch64", "arm64")
@@ -281,6 +282,9 @@ def exercise(base, tag, archive, target, home, domain, fixtures):
         legacy = run(cli, "uninstall", "--dry-run", env=env)
         for job in jobs:
             assert f"Keep (review manually): {job} (no installer ownership record)" in legacy.splitlines(), legacy
+    erased_key = check_purge(cli, data, env)
+    install(base, tag, env)
+    assert (data / "signing.key").read_bytes() != erased_key
     return cold
 
 
@@ -304,6 +308,7 @@ def main():
     record = next(entry for entry in manifest["targets"] if entry["target"] == target)
     name = f"traction-{tag}-{target}.tar.gz"
     fixtures = args.release / "upgrade-fixtures" / target
+    evidence = installer_evidence(args.release, name, record, fixtures)
     if args.require_upgrade:
         assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
     # macOS Unix sockets have a 103-byte path limit. The system's per-user
@@ -342,20 +347,21 @@ def main():
                         run(LAUNCHCTL, "bootout", f"{domain}/{label}")
 
     report = {
+        **evidence,
         "git_commit": manifest["git_commit"], "worktree_dirty": manifest["worktree_dirty"],
         "tag": tag, "os": platform.platform(), "arch": platform.machine(), "target": target,
         "collected_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "platform_signing": record["platform_signing"],
-        "cold_seconds_to_authenticated_health": round(cold, 3),
+        "cold_seconds_to_authenticated_health": cold,
         "target_seconds": 15, "within_target": cold <= 15,
         "download": "fresh home and curl staging, loopback HTTP, warm runner disk, no WAN/TLS",
         "archive_bytes": (args.release / name).stat().st_size,
-        "checks": ["altered archive refused", "matching executable architecture", "authenticated HTTP health",
+        "checks": ["altered archive refused", "matching executable architecture", "authenticated HTTP health", "doctor authenticated daemon",
                    "running daemon and Aqua Tray Helper", "real Claude, OpenCode and Codex ingestion",
                    "visual proof off and unpaired", "preserved shell, Harness and login entries",
                    "idempotent rerun and owner-only receipt", "preview, uninstall and reinstall",
                    "daemon and Tray Helper exited and both LaunchAgents unloaded"],
     }
+    report["checks"].append("confirmed local purge and fresh identity on reinstall")
     if fixtures.is_dir():
         report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")
     args.report.write_text(json.dumps(report, indent=2) + "\n")

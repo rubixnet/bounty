@@ -12,6 +12,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Verify the release revision in CI
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Package and verify (${{ matrix.target }})
     strategy:
@@ -60,7 +64,7 @@ jobs:
         run: python scripts/test_release_upgrade.py "${{ matrix.target }}" "${{ runner.temp }}/target-release" "${{ runner.temp }}/target-release/upgrade-fixtures"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-target-${{ matrix.target }}
+          name: release-target-${{ matrix.target }}-${{ github.sha }}
           path: ${{ runner.temp }}/target-release/
           if-no-files-found: error
           compression-level: 0
@@ -76,10 +80,14 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          pattern: release-target-*
+          pattern: release-target-*-${{ github.sha }}
           path: ${{ runner.temp }}/release-inputs
+      - run: rustup toolchain install
       - name: Bind the verified archive hashes to this revision
         run: |
+          for package in "$RUNNER_TEMP"/release-inputs/release-target-*-"$GITHUB_SHA"; do
+            mv "$package" "${package%-"$GITHUB_SHA"}"
+          done
           python scripts/release.py assemble "$RUNNER_TEMP/release-inputs" "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/release"
           sha256sum --check SHA256SUMS
@@ -103,7 +111,7 @@ jobs:
 
   linux-install:
     name: Verify the Linux shell installer
-    needs: [assemble, macos-install]
+    needs: assemble
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
@@ -411,10 +419,60 @@ jobs:
           path: ${{ runner.temp }}/windows-install.json
           if-no-files-found: error
 
+  verify-links:
+    name: Verify rendered release and source links against candidate bytes
+    needs: assemble
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: traction-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - run: npm ci
+      - run: npm run build -w apps/web
+      - working-directory: apps/web
+        run: node scripts/verify-release.mjs "$RUNNER_TEMP/release"
+      - name: Record source and archive link verification
+        run: |
+          jq '{git_commit, source: .corresponding_source, verification: "rendered links and assembled bytes"}' \
+            "$RUNNER_TEMP/release/release.json" > proof.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-links-${{ github.sha }}
+          path: proof.json
+          if-no-files-found: error
+
+  evidence:
+    name: Verify complete release evidence
+    needs: [verify, linux-install, macos-install, windows-install, verify-links]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-${{ github.sha }}"
+          path: evidence-inputs
+      - run: python scripts/release_evidence.py verify all "$GITHUB_SHA" evidence-inputs release-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-${{ github.sha }}
+          path: release-evidence.json
+          if-no-files-found: error
+
   publish:
     name: Publish verified tag assets
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [assemble, linux-install, macos-install, windows-install]
+    needs: evidence
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -432,7 +490,7 @@ jobs:
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" \
             --notes "See release.json for the source revision, signing status and native smoke results. Verify the archives against SHA256SUMS before unpacking." \
-            SHA256SUMS release.json install-linux.sh install-macos.sh install-homebrew.sh install-windows.ps1 traction.rb *.tar.gz *.zip
+            SHA256SUMS release.json LICENSE NOTICE install-linux.sh install-macos.sh install-homebrew.sh install-windows.ps1 traction.rb *.tar.gz *.zip
 
   verify-landing:
     name: Verify the published install page downloads

@@ -259,3 +259,32 @@ async fn standalone_landing_through_axum() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn production_server_rejects_the_loopback_test_issuer() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config = scratch.path().join("traction-server.toml");
+    std::fs::write(
+        &config,
+        r#"
+[server]
+public_url = "https://traction.example.org"
+
+[auth]
+provider = "hackclub"
+issuer = "http://127.0.0.1:55555"
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_traction-server"))
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("[auth] issuer must use HTTPS on a non-local host"),
+        "{stderr}"
+    );
+}

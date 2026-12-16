@@ -18,7 +18,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from test_release_upgrade import exercise_upgrade
+from test_release_upgrade import check_doctor, check_purge, exercise_upgrade, installer_evidence
 
 
 UNIT = "traction-daemon.service"
@@ -177,6 +177,7 @@ def exercise(base, tag, env, archive_path, fixtures):
     status, body = bus_request("GET", "/v1/pause", token)
     assert status == 200 and not body["paused"]
     assert run(BIN / "traction", "pause-status", env=env) == "Tracking"
+    check_doctor(BIN / "traction", env)
     assert run("systemctl", "--user", "is-enabled", UNIT, env=env) == "enabled"
     assert run("systemctl", "--user", "is-active", UNIT, env=env) == "active"
     assert len(process_ids(BIN / "traction-daemon")) == 1
@@ -253,6 +254,9 @@ def exercise(base, tag, env, archive_path, fixtures):
                     [claude, profile, opencode, plugin, desktop], receipt_file,
                 )
                 assert len(wait_for(lambda: process_ids(BIN / "traction-tray"))) == 1
+            erased_key = check_purge(BIN / "traction", DATA, graphical)
+            install(base, tag, graphical)
+            assert (DATA / "signing.key").read_bytes() != erased_key
         finally:
             for pid in process_ids(BIN / "traction-tray"):
                 os.kill(pid, signal.SIGTERM)
@@ -272,7 +276,9 @@ def main():
     tag = f"v{manifest['version']}"
     target = "x86_64-unknown-linux-gnu"
     name = f"traction-{tag}-{target}.tar.gz"
+    record = next(entry for entry in manifest["targets"] if entry["target"] == target)
     fixtures = args.release / "upgrade-fixtures" / target
+    evidence = installer_evidence(args.release, name, record, fixtures)
     if args.require_upgrade:
         assert fixtures.is_dir(), f"missing native upgrade fixtures: {fixtures}"
     env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
@@ -293,16 +299,19 @@ def main():
             finally:
                 server.terminate()
     report = {
-        "git_commit": manifest["git_commit"], "tag": tag, "os": platform.platform(),
+        **evidence,
+        "git_commit": manifest["git_commit"], "worktree_dirty": manifest["worktree_dirty"],
+        "target": target, "tag": tag, "os": platform.platform(),
         "arch": platform.machine(), "collected_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "cold_seconds_to_authenticated_health": round(cold, 3),
+        "cold_seconds_to_authenticated_health": cold,
         "target_seconds": 15, "within_target": cold <= 15,
         "download": "fresh client staging, curl without a cache, local HTTP, no WAN/TLS, runner disk warm",
         "archive_bytes": (args.release / name).stat().st_size,
-        "checks": ["altered archive refused", "systemd user unit active and enabled", "authenticated HTTP health",
+        "checks": ["altered archive refused", "systemd user unit active and enabled", "authenticated HTTP health", "doctor authenticated daemon",
                    "headless Harness tracking", "visual proof off and unpaired", "X11 Tray Helper",
                    "idempotent reinstall and receipt", "preview, uninstall and reinstall"],
     }
+    report["checks"].append("confirmed local purge and fresh identity on reinstall")
     if fixtures.is_dir():
         report["checks"].append("versioned upgrade, failed launch recovery, interrupted upgrade and retry")
     args.report.write_text(json.dumps(report, indent=2) + "\n")

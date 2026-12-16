@@ -1,0 +1,30 @@
+{
+  "next": {
+    "version": "16.5.1",
+    "source": "https://github.com/vercel/next.js/archive/22ab07987c4de8e903097dd651c3a8ee99816a2a.tar.gz"
+  },
+  "react": {
+    "version": "19.3.1",
+    "source": "https://github.com/facebook/react/archive/61aa00df822d0eb76d0362eb8b6fdd3527693efe.tar.gz"
+  },
+  "react-dom": {
+    "version": "19.3.1",
+    "source": "https://github.com/facebook/react/archive/61aa00df822d0eb76d0362eb8b6fdd3527693efe.tar.gz"
+  },
+  "@hackclub/components": {
+    "version": "2.0.0",
+    "source": "https://github.com/hackclub/design/archive/e8996cde327587f1c2c73b10ca9ac3c556444c39.tar.gz"
+  },
+  "@hackclub/tokens": {
+    "version": "2.0.0",
+    "source": "https://github.com/hackclub/design/archive/e8996cde327587f1c2c73b10ca9ac3c556444c39.tar.gz"
+  },
+  "@hackclub/theme": {
+    "version": "2.0.0",
+    "source": "https://github.com/hackclub/design/archive/e8996cde327587f1c2c73b10ca9ac3c556444c39.tar.gz"
+  },
+  "@hackclub/icons": {
+    "version": "0.2.2",
+    "source": "https://github.com/hackclub/icons/archive/9f1918b3c4f6b0a235fa98f8dfbf9bfee4f23aa8.tar.gz"
+  }
+}

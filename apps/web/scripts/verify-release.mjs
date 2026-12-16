@@ -10,7 +10,7 @@ const html = await withStandalone(async (port) => {
   return page.text();
 });
 
-execFileSync("python3", ["../../scripts/verify_landing.py"], {
+execFileSync("python3", ["../../scripts/verify_landing.py", ...process.argv.slice(2)], {
   input: html,
   stdio: ["pipe", "inherit", "inherit"],
 });

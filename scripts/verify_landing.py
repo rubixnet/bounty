@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+from release_source import source_name, verify_source
+
 from release import (
     INSTALLERS, RELEASE_DOWNLOADS, ROOT, TARGETS, archive_names, homebrew_cask,
     release_identity, verify_checksum,
@@ -22,9 +24,12 @@ class InstallerCommands(HTMLParser):
         self.commands = []
         self.choice = None
         self.command = None
+        self.source = []
 
     def handle_starttag(self, tag, attrs):
         fields = dict(attrs)
+        if tag == "a" and fields.get("id") == "corresponding-source":
+            self.source.append(fields.get("href"))
         if tag == "input" and fields.get("name") == "installer":
             self.choice = fields.get("value")
         elif tag == "code" and self.choice:
@@ -42,7 +47,7 @@ class InstallerCommands(HTMLParser):
             self.choice = None
 
 
-def installer_urls(html, base, tag):
+def installer_urls(html, base, tag, source):
     parser = InstallerCommands()
     parser.feed(html)
     parser.close()
@@ -59,15 +64,20 @@ def installer_urls(html, base, tag):
         urls[name] = links[0]
     if expected:
         raise ValueError(f"missing installer URLs for {', '.join(expected)}")
+    if parser.source != [f"{base}/{tag}/{source}"]:
+        raise ValueError("missing or mismatched Corresponding Source link")
     return urls
 
 
-def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLOADS):
+def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLOADS, local_release=None):
     version = identity["version"]
     tag = f"v{version}"
-    urls = installer_urls(html, base, tag)
+    source = source_name(identity["git_commit"])
+    urls = installer_urls(html, base, tag, source)
     with tempfile.TemporaryDirectory() as work:
         def download(name):
+            if local_release is not None:
+                return local_release / name
             # The release tests serve the assembled files on an ephemeral loopback port.
             protocols = "=http" if base.startswith("http://127.0.0.1:") else "=https"
             path = Path(work) / name
@@ -96,7 +106,7 @@ def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLO
 
         metadata = json.loads(verified("release.json").read_bytes())
         if (metadata["tag"], metadata["version"], metadata["git_commit"]) != (
-            tag, version, identity["git_commit"]
+            identity["tag"] if local_release is not None else tag, version, identity["git_commit"]
         ):
             raise ValueError(f"published release does not match {tag} at this revision")
 
@@ -106,19 +116,48 @@ def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLO
 
         targets = {record["target"]: record["sha256"] for record in metadata["targets"]}
         for target in TARGETS:
-            archive, _ = archive_names(version, target)
-            verified(archive)
-            if targets.get(target, {}).get(archive) != sums[archive]:
-                raise ValueError(f"release.json does not match {archive}")
+            for archive in archive_names(version, target):
+                verified(archive)
+                if targets.get(target, {}).get(archive) != sums[archive]:
+                    raise ValueError(f"release.json does not match {archive}")
+
+        for name in ("LICENSE", "NOTICE"):
+            if verified(name).read_bytes() != (ROOT / name).read_bytes():
+                raise ValueError(f"release {name} differs from source")
+        archive = verified(source)
+        if metadata.get("corresponding_source") != {"archive": source, "sha256": sums[source]}:
+            raise ValueError("release.json does not match the Corresponding Source archive")
+        verify_source(archive, identity["git_commit"])
 
         if verified("traction.rb").read_bytes() != homebrew_cask(version, sums).encode("ascii"):
             raise ValueError(f"Homebrew cask does not match the macOS archives for {tag}")
 
 
+def verify_web_source_links():
+    pins = json.loads((ROOT / "docs/notices/web-sources.json").read_text())
+    packages = json.loads((ROOT / "package-lock.json").read_text())["packages"]
+    urls = set()
+    for name, pin in pins.items():
+        if packages[f"node_modules/{name}"]["version"] != pin["version"]:
+            raise ValueError(f"web source pin does not match the lockfile for {name}")
+        url = pin["source"]
+        if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/archive/[a-f0-9]{40}\.tar\.gz", url):
+            raise ValueError(f"invalid upstream source link for {name}")
+        urls.add(url)
+    for url in sorted(urls):
+        subprocess.run([
+            "curl", "--disable", "--fail", "--silent", "--show-error", "--head", "--location",
+            "--proto", "=https", "--proto-redir", "=https", "--max-time", "30",
+            url,
+        ], stdout=subprocess.DEVNULL, check=True)
+
+
 if __name__ == "__main__":
     try:
         identity = release_identity()
-        verify_landing(identity, sys.stdin.buffer.read().decode("utf-8"))
-    except (OSError, ValueError, KeyError) as error:
+        local = Path(sys.argv[1]) if len(sys.argv) == 2 else None
+        verify_landing(identity, sys.stdin.buffer.read().decode("utf-8"), local_release=local)
+        verify_web_source_links()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Landing release verification failed: {error}") from error
-    print(f"Verified published landing downloads for v{identity['version']} at {identity['git_commit']}")
+    print(f"Verified landing downloads for v{identity['version']} at {identity['git_commit']}")

@@ -26,6 +26,26 @@ async function axumFixture(port) {
 
 async function checkRoutes(browser, origin, bundleId) {
   const url = (path) => origin + path;
+  const license = await fetch(url("/legal/LICENSE"));
+  assert.equal(license.status, 200);
+  assert.match(await license.text(), /GNU AFFERO GENERAL PUBLIC LICENSE/);
+  const notices = await fetch(url("/legal/NOTICE"));
+  assert.equal(notices.status, 200);
+  assert.match(await notices.text(), /The Hack Foundation/);
+  const inventory = await fetch(url("/legal/web-dependencies.json"));
+  assert.equal(inventory.status, 200);
+  const { revision, dependencies } = await inventory.json();
+  assert.match(revision, /^[a-f0-9]{40}$/);
+  const reviewed = JSON.parse(await readFile(new URL("../../../docs/notices/web-sources.json", import.meta.url)));
+  for (const [name, upstream] of Object.entries(reviewed)) {
+    assert.ok(dependencies[name]?.integrity);
+    assert.equal(dependencies[name].source, upstream.source);
+  }
+  const landing = await fetch(url("/"));
+  assert.ok((await landing.text()).includes(
+    `href="${downloads}/${tag}/traction-source-${revision}.tar.gz"`,
+  ));
+  assert.equal((await fetch(url("/_next/image?url=%2Frobots.txt&w=640&q=75"))).status, 404);
   const robots = await fetch(url("/robots.txt"));
   assert.equal(robots.status, 200);
   assert.match(await robots.text(), /Disallow: \/review\//);
@@ -166,7 +186,7 @@ async function checkClient(browser, origin) {
     assert.equal(new URL(response.url()).origin, origin);
     assert.ok(response.ok(), response.url());
   }
-  for (const type of ["text/css", "javascript", "font/woff2"]) {
+  for (const type of ["text/css", "javascript"]) {
     assert.ok(
       responses.some(
         (r) =>
@@ -175,6 +195,7 @@ async function checkClient(browser, origin) {
       `missing ${type}`,
     );
   }
+  assert.ok(!responses.some((r) => r.headers()["content-type"]?.startsWith("font/")));
   assert.deepEqual(errors, []);
   return copied;
 }

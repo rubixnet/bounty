@@ -20,6 +20,7 @@ import uuid
 import zipfile
 
 import release_signing
+from release_source import build_source, source_name, verify_source
 from community_adapter_example import session_start
 
 
@@ -112,7 +113,7 @@ def smoke_test(archive, checksum, version, exe):
         cli = unpacked / f"traction{exe}"
         daemon_bin = unpacked / f"traction-daemon{exe}"
         tray = unpacked / f"traction-tray{exe}"
-        if {path.name for path in unpacked.iterdir()} != {cli.name, daemon_bin.name, tray.name, "LICENSE"}:
+        if {path.name for path in unpacked.iterdir()} != {cli.name, daemon_bin.name, tray.name, "LICENSE", "NOTICE", "SOURCE.txt"}:
             raise ValueError(f"unexpected files in {archive.name}")
         if not tray.is_file() or tray.stat().st_size == 0:
             raise ValueError("the archive is missing the Tray Helper executable")
@@ -232,9 +233,8 @@ def signed_platform_evidence(system):
     }
 
 
-def package_release(system, credentials, bin_dir, output, client_name, server_name):
+def package_release(system, credentials, bin_dir, output, client_name, server_name, identity):
     cli, daemon, tray, server = shipped_executables(system)
-    license_file = ROOT / "LICENSE"
     signing = {"platform_signing": "not_applicable" if system == "Linux" else "not_performed"}
     with tempfile.TemporaryDirectory(prefix="tr-package-") as work:
         scratch = Path(work)
@@ -259,10 +259,13 @@ def package_release(system, credentials, bin_dir, output, client_name, server_na
             client_name: (cli, daemon, tray),
             server_name: (server,),
         }
+        source = scratch / "SOURCE.txt"
+        source.write_text(source_offer(identity), encoding="ascii", newline="\n")
+        legal = {"LICENSE": ROOT / "LICENSE", "NOTICE": ROOT / "NOTICE", "SOURCE.txt": source}
         checksums = {}
         for archive_name, members in contents.items():
             archive = scratch / archive_name
-            write_archive(archive, {**{name: binaries[name] for name in members}, "LICENSE": license_file})
+            write_archive(archive, {**{name: binaries[name] for name in members}, **legal})
             checksums[archive_name] = sha256(archive)
             unpacked = scratch / f"unpacked-{archive_name}"
             verify_and_unpack(archive, checksums[archive_name], unpacked)
@@ -326,7 +329,7 @@ def build(target, output):
     )
 
     client_name, server_name = archive_names(version, target)
-    checksums, signing = package_release(system, credentials, bin_dir, output, client_name, server_name)
+    checksums, signing = package_release(system, credentials, bin_dir, output, client_name, server_name, identity)
     smoke_test(output / client_name, checksums[client_name], version, exe)
     evidence = {
         **identity,
@@ -389,7 +392,28 @@ end
 '''
 
 
-def assemble(identity, downloads, output):
+def source_offer(identity):
+    commit = identity["git_commit"]
+    return (f"Traction source revision: {commit}\n"
+            f"{RELEASE_DOWNLOADS}/v{identity['version']}/{source_name(commit)}\n"
+            "See release.json and SHA256SUMS for the source and archive hashes.\n")
+
+
+def verify_archive_legal(path, identity):
+    expected = {"LICENSE": (ROOT / "LICENSE").read_bytes(),
+                "NOTICE": (ROOT / "NOTICE").read_bytes(),
+                "SOURCE.txt": source_offer(identity).encode("ascii")}
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            files = {name: archive.read(name) for name in expected}
+    else:
+        with tarfile.open(path, "r:gz") as archive:
+            files = {name: archive.extractfile(name).read() for name in expected}
+    if files != expected:
+        raise ValueError(f"{path.name} has incomplete or mismatched source and license notices")
+
+
+def assemble(identity, downloads, output, source_archive):
     output.mkdir(parents=True)
     records = []
     checksums = {}
@@ -409,11 +433,21 @@ def assemble(identity, downloads, output):
             archive = source / name
             checksums[name] = record["sha256"][name]
             verify_checksum(archive, checksums[name])
+            verify_archive_legal(archive, identity)
             shutil.copyfile(archive, output / name)
         records.append(record)
 
+    name = source_name(identity["git_commit"])
+    verify_source(source_archive, identity["git_commit"])
+    shutil.copyfile(source_archive, output / name)
+    for legal in ("LICENSE", "NOTICE"):
+        shutil.copyfile(ROOT / legal, output / legal)
+        checksums[legal] = sha256(output / legal)
+    checksums[name] = sha256(output / name)
     manifest = output / "release.json"
-    manifest.write_text(json.dumps({**identity, "targets": records}, indent=2) + "\n", encoding="utf-8")
+    manifest.write_text(json.dumps({
+        **identity, "targets": records, "corresponding_source": {"archive": name, "sha256": checksums[name]},
+    }, indent=2) + "\n", encoding="utf-8")
     checksums[manifest.name] = sha256(manifest)
     for name in INSTALLERS:
         installer = output / name
@@ -444,7 +478,11 @@ def main():
         except release_signing.SigningError as error:
             parser.exit(1, f"release signing: {error}\n")
     else:
-        assemble(release_identity(), args.downloads, args.output)
+        identity = release_identity()
+        with tempfile.TemporaryDirectory(prefix="tr-source-asset-") as work:
+            source = Path(work) / source_name(identity["git_commit"])
+            build_source(identity["git_commit"], source)
+            assemble(identity, args.downloads, args.output, source)
 
 
 if __name__ == "__main__":

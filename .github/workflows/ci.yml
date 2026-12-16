@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,6 +29,17 @@ jobs:
       - run: npm ci --workspaces=false --ignore-scripts
       - run: npm run test:design
       - run: npm run lint:design
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Record design verification
+        run: python scripts/release_evidence.py record design "${{ matrix.os }}" "${{ github.sha }}" evidence/proof.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-design-${{ matrix.os }}-${{ github.sha }}
+          path: evidence/proof.json
+          if-no-files-found: error
 
   rust:
     name: Rust (${{ matrix.os }})
@@ -60,6 +73,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The fixture scripts' own tests, and `--check` over the committed
       # fixtures (no Harness is called; nothing private may land in the repo).
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Fixture scripts
         shell: bash
         run: |
@@ -123,6 +139,15 @@ jobs:
           cargo test -p traction-daemon --test redteam_attack1 --no-fail-fast -- --nocapture | tee attack1-skip.log
           grep 'SKIPPED (attack 1 scripted opencode loop' attack1-skip.log | tee -a "$GITHUB_STEP_SUMMARY"
 
+
+      - name: Record rust verification
+        run: python scripts/release_evidence.py record rust "${{ matrix.os }}" "${{ github.sha }}" evidence/proof.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-rust-${{ matrix.os }}-${{ github.sha }}
+          path: evidence/proof.json
+          if-no-files-found: error
+
   # Step 1d-ii: the zero-dependency OpenCode plugin (V1 + V2 in one file),
   # tested with Node's built-in runner against a real loopback HTTP server.
   opencode-plugin:
@@ -149,6 +174,18 @@ jobs:
         run: pnpm test
       - name: Typecheck
         run: pnpm typecheck
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Record plugin verification
+        working-directory: .
+        run: python scripts/release_evidence.py record plugin "${{ matrix.os }}" "${{ github.sha }}" evidence/proof.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-plugin-${{ matrix.os }}-${{ github.sha }}
+          path: evidence/proof.json
+          if-no-files-found: error
 
   # Step 4 deviation 1 (docs/adr/0006): the Postgres-backed `traction-server`
   # tests run on Linux only, against a real Postgres 17 service container.
@@ -225,12 +262,25 @@ jobs:
       - name: Build standalone Next.js for browser tests
         run: |
           npm ci
+          npm run typecheck -w apps/web
+          npm run lint:design
           npm run build -w apps/web
           npm exec -- playwright install --with-deps chromium --only-shell
       - name: Test the landing and comparison pages in Chromium
-        run: cargo test -p traction-server --test landing -- --ignored --nocapture
+        run: cargo test -p traction-server --test landing -- --include-ignored --nocapture
       - name: Test browser sign-in, Project controls and the live dashboard
         run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture --test-threads=1
+
+      - name: Record packaged web verification
+        run: |
+          python3 scripts/release_evidence.py record web ubuntu-latest "$GITHUB_SHA" evidence/proof.json
+          cp apps/web/.next/standalone/apps/web/public/legal/web-dependencies.json evidence/
+          test -s evidence/web-dependencies.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-web-ubuntu-latest-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
 
   # Step 1e Exit Gate 6 ("spike first"): the Idle Budget. A release-built
   # headless daemon, sampled from outside for 60 s after a 30 s warm-up, must
@@ -301,12 +351,38 @@ jobs:
           if [ -f budget-report/budget-report.json ]; then
             { echo '### Idle Budget (${{ matrix.os }})'; echo '```json'; head -c 4000 budget-report/budget-report.json; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
+      - uses: actions/setup-python@v6
+        if: always()
+        with:
+          python-version: "3.12"
+      - name: Record Tray Helper verification
+        run: python scripts/release_evidence.py record budget "${{ matrix.os }}" "${{ github.sha }}" budget-report/proof.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: budget-report-${{ matrix.os }}
-          path: budget-report/budget-report.json
-          if-no-files-found: warn
+          name: ci-budget-${{ matrix.os }}-${{ github.sha }}
+          path: budget-report/
+          if-no-files-found: error
+
+  evidence:
+    name: Verify the CI evidence matrix
+    needs: [design-lint, rust, opencode-plugin, postgres, budget]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ci-*-${{ github.sha }}
+          path: evidence-inputs
+      - run: python scripts/release_evidence.py verify ci "$GITHUB_SHA" evidence-inputs ci-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-evidence-${{ github.sha }}
+          path: ci-evidence.json
+          if-no-files-found: error
 
   # Step 4 Gate 1, reduced scale: the same `load` binary against the real
   # server and Postgres 17, at 1/15 of the enrolled devices and ~1/33 of the
