@@ -280,7 +280,7 @@ class ReleaseTests(unittest.TestCase):
         for name in ("SHA256SUMS", "release.json", *INSTALLERS, "traction.rb", "LICENSE", "NOTICE", source, *archives):
             with self.subTest(missing=name):
                 path = published / name
-                saved = path.rename(self.root / name)
+                saved = path.rename(path.with_name(f"{name}.missing"))
                 try:
                     with self.assertRaisesRegex(ValueError, f"cannot download v0.1.0/{name}"):
                         check()
