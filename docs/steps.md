@@ -257,6 +257,9 @@
    - Publish the **Open Traction Ingestion Spec** (`http://127.0.0.1:41937/v1/event` + `traction ingest`) so community plugins can add Cursor, Windsurf, Zed, Aider, editors, and future AI agents.
 
 ### Exit Gate (Bounty Win Condition)
+
+Candidate and pending evidence for all three gates is in the [Step 6 bounty evidence ledger](bounty-ledger.md).
+
 - [ ] CI passes with zero design-seam violations, full AGPLv3 compliance, and verified cross-platform builds (Windows/macOS/Linux).
 - [ ] Production hosting verified at ≤$300/month all-in at Hackatime scale and never above $500/month at peak.
 - [ ] Every technical requirement in `docs/criteria.md` is demonstrably met, including the passing human walkthrough and recorded sign-off from [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md).
