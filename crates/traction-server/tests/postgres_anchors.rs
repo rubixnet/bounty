@@ -377,7 +377,14 @@ async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
         tool_failures: 4,
         harnesses,
     };
-    let recent_mark = mark(window, vec![HarnessId::ClaudeCode, HarnessId::CodexCli]);
+    let recent_mark = mark(
+        window,
+        vec![
+            HarnessId::ClaudeCode,
+            HarnessId::CodexCli,
+            HarnessId::Community,
+        ],
+    );
     request.timeline_marks = vec![recent_mark, mark(old_window, vec![])];
     let mut conflicting_mark = request.timeline_marks[0].clone();
     conflicting_mark.mutations_manual = 99;
@@ -438,7 +445,10 @@ async fn batched_anchor_writes_keep_first_rows_and_per_bucket_timing() {
         marks,
         [
             (1, vec![]),
-            (1, vec!["claude-code".into(), "codex-cli".into()])
+            (
+                1,
+                vec!["claude-code".into(), "codex-cli".into(), "community".into()]
+            )
         ]
     );
 }

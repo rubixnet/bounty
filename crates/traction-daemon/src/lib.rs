@@ -25,6 +25,7 @@ mod finalizer;
 mod fsutil;
 mod git;
 mod http;
+mod ingest;
 mod install;
 mod local_state;
 mod lock;
@@ -131,6 +132,7 @@ pub use exclusions::{DEPENDENCY_FOLDERS, PROJECT_MARKER_EXTENSION, PROJECT_MARKE
 pub use finalizer::FinalizerSettings;
 #[doc(hidden)]
 pub use finalizer::finalize_settled;
+pub use ingest::run as run_ingest;
 pub use install::autostart::{AutostartInstall, AutostartReport};
 pub use install::claude_code::{ClaudeCodeInstall, InstallError, InstallReport};
 pub use install::opencode::{OpenCodeInstall, OpenCodeInstallReport};

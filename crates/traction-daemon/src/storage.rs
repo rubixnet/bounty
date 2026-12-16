@@ -1942,6 +1942,25 @@ fn upsert_session(conn: &Connection, row: &SessionRow) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Checks queued and committed events on the writer thread, so the Router
+/// can discard a replay before it changes the session's current Project.
+pub(crate) fn event_exists(
+    conn: &Connection,
+    batch: &[WriteOp],
+    event_id: &str,
+) -> rusqlite::Result<bool> {
+    if batch.iter().any(|op| match op {
+        WriteOp::Event(row) => row.event_id == event_id,
+        WriteOp::Tailed(batch) => batch.events.iter().any(|row| row.event_id == event_id),
+        WriteOp::Polled(batch) => batch.events.iter().any(|row| row.event_id == event_id),
+        _ => false,
+    }) {
+        return Ok(true);
+    }
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM traction_event WHERE event_id = ?1)")?
+        .query_row([event_id], |row| row.get(0))
+}
+
 fn insert_event(conn: &Connection, row: &EventRow) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT OR IGNORE INTO traction_event (

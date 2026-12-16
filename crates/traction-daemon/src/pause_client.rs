@@ -48,7 +48,7 @@ pub enum PauseCommand {
 
 /// What a parsed invocation asks for.
 #[derive(Debug, PartialEq, Eq)]
-struct Invocation<'a> {
+pub(crate) struct LocalRequest<'a> {
     method: &'static str,
     path: &'static str,
     body: &'a str,
@@ -58,10 +58,29 @@ struct Invocation<'a> {
     socket_path: PathBuf,
 }
 
+impl<'a> LocalRequest<'a> {
+    pub(crate) fn new(
+        config: DaemonConfig,
+        method: &'static str,
+        path: &'static str,
+        body: &'a str,
+    ) -> Self {
+        Self {
+            method,
+            path,
+            body,
+            data_dir: config.data_dir,
+            port: config.http_port,
+            #[cfg(unix)]
+            socket_path: config.socket_path,
+        }
+    }
+}
+
 fn parse(
     command: PauseCommand,
     mut args: impl Iterator<Item = OsString>,
-) -> Result<Invocation<'static>, String> {
+) -> Result<LocalRequest<'static>, String> {
     let (mut data_dir, mut port) = (None::<PathBuf>, None::<u16>);
     #[cfg(unix)]
     let mut socket_path = None::<PathBuf>;
@@ -105,15 +124,7 @@ fn parse(
         PauseCommand::Resume => ("POST", RESUME_PATH, "{}"),
         PauseCommand::Status => ("GET", PAUSE_PATH, ""),
     };
-    Ok(Invocation {
-        method,
-        path,
-        body,
-        data_dir: config.data_dir,
-        port: config.http_port,
-        #[cfg(unix)]
-        socket_path: config.socket_path,
-    })
+    Ok(LocalRequest::new(config, method, path, body))
 }
 
 /// Runs one subcommand: prints one line, or returns the error (an
@@ -204,7 +215,7 @@ fn utc_minute(ms: i64) -> String {
 }
 
 /// No daemon could be reached or it did not answer in time.
-enum Failure {
+pub(crate) enum Failure {
     Unreachable,
     /// The request was sent but no answer came in time: it may have been
     /// applied.
@@ -217,7 +228,7 @@ pub(crate) struct Reply {
 }
 
 /// Socket first where there is one; loopback HTTP when it cannot connect.
-fn send(invocation: &Invocation<'_>, token: &str) -> Result<Reply, Failure> {
+pub(crate) fn send(invocation: &LocalRequest<'_>, token: &str) -> Result<Reply, Failure> {
     #[cfg(unix)]
     if let Ok(stream) = connect_unix(&invocation.socket_path) {
         stream
@@ -229,7 +240,11 @@ fn send(invocation: &Invocation<'_>, token: &str) -> Result<Reply, Failure> {
     send_tcp(invocation, token, IO_TIMEOUT)
 }
 
-fn send_tcp(invocation: &Invocation<'_>, token: &str, timeout: Duration) -> Result<Reply, Failure> {
+fn send_tcp(
+    invocation: &LocalRequest<'_>,
+    token: &str,
+    timeout: Duration,
+) -> Result<Reply, Failure> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, invocation.port));
     let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| Failure::Unreachable)?;
     stream
@@ -242,7 +257,7 @@ fn send_tcp(invocation: &Invocation<'_>, token: &str, timeout: Duration) -> Resu
 /// Check the authenticated HTTP bus used by the Harnesses during setup.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn release_install_ready(config: &DaemonConfig) -> bool {
-    let request = Invocation {
+    let request = LocalRequest {
         method: "GET",
         path: PAUSE_PATH,
         body: "",
@@ -259,7 +274,7 @@ pub(crate) fn release_install_ready(config: &DaemonConfig) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn request_release_stop(config: &DaemonConfig, nonce: &str) -> bool {
-    let request = Invocation {
+    let request = LocalRequest {
         method: "POST",
         path: crate::bus::RELEASE_STOP_PATH,
         body: nonce,
@@ -289,7 +304,7 @@ fn connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::U
 /// One HTTP/1.1 request on `stream`, read to the daemon's close.
 fn exchange(
     mut stream: impl Read + Write,
-    invocation: &Invocation<'_>,
+    invocation: &LocalRequest<'_>,
     token: &str,
 ) -> Result<Reply, Failure> {
     let request = bus_request(

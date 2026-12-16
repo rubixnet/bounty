@@ -39,10 +39,8 @@ pub struct TractionEvent {
 
 /// Which kind of source observed a Traction Event.
 ///
-/// A closed set: the first five are today's sources; `browser_extension`,
-/// `editor_extension` and `manual_pick` are reserved so that adding those
-/// sources needs no schema migration. Core accepts every value; the Local
-/// Ingestion Bus decides which ones an external caller may send.
+/// A closed set. The Local Ingestion Bus decides which sources an external
+/// caller may send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionSource {
@@ -62,11 +60,13 @@ pub enum AttributionSource {
     EditorExtension,
     /// Reserved: a later user-driven attribution.
     ManualPick,
+    /// A third-party Adapter using the Open Traction Ingestion Spec.
+    CommunityAdapter,
 }
 
 impl AttributionSource {
     /// Every attribution source, in protocol order.
-    pub const ALL: [AttributionSource; 8] = [
+    pub const ALL: [AttributionSource; 9] = [
         AttributionSource::HarnessHook,
         AttributionSource::HarnessPlugin,
         AttributionSource::HarnessLog,
@@ -75,6 +75,7 @@ impl AttributionSource {
         AttributionSource::BrowserExtension,
         AttributionSource::EditorExtension,
         AttributionSource::ManualPick,
+        AttributionSource::CommunityAdapter,
     ];
 
     /// The exact wire spelling (the same string serde writes).
@@ -88,6 +89,7 @@ impl AttributionSource {
             AttributionSource::BrowserExtension => "browser_extension",
             AttributionSource::EditorExtension => "editor_extension",
             AttributionSource::ManualPick => "manual_pick",
+            AttributionSource::CommunityAdapter => "community_adapter",
         }
     }
 }
@@ -134,15 +136,19 @@ pub enum HarnessId {
     CodexCli,
     #[serde(rename = "codex-desktop")]
     CodexDesktop,
+    /// Third-party Harnesses, distinguished by the namespace in `session_id`.
+    #[serde(rename = "community")]
+    Community,
 }
 
 impl HarnessId {
     /// Every Harness, in protocol order.
-    pub const ALL: [HarnessId; 4] = [
+    pub const ALL: [HarnessId; 5] = [
         HarnessId::ClaudeCode,
         HarnessId::OpenCode,
         HarnessId::CodexCli,
         HarnessId::CodexDesktop,
+        HarnessId::Community,
     ];
 
     /// The exact wire spelling (the same string serde writes).
@@ -152,6 +158,7 @@ impl HarnessId {
             HarnessId::OpenCode => "opencode",
             HarnessId::CodexCli => "codex-cli",
             HarnessId::CodexDesktop => "codex-desktop",
+            HarnessId::Community => "community",
         }
     }
 }

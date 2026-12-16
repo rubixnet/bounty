@@ -5,7 +5,9 @@
 
 use std::fmt;
 
-use crate::event::{AttributionSource, EventType, NetworkClass, SCHEMA_VERSION, TractionEvent};
+use crate::event::{
+    AttributionSource, EventType, HarnessId, NetworkClass, SCHEMA_VERSION, TractionEvent,
+};
 
 /// Longest accepted `tool_name` or `model_id`, in bytes.
 pub const MAX_IDENTIFIER_LEN: usize = 64;
@@ -94,6 +96,14 @@ pub enum ValidationError {
     /// A `metrics_only.mutation_kind` on an event type other than
     /// `FILE_MUTATION`.
     UnexpectedMutationKind,
+    /// The community Harness and source were not used together.
+    InvalidCommunityIdentity,
+    /// A community session ID lacks a valid namespace or opaque session key.
+    InvalidCommunitySessionId,
+    /// A community Adapter provided a parent orchestrator ID.
+    UnexpectedCommunityParent,
+    /// A community Adapter used the network class for Manual Work.
+    InvalidCommunityNetworkClass,
 }
 
 impl ValidationError {
@@ -117,6 +127,10 @@ impl ValidationError {
             ValidationError::InvalidAttributionSource => "invalid_attribution_source",
             ValidationError::MissingMutationKind => "missing_mutation_kind",
             ValidationError::UnexpectedMutationKind => "unexpected_mutation_kind",
+            ValidationError::InvalidCommunityIdentity => "invalid_community_identity",
+            ValidationError::InvalidCommunitySessionId => "invalid_community_session_id",
+            ValidationError::UnexpectedCommunityParent => "unexpected_community_parent",
+            ValidationError::InvalidCommunityNetworkClass => "invalid_community_network_class",
         }
     }
 }
@@ -165,6 +179,27 @@ impl TractionEvent {
             (_, Some(_)) => return Err(ValidationError::UnexpectedEndReason),
         }
         self.validate_attribution()?;
+        let community = self.attribution_source == AttributionSource::CommunityAdapter;
+        check(
+            community == (self.harness_id == Some(HarnessId::Community)),
+            ValidationError::InvalidCommunityIdentity,
+        )?;
+        if community {
+            check(
+                self.session_id
+                    .as_deref()
+                    .is_some_and(is_community_session_id),
+                ValidationError::InvalidCommunitySessionId,
+            )?;
+            check(
+                self.parent_orchestrator_id.is_none(),
+                ValidationError::UnexpectedCommunityParent,
+            )?;
+            check(
+                self.network_class != NetworkClass::Manual,
+                ValidationError::InvalidCommunityNetworkClass,
+            )?;
+        }
         if let Some(cwd) = &self.cwd {
             check(is_absolute_cwd(cwd), ValidationError::InvalidCwd)?;
         }
@@ -255,6 +290,23 @@ fn is_session_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// `reverse.dns.adapter:opaque-session-key` within the regular session ID cap.
+fn is_community_session_id(value: &str) -> bool {
+    let Some((namespace, session)) = value.split_once(':') else {
+        return false;
+    };
+    let is_lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    !session.is_empty()
+        && !session.contains(':')
+        && namespace.contains('.')
+        && namespace.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            bytes.first().copied().is_some_and(is_lower_alnum)
+                && bytes.last().copied().is_some_and(is_lower_alnum)
+                && bytes.iter().all(|&b| is_lower_alnum(b) || b == b'-')
+        })
 }
 
 /// A short, safe identifier: letters, digits, `.`, `_`, `-`, `:`, `/`.

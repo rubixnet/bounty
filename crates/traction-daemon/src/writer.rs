@@ -42,6 +42,8 @@ enum Message {
     /// Joins the batch, which is committed at once; the sender is told
     /// whether that commit succeeded.
     Committed(Vec<WriteOp>, SyncSender<bool>),
+    /// Looks for an ID in the pending batch and the committed table.
+    EventExists(String, SyncSender<rusqlite::Result<bool>>),
 }
 
 /// How long [`WriterSender::send_committed`] waits for the commit.
@@ -86,6 +88,15 @@ impl WriterSender {
             .send(Message::Committed(ops, done))
             .map_err(|_| WriterGone)?;
         Ok(wait.recv_timeout(COMMITTED_TIMEOUT).unwrap_or(false))
+    }
+
+    /// Runs in order with the Router's previous event writes.
+    pub(crate) fn event_exists(&self, event_id: &str) -> Option<bool> {
+        let (reply, wait) = mpsc::sync_channel(1);
+        self.0
+            .send(Message::EventExists(event_id.to_owned(), reply))
+            .ok()?;
+        wait.recv_timeout(COMMITTED_TIMEOUT).ok()?.ok()
     }
 }
 
@@ -224,6 +235,10 @@ impl Writer {
                     self.commit();
                     let _ = done.try_send(self.batch.is_empty());
                 }
+                Ok(Message::EventExists(event_id, reply)) => {
+                    let _ =
+                        reply.try_send(storage::event_exists(&self.conn, &self.batch, &event_id));
+                }
                 Err(RecvTimeoutError::Timeout) => self.commit(),
                 Err(RecvTimeoutError::Disconnected) => return self.finish(),
             }
@@ -300,6 +315,7 @@ impl Writer {
                     self.batch.extend(ops);
                     waiting.push(done);
                 }
+                Message::EventExists(_, _) => {} // The Router has disconnected.
             }
         }
         let result = self.flush_for_shutdown();

@@ -748,6 +748,16 @@ impl Router {
         if self.live_device_paused(event.timestamp_ms) {
             return;
         }
+        if event.attribution_source == AttributionSource::CommunityAdapter {
+            match self.writer.event_exists(&event.event_id) {
+                Some(false) => {}
+                Some(true) => return,
+                None => {
+                    log::warn("could not check the community Adapter event ID");
+                    return;
+                }
+            }
+        }
         // OpenCode's V2 plugin synthesises a `session_start` on every first
         // prompt its process sees, so a session can announce itself again:
         // one SESSION_START per session (also across restarts and after a

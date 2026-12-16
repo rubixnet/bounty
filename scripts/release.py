@@ -1,13 +1,16 @@
 """Build, smoke-test and assemble native Traction release archives."""
 
 import argparse
+import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -17,6 +20,7 @@ import uuid
 import zipfile
 
 import release_signing
+from community_adapter_example import session_start
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,7 +146,8 @@ def smoke_test(archive, checksum, version, exe):
             try:
                 # The daemon chooses a free port. On Unix, point the CLI at
                 # an absent socket to exercise the same HTTP path as Windows.
-                args = ["--data-dir", data, "--port", daemon_port(daemon, log)]
+                port = daemon_port(daemon, log)
+                args = ["--data-dir", data, "--port", port]
                 if not exe:
                     args += ["--socket-path", scratch / "absent.sock"]
                 for command, expected in (
@@ -157,6 +162,7 @@ def smoke_test(archive, checksum, version, exe):
                     )
                     if response.returncode or response.stdout.strip() != expected:
                         raise RuntimeError(f"packaged CLI {command} failed: {response}")
+                smoke_community_ingest(cli, args, data, home, scratch, env, int(port))
             finally:
                 if daemon.poll() is None:
                     daemon.terminate()
@@ -165,6 +171,52 @@ def smoke_test(archive, checksum, version, exe):
                     except subprocess.TimeoutExpired:
                         daemon.kill()
                         daemon.wait(timeout=10)
+
+
+def smoke_community_ingest(cli, args, data, home, scratch, env, port):
+    project = home / "community-example"
+    project.mkdir()
+    event = session_start(uuid.uuid4(), time.time_ns() // 1_000_000, project)
+    payload = json.dumps(event).encode("ascii")
+    response = subprocess.run(
+        [cli, "ingest", *args], cwd=scratch, env=env,
+        input=payload, capture_output=True, timeout=10,
+    )
+    if response.returncode or response.stdout.strip() != b"accepted":
+        raise RuntimeError("the packaged CLI refused the community Adapter example")
+
+    # Replay the exact same example over the public HTTP contract. Submit a
+    # distinct session as a barrier to prove the HTTP route also stores rows.
+    second = session_start(uuid.uuid4(), event["timestamp_ms"], project)
+    token = (data / "daemon.token").read_text().strip()
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as bus:
+        for body in (payload, json.dumps(second).encode("ascii")):
+            bus.request("POST", "/v1/event", body, {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            })
+            reply = bus.getresponse()
+            if reply.status != 202 or json.loads(reply.read()) != {"status": "accepted"}:
+                raise RuntimeError("HTTP refused the community Adapter example")
+
+    database = (data / "traction.db").as_uri() + "?mode=ro"
+    expected_ids = {event["event_id"], second["event_id"]}
+    deadline = time.monotonic() + 10
+    with contextlib.closing(sqlite3.connect(database, uri=True)) as db:
+        while time.monotonic() < deadline:
+            rows = db.execute(
+                "SELECT event_id, project_id, schema_version FROM traction_event "
+                "WHERE harness_id = 'community' AND attribution_source = 'community_adapter'"
+            ).fetchall()
+            if {row[0] for row in rows} == expected_ids:
+                projects = {row[1] for row in rows}
+                if (len(rows) == 2 and len(projects) == 1
+                        and all(project and project.startswith("dir:") for project in projects)
+                        and all(row[2] == 1 for row in rows)):
+                    return
+                break
+            time.sleep(0.1)
+    raise RuntimeError("expected two distinct routed schema-v1 community events in SQLite")
 
 
 def shipped_executables(system):

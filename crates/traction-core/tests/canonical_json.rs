@@ -137,6 +137,9 @@ fn equal_events_built_in_different_field_orders_give_identical_bytes() {
 fn every_event_type_and_harness_round_trips_through_canonical_json() {
     for event_type in EventType::ALL {
         for harness_id in HarnessId::ALL {
+            if harness_id == HarnessId::Community && event_type == EventType::FileMutation {
+                continue;
+            }
             let mut event = parse(&protocol_example());
             event.event_type = event_type;
             event.harness_id = Some(harness_id);
@@ -144,6 +147,11 @@ fn every_event_type_and_harness_round_trips_through_canonical_json() {
             if event_type == EventType::FileMutation {
                 event.attribution_source = AttributionSource::FileWatcher;
                 event.metrics_only.mutation_kind = Some(MutationKind::Renamed);
+            }
+            if harness_id == HarnessId::Community {
+                event.attribution_source = AttributionSource::CommunityAdapter;
+                event.session_id = Some("org.example.adapter:session-1".into());
+                event.parent_orchestrator_id = None;
             }
             event.validate().expect("still a valid Traction Event");
             let bytes = event.to_canonical_json();

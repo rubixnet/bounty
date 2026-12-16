@@ -14,6 +14,7 @@
 //! Subcommands:
 //! - `--version` prints the packaged version without starting the daemon.
 //! - `doctor [--json]` reports local installation health without making changes.
+//! - `ingest` submits one schema-v1 event on stdin through the authenticated bus.
 //! - `uninstall [--dry-run] [--purge-local [--purge-exports]] [--data-dir <path>] [--port <n>]` removes the
 //!   per-user installation. Local data and exports are kept by default.
 //! - `pause [30m|2h]`, `resume` and `pause-status` (each with the usual
@@ -134,6 +135,10 @@ fn run() -> Result<(), String> {
         Some("doctor") => {
             args.next();
             return finish(traction_daemon::run_doctor(args));
+        }
+        Some("ingest") => {
+            args.next();
+            return traction_daemon::run_ingest(args);
         }
         Some(name @ ("pause" | "resume" | "pause-status")) => {
             let command = match name {

@@ -489,10 +489,7 @@ impl Bus {
         if path == PROJECT_PATH {
             return self.register(&body).await;
         }
-        let event = TractionEvent::from_json(&body)
-            .map_err(|error| Rejection::bad_request(error.code()))?;
-        check_policy(&event)?;
-        EventRow::check(&event).map_err(|error| Rejection::bad_request(error.code()))?;
+        let event = parse_event(&body).map_err(Rejection::bad_request)?;
         self.router
             .try_route(event)
             .map(|()| Reply::Accepted)
@@ -699,6 +696,14 @@ impl Bus {
     }
 }
 
+/// Parse a normalized event and apply policy shared by the bus and CLI.
+pub(crate) fn parse_event(body: &[u8]) -> Result<TractionEvent, &'static str> {
+    let event = TractionEvent::from_json(body).map_err(|error| error.code())?;
+    check_policy(&event)?;
+    EventRow::check(&event).map_err(|error| error.code())?;
+    Ok(event)
+}
+
 /// What an external caller may send, on top of `traction-core` validation.
 ///
 /// - Every `FILE_MUTATION` is refused (`external_file_mutation`): in v1 only
@@ -708,23 +713,20 @@ impl Bus {
 ///   against core loosening that rule.
 /// - `browser_extension`, `editor_extension` and `manual_pick` are reserved
 ///   until their sub-step turns them on (`reserved_attribution_source`).
-fn check_policy(event: &TractionEvent) -> Result<(), Rejection> {
+fn check_policy(event: &TractionEvent) -> Result<(), &'static str> {
     if event.event_type == EventType::FileMutation {
-        return Err(Rejection::bad_request("external_file_mutation"));
+        return Err("external_file_mutation");
     }
     match event.attribution_source {
         AttributionSource::HarnessHook
         | AttributionSource::HarnessPlugin
         | AttributionSource::HarnessLog
-        | AttributionSource::HarnessDbPoll => Ok(()),
-        AttributionSource::FileWatcher => {
-            Err(Rejection::bad_request("internal_attribution_source"))
-        }
+        | AttributionSource::HarnessDbPoll
+        | AttributionSource::CommunityAdapter => Ok(()),
+        AttributionSource::FileWatcher => Err("internal_attribution_source"),
         AttributionSource::BrowserExtension
         | AttributionSource::EditorExtension
-        | AttributionSource::ManualPick => {
-            Err(Rejection::bad_request("reserved_attribution_source"))
-        }
+        | AttributionSource::ManualPick => Err("reserved_attribution_source"),
     }
 }
 

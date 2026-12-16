@@ -108,10 +108,16 @@ fn every_harness_id_round_trips_with_its_protocol_spelling() {
         (HarnessId::OpenCode, "opencode"),
         (HarnessId::CodexCli, "codex-cli"),
         (HarnessId::CodexDesktop, "codex-desktop"),
+        (HarnessId::Community, "community"),
     ];
     assert_eq!(spellings.len(), HarnessId::ALL.len());
     for (harness, spelling) in spellings {
-        let wire = with("harness_id", json!(spelling));
+        let mut wire = with("harness_id", json!(spelling));
+        if harness == HarnessId::Community {
+            wire["attribution_source"] = json!("community_adapter");
+            wire["session_id"] = json!("org.example.adapter:session-1");
+            wire["parent_orchestrator_id"] = Value::Null;
+        }
         let event = parse(&wire).expect("every protocol Harness is accepted");
         assert_eq!(event.harness_id, Some(harness));
         assert_eq!(harness.as_str(), spelling);
@@ -188,6 +194,7 @@ fn every_attribution_source_round_trips_with_its_protocol_spelling() {
         (AttributionSource::BrowserExtension, "browser_extension"),
         (AttributionSource::EditorExtension, "editor_extension"),
         (AttributionSource::ManualPick, "manual_pick"),
+        (AttributionSource::CommunityAdapter, "community_adapter"),
     ];
     assert_eq!(spellings.len(), AttributionSource::ALL.len());
     for (source, spelling) in spellings {
@@ -198,6 +205,11 @@ fn every_attribution_source_round_trips_with_its_protocol_spelling() {
             protocol_example()
         };
         wire["attribution_source"] = json!(spelling);
+        if source == AttributionSource::CommunityAdapter {
+            wire["harness_id"] = json!("community");
+            wire["session_id"] = json!("org.example.adapter:session-1");
+            wire["parent_orchestrator_id"] = Value::Null;
+        }
         let event = parse(&wire).expect("every protocol attribution source is accepted");
         assert_eq!(event.attribution_source, source);
         assert_eq!(source.as_str(), spelling);

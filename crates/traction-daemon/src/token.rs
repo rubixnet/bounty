@@ -44,9 +44,7 @@ impl BusToken {
         presented.len() == TOKEN_HEX_LEN && bool::from(self.0.ct_eq(presented))
     }
 
-    /// The token's text, for the one place it must be copied: the Windows
-    /// per-user `TRACTION_TOKEN` variable the installer sets.
-    #[cfg(windows)]
+    /// The token bytes for local clients and the Windows installer.
     pub(crate) fn reveal(&self) -> &[u8] {
         &self.0
     }

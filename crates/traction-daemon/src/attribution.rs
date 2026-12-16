@@ -195,7 +195,13 @@ impl Attribution {
             state.move_to(event.project_id.clone(), ts);
         }
         match event.event_type {
-            EventType::PromptSubmit if hook => state.turn_open = true,
+            // Community turn boundaries drive Agent Compute and Device Pause,
+            // without opening a window that claims watcher observations.
+            EventType::PromptSubmit
+                if hook || event.attribution_source == AttributionSource::CommunityAdapter =>
+            {
+                state.turn_open = true;
+            }
             EventType::PromptSubmit if log => {
                 state.has_boundaries = true;
                 state.close(Kind::LogTurn, ts);

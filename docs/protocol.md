@@ -4,6 +4,7 @@
 
 - **Unix (macOS/Linux):** `$XDG_RUNTIME_DIR/traction.sock` (fallback `~/.traction/daemon.sock`, mode `0600`)
 - **HTTP Loopback (All OS):** `http://127.0.0.1:41937/v1/event`
+- **Community Adapters:** [Open Traction Ingestion Spec v1](open-ingestion.md) defines normalized HTTP submissions, `traction ingest`, and a working example.
 - **Auth:** `Authorization: Bearer <token>` read from `~/.traction/daemon.token` (auto-generated 32-byte random hex, mode `0600`).
 - **Request Hardening:** Reject any request whose `Host` header is not `127.0.0.1:41937` or `localhost:41937`, and any request carrying an `Origin` header other than the daemon's own Review UI origin (blocks DNS rebinding and browser CSRF). The `Host` check applies to loopback HTTP only: Unix-socket requests skip it (no TCP origin; the socket is `0600`) but still pass the `Origin` and token checks (see `docs/adr/0003-uds-skips-host-check.md`).
 - **Source Policy:** after validation the bus refuses, with `400`, any `FILE_MUTATION` (`external_file_mutation`; only the daemon's own watcher produces them), `attribution_source: file_watcher` (`internal_attribution_source`) and the reserved `browser_extension`, `editor_extension` and `manual_pick` (`reserved_attribution_source`).
@@ -62,7 +63,7 @@ Raw prompt text, file contents, secrets, and raw tool stdout/stderr are **FORBID
   "schema_version": 1,
   "event_id": "019a7c2e-8b4d-7000-8000-000000000001",
   "timestamp_ms": 1795432800000,
-  "harness_id": "claude-code | opencode | codex-cli | codex-desktop | null (manual FILE_MUTATION only)",
+  "harness_id": "claude-code | opencode | codex-cli | codex-desktop | community | null (manual FILE_MUTATION only)",
   "session_id": "string | null (manual FILE_MUTATION only)",
   "parent_orchestrator_id": null,
   "event_type": "SESSION_START | PROMPT_SUBMIT | PERMISSION_REQUEST | TOOL_PRE | TOOL_POST | TOOL_FAIL | SUBAGENT_START | SUBAGENT_STOP | CWD_CHANGE | TURN_END | STOP_FAILURE | SESSION_END | FILE_MUTATION",
@@ -71,7 +72,7 @@ Raw prompt text, file contents, secrets, and raw tool stdout/stderr are **FORBID
   "project_id": "git:<64 hex> | dir:<64 hex> | null (see 2a)",
   "model_id": "optional-model-string",
   "network_class": "cloud_api | local_model | manual",
-  "attribution_source": "harness_hook | harness_plugin | harness_log | harness_db_poll | file_watcher | browser_extension | editor_extension | manual_pick",
+  "attribution_source": "harness_hook | harness_plugin | harness_log | harness_db_poll | file_watcher | browser_extension | editor_extension | manual_pick | community_adapter",
   "metrics_only": {
     "prompt_char_len": 142,
     "repo_symbol_hits": 3,
@@ -91,7 +92,8 @@ Field rules (still `schema_version: 1`; every rejection is a value-free reason c
 - `project_id` is optional on the wire. When present it must be `git:<64 lowercase hex>` or `dir:<64 lowercase hex>` (`invalid_project_id`). The daemon's Project Router is authoritative and replaces any Adapter-supplied value with its own, so Adapters should omit it.
 - `attribution_source` is required and closed (unknown spellings are `malformed_event`):
   - `harness_hook` (Claude Code HTTP hooks), `harness_plugin` (OpenCode plugin), `harness_log` (Codex rollout tailing), `harness_db_poll` (OpenCode read-only SQLite fallback), `file_watcher` (the daemon's own watcher; daemon-internal only).
-  - Reserved, accepted by `traction-core` but refused by the Local Ingestion Bus until their sub-step turns them on: `browser_extension`, `editor_extension` (Open Ingestion Spec, Step 6d) and `manual_pick` (a later user-driven attribution; semantics defined when enabled).
+  - `community_adapter` pairs with `harness_id: community` and a namespaced session ID. See the [community identity rules](open-ingestion.md#community-identity).
+  - Reserved, accepted by `traction-core` but refused by the Local Ingestion Bus: `browser_extension`, `editor_extension` and `manual_pick`.
 - `harness_id` and `session_id`: every event type except `FILE_MUTATION` requires both (`missing_harness`, `missing_session`). A `FILE_MUTATION` carries both (attributed to a Harness session) or neither (manual work); one without the other is rejected with the missing one's code. A manual `FILE_MUTATION` must have `network_class: manual` (`manual_mutation_not_manual`).
 - `attribution_source: file_watcher` is valid only on `FILE_MUTATION` (`unexpected_file_watcher`), and a `FILE_MUTATION` must have `attribution_source: file_watcher` (`invalid_attribution_source`).
 - `metrics_only.mutation_kind` is required on a `FILE_MUTATION` (`missing_mutation_kind`) and forbidden on every other event type (`unexpected_mutation_kind`).
