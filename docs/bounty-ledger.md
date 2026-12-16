@@ -1,10 +1,10 @@
 # Step 6 bounty evidence ledger
 
-Evidence collected on 2026-12-16. Verified distribution receipts below apply to **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The passing mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The reviewed Ticket 30 revision is **`6a86499878c3af56524078af78d24346c3979594`**. Release candidate **`90f8ba9238ed2c0b3025311f387f535d20212efe`** has a dispatched workflow with no verified conclusion at this check. Priced-host proof, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate workflow][release-90f8] · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
+Evidence collected on 2026-12-16. Verified distribution receipts below apply to **`c80e0868890760faf0fef8c5e1807e2ee11b199c`**. The passing mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The reviewed Ticket 30 revision is **`6a86499878c3af56524078af78d24346c3979594`**. Final release verification, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
 
 ## Release candidate
 
-Run 49807024202 was queued with no conclusion reported when checked on 2026-12-16. The completed receipts in this section come from the earlier candidate. [Candidate run for `90f8ba9`][release-90f8]
+Attempt 1 of run 49815969297 is blocked on GitHub macOS runner capacity per the release handoff. Run 49807024202 was the earlier dispatch for `90f8ba9`. The completed receipts in this section come from `c80e086`. [Current release attempt][release-current] · [Earlier candidate run for `90f8ba9`][release-90f8]
 
 [Release run 49761784908, attempt 3][release] succeeded. Its [CI evidence matrix][ci] confirmed Rust, OpenCode plugin, design lint and Idle Budget on Linux, macOS and Windows. The [Linux Postgres 17 job][web] ran the server suites with S3 and built the standalone Next.js app with `npm run build -w apps/web`. It ran typecheck and packaged Chromium coverage through Axum on the same origin, including the landing and comparison pages, reviewer route, local OIDC, Project linking and merge, visibility and SVG embeds, and authenticated SSE with reconnect. The browser OIDC test uses the repository’s local issuer. [CI workflow at the candidate revision](https://github.com/rubixnet/bounty/blob/c80e0868890760faf0fef8c5e1807e2ee11b199c/.github/workflows/ci.yml)
 
@@ -69,10 +69,10 @@ tree based on `81aa13633da93c409c9fa2094235be38d79cc939`.
 
 | Final evidence | Status |
 |---|---|
-| Full release SHA | Dispatched candidate `90f8ba9238ed2c0b3025311f387f535d20212efe`. Final release approval is pending. [Candidate run][release-90f8] |
-| Matching candidate rebuild | Run 49807024202 is dispatched. Verify the packaged Chromium and production build jobs, three-OS CI and Idle Budget, archive and source digests, and native installer and aggregate receipts when available. [Candidate run][release-90f8] · [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
+| Full release SHA | Final release approval is pending. [Current release attempt][release-current] |
+| Matching candidate rebuild | Packaged Chromium and production build jobs, three-OS CI and Idle Budget, archive and source digests, native installer and aggregate receipts still require verification for the final release. [Current release attempt][release-current] · [Candidate verification](releases.md#run-and-verify-a-release-candidate) |
 | Fresh, unfamiliar reviewer | Pending the timed two-URL walkthrough. Record the SHA, order, elapsed seconds, answer, evidence cited and result. [Facilitator setup and result table](walkthrough-step-5.md) |
-| Full load and all-in monthly cost | The full mixed ladder and both amortized price checks passed. Direct capacity and deployment receipts for both priced hosts are pending. [Mixed load and cost](#mixed-load-and-all-in-cost) |
+| Full load and all-in monthly cost | The full mixed ladder passed in CI. The single AX42-1 clears the modeled cash ceilings for both workloads. Direct capacity, deployment and bounded production billing evidence are pending. [Mixed load and cost](#mixed-load-and-all-in-cost) |
 | Maintainer sign-off | Pending review of the walkthrough, matching release evidence and remaining bounty criteria |
 
 ## Bounty criteria
@@ -93,7 +93,7 @@ The regression run at `b36683a` passed Postgres 17 with packaged Chromium, load 
 | 8 | **Windows, macOS, Linux and low-spec use.** Six native installer runs passed on four targets. All three headless Idle Budget jobs passed with the Tray Helper accounted for separately. [Native installation](#native-installation-and-lifecycle) · [Idle Budget](#idle-budget) | Older Windows hardware, combined desktop overhead and final revision results. |
 | 9 | **Trustworthy submitted hours.** Deterministic verification checks signed Chains and Anchors, frame hashes, submission eligibility and overlap. Candidate Postgres tests cover the bounded post-Anchor tail, resubmission after sync and append-only Verdicts with legitimate account erasure. Step 5 tested attack detection and reviewer surfacing. Heuristic Triage runs first, and Jev can only escalate. [Step 4 gate evidence](gate-ledger.md#step-4-exit-gate) · [Step 5 report](redteam-step-5.md) · [Historical run at `7195279`][history] · [Candidate Postgres regression][web] | Automated fixtures establish the tested checks. The fraction of accepted hours that represents real Productive Struggle in ordinary use remains unmeasured. |
 | 10 | **External audit.** The reviewer UI exposes a Flamegraph, readable Anomaly Pins and submitted Frame evidence. The two four-hour Projects drive the first-paint and packaged Chromium checks in Postgres. The 2026-12-13 assisted attempt is recorded with unconfirmed familiarity and no time from the first URL. [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Existing walkthrough record](walkthrough-step-5.md#result-table) | Qualifying walkthrough and maintainer sign-off pending. A fresh reviewer must correctly identify the scripted Project and cite an Anomaly Pin or Flamegraph reason under 120 seconds from opening the first review URL. |
-| 11 | **All-in hosting.** The historical Step 4 ingest-only run reached 28.15 ms p95 and 126.31 MiB Axum RSS at 765 req/s, with zero request errors. The passing Step 6 mixed run recorded 21.647 ms ingest p95 and 149.969 MiB Axum RSS at 765 offered req/s, with zero errors. The strict calculation gives $168.518/month normal and $450.490833333…/month peak with amortized setup. [Step 4 full-scale run at `2daf396`][old-load] · [Step 6 cost and load evidence](#mixed-load-and-all-in-cost) | Direct deployment and measured fit on the two priced tiers. |
+| 11 | **All-in hosting.** The historical Step 4 ingest-only run reached 28.15 ms p95 and 126.31 MiB Axum RSS at 765 req/s, with zero request errors. The passing Step 6 mixed run recorded 21.647 ms ingest p95 and 149.969 MiB Axum RSS at 765 offered req/s, with zero errors. The single AX42-1 projects $168.518/month normal and $257.1575/month peak amortized. Its highest modeled cash amounts are $271.0005 and $359.64 including full setup, annual domain and host tax sensitivity. [Step 4 full-scale run at `2daf396`][old-load] · [Step 6 cost and load evidence](#mixed-load-and-all-in-cost) | Direct fit on one AX42-1 in FSN1 for both workloads, matching deployment receipts and a bounded production billing configuration. |
 
 ### Declared platform limits
 
@@ -114,19 +114,21 @@ The first Ticket 27 run at `2746fc0` failed at S3 readiness. The 16-connection A
 | Observed SSR visits / asset requests, SSE refreshes / reconnects | 173 / 1,385, 72 / 24 | 197 / 1,577, 288 / 96 |
 | Verified Audit Bundles and S3 operations | 6 objects, 7,649,187 bytes, 6 PUT and 6 GET | 6 objects, 7,649,005 bytes, 6 PUT and 6 GET |
 | Projected monthly host requests and wire traffic including backups | 7.271M, 1.288 TB | 19.805M, 3.135 TB |
-| CPU, RAM, month-12 disk demand and uplink screened against advertised limits | 3.753 cores / 8, 1.572 / 64 GB, 199.647 / 512 GB, 466.35 / 1,000 Mbit/s | 3.902 cores / 16, 1.639 / 128 GB, 232.060 / 1,920 GB, 787.05 / 1,000 Mbit/s |
+| CPU, RAM, month-12 disk demand and uplink screened against one AX42-1 | 3.753 cores / 8, 1.572 / 64 GB, 199.647 / 512 GB, 466.35 / 1,000 Mbit/s | 3.902 cores / 8, 1.639 / 64 GB, 232.060 / 512 GB, 787.05 / 1,000 Mbit/s |
 | Step 4 historical price / headroom | $167.95 / $132.05 | $450.28 / $49.72 |
-| Exact amortized total, ceiling and headroom | 84259/500 USD ($168.518), $300, $131.482 | 540589/1200 USD ($450.490833333…), $500, $49.509166666… |
-| Full setup in one cash month at month-12 usage, headroom | 82733/375 USD ($220.621333333…), $79.378666666… | 705193/1200 USD ($587.660833333…), −$87.660833333… |
+| Exact amortized total, ceiling and headroom | 84259/500 USD ($168.518), $300, $131.482 | 102863/400 USD ($257.1575), $500, $242.8425 |
+| Exact cash month including full setup and annual domain, EUR at $1.16 and 0% VAT | 461721/2000 USD ($230.8605) | 639/2 USD ($319.50) |
+| Highest modeled cash month, headroom | $271.0005, $28.9995 | $359.64, $140.36 |
+| Binding cash allocation including R2 reserve, headroom | $277.99, $22.01 | $372.99, $127.01 |
 | Strict calculator price / capacity / combined verdict | true / false / false | true / false / false |
-| Direct priced-host proof with public edge and mixed disk I/O | Pending AX42-1, FSN1 | Pending AX102-1, FSN1 |
+| Direct proof with public edge and mixed disk I/O on one AX42-1, FSN1 | Pending normal measurement | Pending peak measurement |
 
-Ticket 28 prices 15,488 MAU and 109,759 logged hours/month in both scenarios. The strict command reproduced the saved receipt and exits **1** with passing prices and missing priced-host evidence. Both tiers require passing measurements with the public edge, deployment records and matched report hashes before hosting sign-off. [Measured resources and Frame mixes](mixed-load.md#passing-run-resource-measurements) · [Measured cost inputs and strict receipt](step-6-cost.md#measured-github-actions-run) · [Capacity screen](step-6-cost.md#capacity-screening) · [Step 4 price model](cost-model.md)
+Ticket 28 prices 15,488 MAU and 109,759 logged hours/month in both scenarios. The former AX102-1 peak passed amortized at $450.490833333… and fails the strict cash check at $597.90 before VAT. The strict command exits **1** because priced-host evidence is pending even though the AX42-1 passes the modeled price checks. Hosting approval requires passing measurements on the actual AX42-1 with the public edge, deployment records and matching report hashes, and a production configuration that bounds all invoices at $500 peak. Usage-based R2 charges and email overages can exceed calculator estimates. [Measured resources and Frame mixes](mixed-load.md#passing-run-resource-measurements) · [Strict receipt](step-6-cost.md#measured-github-actions-run) · [Capacity screen](step-6-cost.md#capacity-screening) · [Production billing requirements](step-6-cost.md#production-billing-requirements)
 
 ## Step 6 exit gates
 
-- [ ] **CI, design seam, AGPLv3 and cross-platform builds.** The earlier candidate checks passed. Verify the dispatched `90f8ba9` run and record matching production build and browser results, three-OS CI and Idle Budget, archive digests, advertised install receipts, corresponding source and publication evidence. [Release candidate](#release-candidate)
-- [ ] **Hosting at or below $300/month normal and $500/month peak.** The mixed ladder and amortized price checks passed. Both priced-tier deployment and measured capacity receipts remain pending. [Mixed load and cost](#mixed-load-and-all-in-cost)
+- [ ] **CI, design seam, AGPLv3 and cross-platform builds.** The earlier candidate checks passed. The final candidate needs matching production build and browser results, three-OS CI and Idle Budget, archive digests, advertised install receipts, corresponding source and publication evidence. [Release candidate](#release-candidate)
+- [ ] **Hosting at or below $300/month normal and $500/month peak.** The mixed ladder and the AX42-1 cash-month price checks passed in the model. Direct capacity for both workloads on the single priced host, deployment records and bounded production billing remain pending. [Mixed load and cost](#mixed-load-and-all-in-cost)
 - [ ] **All 11 criteria, including the passing walkthrough and recorded human sign-off.** Ticket 30 owns the fresh timed walkthrough on the revised UI, final revision evidence and handoff for human approval. The walkthrough and human sign-off are pending. [Bounty criteria](#bounty-criteria) · [Ticket 30](../.scratch/step-6/issues/30-readable-anomaly-pins.md)
 
 ## Step 5 dispositions and post-launch objective
@@ -135,6 +137,7 @@ The prior Step 5 record defers (a) the Verdict delete guard with account erasure
 
 The 1,000 weighted Projects figure is a post-launch adoption objective. [Step 6 objective](steps.md#step-6-strictly-last-nextjs-frontend-uiux--post-v1-expansion)
 
+[release-current]: https://github.com/rubixnet/bounty/actions/runs/49815969297/attempts/1
 [release-90f8]: https://github.com/rubixnet/bounty/actions/runs/49807024202
 [release]: https://github.com/rubixnet/bounty/actions/runs/49761784908/attempts/3
 [ci]: https://github.com/rubixnet/bounty/actions/runs/49761784908/job/153355662549

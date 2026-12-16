@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from hashlib import sha256
@@ -22,6 +22,7 @@ ACTIVE_SECONDS = DAYS * 2 * 3_600
 GB = 10**9
 INGEST_P95_LIMIT_MS = 50
 EUR_USD = Fraction("1.16")
+HETZNER_VAT = Fraction("0.19")
 R2_STORAGE = Fraction("0.0185")
 R2_HISTORICAL = Fraction("0.015")
 IPV4_EUR = Fraction("1.70")
@@ -56,17 +57,23 @@ class Scenario:
     monthly_usd_excluding_ip: str
     setup_usd: int
     old_usd: tuple[str, ...]
+    r2_reserve_usd: int
 
 
 BASE = Scenario(
     7650, 2, 24, 10, 1, 40, 0, 300, "AX42-1", "8700GE", 8, 64, 512, "97.30", 49,
     "117.10", 59,
     ("114.84", "4.74", "0", "1.24", "6.20", "0", "40", "0", "0", "0.93", "0"),
+    r2_reserve_usd=15,
 )
-PEAK = Scenario(
-    2000, 8, 96, 30, 2, 100, 20, 500, "AX102-1", "7950X3D", 16, 128, 1920, "257.30", 129,
-    "302.10", 149,
-    ("300.44", "12.47", "0", "4.03", "12.41", "0", "100", "0", "0", "0.93", "20"),
+PEAK = replace(
+    BASE, interval_ms=2000, page_rate=8, streams=96, participation_pct=30,
+    backup_multiple=2, jev=100, email_usd=20, cap=500, r2_reserve_usd=30,
+    old_usd=("300.44", "12.47", "0", "4.03", "12.41", "0", "100", "0", "0", "0.93", "20"),
+)
+FORMER_PEAK = replace(
+    PEAK, sku="AX102-1", cpu="7950X3D", cores=16, ram_gb=128, raid_gb=1920,
+    monthly_eur="257.30", setup_eur=129, monthly_usd_excluding_ip="302.10", setup_usd=149,
 )
 
 
@@ -463,14 +470,42 @@ def costs(scenario, usage, backup_dump_bytes, *, archive_scale=1, rate=R2_STORAG
     }
 
 
-def break_even(scenario, prices, usage, backup_gb):
-    fixed = sum(prices.values()) - prices["archives"] - prices["backup"]
+def cash_month_budget(scenario, prices):
+    # Charge a full setup and annual renewal together at month-12 usage.
+    other = sum(prices.values()) - prices["host"] - prices["setup"] - prices["domain"] + DOMAIN_ANNUAL_USD
+    eur_host = prices["host"] + prices["setup"] * MONTHS
+    usd_host = Fraction(scenario.monthly_usd_excluding_ip) + IPV4_USD + scenario.setup_usd
+    totals = {
+        "hetzner_eur": other + eur_host,
+        "hetzner_eur_19_pct_vat": other + eur_host * (1 + HETZNER_VAT),
+        "hetzner_usd": other + usd_host,
+        "hetzner_usd_19_pct_vat": other + usd_host * (1 + HETZNER_VAT),
+    }
+    binding = max(totals, key=totals.__getitem__)
+    r2_price = prices["archives"] + prices["backup"] + prices["r2_operations"]
+    reserve_increment = max(0, scenario.r2_reserve_usd - r2_price)
+    allocated_total = totals[binding] + reserve_increment
+    return {
+        "setup_usd": prices["setup"] * MONTHS, "annual_domain_usd": DOMAIN_ANNUAL_USD,
+        "total_usd": totals["hetzner_eur"], "total_usd_exact": str(totals["hetzner_eur"]),
+        "headroom_usd": scenario.cap - totals["hetzner_eur"],
+        "variants_usd": totals, "variants_usd_exact": {name: str(total) for name, total in totals.items()},
+        "binding_variant": binding, "r2_reserve_increment_usd": reserve_increment,
+        "binding_total_usd": allocated_total, "binding_total_usd_exact": str(allocated_total),
+        "binding_headroom_usd": scenario.cap - allocated_total,
+        "pass": allocated_total <= scenario.cap,
+    }
+
+
+def break_even(scenario, cash_total, prices, usage, backup_gb):
+    fixed = cash_total - prices["archives"] - prices["backup"]
+    fixed_with_reserve = fixed - prices["r2_operations"] + scenario.r2_reserve_usd
     # Included uplink and R2 egress have zero marginal web/SSE charge
     # through the measured load envelope. Additional costs are sensitivities.
     rows = []
     for load, extra in ((Fraction(1, 2), 0), (1, 0), (2, 0), (2, 10), (2, 25), (2, 50)):
         max_archive_gb = 10 + math.floor((scenario.cap - fixed - extra) / R2_STORAGE) - backup_gb
-        feasible = fixed + extra <= scenario.cap and max_archive_gb >= 0
+        feasible = max(fixed, fixed_with_reserve) + extra <= scenario.cap and max_archive_gb >= 0
         rows.append({
             "web_sse_load_multiple": load,
             "monthly_page_and_sse_requests": load * (usage["web"]["page_requests"] + usage["web"]["sse_requests"]),
@@ -543,10 +578,6 @@ def capacity(scenario, usage, backup_dump, target, deployment):
     }
 
 
-def verdict(total, cap, capacity_supported):
-    return total <= cap and capacity_supported
-
-
 def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
     dump = Fraction(baseline_db) * scenario.backup_multiple / 4
     prices, r2 = costs(scenario, usage, dump)
@@ -555,6 +586,7 @@ def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
     total = sum(prices.values())
     baseline = sum(old.values())
     upfront_setup_total = total + prices["setup"] * (MONTHS - 1)
+    cash = cash_month_budget(scenario, prices)
     traffic_bytes = (
         usage["web"]["page_body_bytes"] + usage["web"]["sse_body_bytes"]
         + usage["non_web_body_bytes"] + r2["backup_upload_bytes_per_month"] + r2["backup_restore_bytes_per_month"]
@@ -573,8 +605,9 @@ def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
         "monthly_usd": total, "monthly_usd_exact": str(total),
         "monthly_delta_usd": total - baseline, "headroom_usd": scenario.cap - total,
         "headroom_with_upfront_setup_usd": scenario.cap - upfront_setup_total,
-        "ceiling_usd": scenario.cap, "price_pass": total <= scenario.cap,
-        "pass": verdict(total, scenario.cap, sizing["pass"]),
+        "ceiling_usd": scenario.cap, "amortized_price_pass": total <= scenario.cap,
+        "cash_month": cash, "price_pass": cash["pass"],
+        "pass": cash["pass"] and sizing["pass"],
         "lines": {line: {"old_usd": old[line], "new_usd": prices[line], "delta_usd": prices[line] - old[line]}
                   for line in LINES},
         "total_host_body_bytes_per_month": traffic_bytes,
@@ -584,13 +617,15 @@ def evaluate(scenario, usage, baseline_db, target=None, deployment=None):
         "sensitivity_monthly_usd": {
             "historical_r2_price": sum(costs(scenario, usage, dump, rate=R2_HISTORICAL)[0].values()),
             "double_archive_bytes_or_retention": sum(costs(scenario, usage, dump, archive_scale=2)[0].values()),
-            "hetzner_19_pct_vat": sum(costs(scenario, usage, dump, host_tax=Fraction("0.19"))[0].values()),
+            "hetzner_19_pct_vat": sum(costs(scenario, usage, dump, host_tax=HETZNER_VAT)[0].values()),
             "hetzner_usd_billing": total - prices["host"] - prices["setup"]
             + Fraction(scenario.monthly_usd_excluding_ip) + IPV4_USD + Fraction(scenario.setup_usd, MONTHS),
             "steady_state_after_setup": total - prices["setup"],
             "month_12_usage_with_upfront_setup": upfront_setup_total,
         },
-        "frame_web_sse_break_even": break_even(scenario, prices, usage, r2["retained_backup_gb"]),
+        "frame_web_sse_break_even": break_even(
+            scenario, cash["variants_usd"][cash["binding_variant"]], prices, usage, r2["retained_backup_gb"],
+        ),
     }
 
 
@@ -670,6 +705,14 @@ def main():
             result[key]["report_sha256"] = digest
             result[key]["priced_host_report_sha256"] = target_digest
             result[key]["deployment_details_sha256"] = deployment_digest
+        former_prices, _ = costs(FORMER_PEAK, result["peak"]["usage"], result["peak"]["r2"]["backup_dump_bytes"])
+        former_total = sum(former_prices.values())
+        result["former_peak_ax102_1"] = {
+            "ceiling_usd": FORMER_PEAK.cap,
+            "monthly_usd": former_total, "monthly_usd_exact": str(former_total),
+            "amortized_price_pass": former_total <= FORMER_PEAK.cap,
+            "cash_month": cash_month_budget(FORMER_PEAK, former_prices),
+        }
     except EvidenceError as error:
         print(error, file=sys.stderr)
         return 2

@@ -1,5 +1,7 @@
 # Cost Model (Step 4 Gate 2)
 
+This page records the Step 4 amortized baseline. Ticket 28 prices one AX42-1 for both workloads and checks full setup, annual domain renewal and currency and tax sensitivities against the cash-month ceilings. The former AX102-1 peak plan fails the $500 cash-month check. [Current cost model, capacity evidence and approval requirements](step-6-cost.md)
+
 All figures are monthly USD at **15,488 MAU / 109,759 hours a month** (Requirement 11). Targets: **≤ $300** at that load, and **≤ $500** under the load test's peak burst. Prices were read on **2026-11-27** from the pages named in each line. Where a price comes only from third-party pages or is an assumption, the line says so.
 
 **Exchange rate (assumption):** 1 EUR = 1.16 USD. No live rate was fetched. Hetzner bills in EUR excluding VAT; re-check the rate and VAT treatment at purchase.
@@ -76,7 +78,7 @@ The modeled peak has **$49.72/month** of headroom under the $500 ceiling.
 
 ## What can move these numbers
 
-- **Jev** is priced at its configured hard limit because the spend limit is the cap the server enforces (falling back to `HeuristicEngine` when reached), not an estimate. The server never crosses it: a submission's upper-bound estimate (one token per UTF-8 byte of text, `image_token_ceiling` per image) is reserved before anything is sent, and reservations must fit under the limit less `spend_safety_margin` (default 5%, $2 at $40). TypeSafe publishes no image token count, so a reply can bill above its estimate; the margin absorbs that overrun, and one request is bounded by the 64k-token context (~$0.003). The month's spend is persisted in `spend_ledger_file`.
+- **Jev** is priced at its configured monthly limit. Before sending requests, the server reserves estimated cost using one token per UTF-8 byte of text and `image_token_ceiling` per image. Reservations must fit under the limit less `spend_safety_margin` (5% by default, or $2 at $40). When a reservation is refused, the server falls back to `HeuristicEngine`. Replies settle against reported usage in `spend_ledger_file`. The margin covers differences between estimated and billed usage within its allowance. Production approval also requires reconciling the ledger to provider billing, including any charges for requests that returned no usable usage report.
 - **Domain and exchange rate** change by cents and a few dollars; they do not threaten either ceiling.
 - At three times the measured bytes per bucket, month-12 Postgres storage would be 354.53 GB and still fit on the AX42's included disks. R2 backup storage would also triple under the same compression and retention assumptions.
 - **Frames and Redaction (Step 5)** add blob storage that this model does not include; they are out of scope for Step 4.

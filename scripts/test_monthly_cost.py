@@ -13,8 +13,8 @@ import tempfile
 import unittest
 
 from monthly_cost import (
-    BASE, PEAK, EvidenceError, billable_units, costs, evaluate, monthly_usage,
-    validate, verdict,
+    BASE, FORMER_PEAK, PEAK, EvidenceError, billable_units, cash_month_budget,
+    costs, evaluate, monthly_usage, validate,
 )
 
 
@@ -125,14 +125,57 @@ def synthetic_deployment(scenario):
 
 
 class MonthlyCostTest(unittest.TestCase):
-    def test_unrounded_cap_boundaries(self):
-        for cap in (300, 500):
-            with self.subTest(cap=cap):
-                self.assertTrue(verdict(Fraction(cap), cap, True))
-                self.assertTrue(verdict(Fraction(cap) - Fraction("0.01"), cap, True))
-                self.assertFalse(verdict(Fraction(cap) + Fraction("0.01"), cap, True))
-                self.assertFalse(verdict(Fraction(cap) + Fraction("0.000001"), cap, True))
-                self.assertFalse(verdict(Fraction(cap), cap, False))
+    def test_unrounded_cash_month_boundaries(self):
+        for scenario in (BASE, PEAK):
+            usage = usage_for(synthetic_stage(scenario), scenario)
+            prices, _ = costs(scenario, usage, 0)
+            cash = cash_month_budget(scenario, prices)
+            for delta in ("-0.01", "-0.000001", "0", "0.000001", "0.01"):
+                with self.subTest(cap=scenario.cap, delta=delta):
+                    extra = cash["binding_headroom_usd"] + Fraction(delta)
+                    at_boundary = dict(prices, email=prices["email"] + extra)
+                    result = cash_month_budget(scenario, at_boundary)
+                    self.assertEqual(result["binding_headroom_usd"], -Fraction(delta))
+                    self.assertEqual(result["pass"], Fraction(delta) <= 0)
+                    self.assertLess(result["total_usd"], scenario.cap)
+
+    def test_cash_month_pays_full_setup_and_domain_in_every_price_variant(self):
+        usage = usage_for(synthetic_stage(BASE), BASE)
+        prices, _ = costs(BASE, usage, 0)
+        result = cash_month_budget(BASE, prices)
+        other = sum(prices.values()) - sum(prices[line] for line in ("host", "setup", "domain"))
+        self.assertEqual(result["setup_usd"], Fraction("56.84"))
+        self.assertEqual(result["annual_domain_usd"], Fraction("11.17"))
+        for variant, host in (("hetzner_eur", "171.68"), ("hetzner_eur_19_pct_vat", "204.2992"),
+                              ("hetzner_usd", "178"), ("hetzner_usd_19_pct_vat", "211.82")):
+            with self.subTest(variant=variant):
+                bill = other + Fraction("11.17") + Fraction(host)
+                self.assertEqual(result["variants_usd"][variant], bill)
+                self.assertEqual(result["variants_usd_exact"][variant], str(bill))
+
+    def test_cash_gate_counts_r2_reserve_without_double_counting_measured_charges(self):
+        usage = usage_for(synthetic_stage(PEAK), PEAK)
+        prices, _ = costs(PEAK, usage, 0)
+        prices.update(archives=Fraction(8), backup=Fraction(9), r2_operations=Fraction(2))
+        result = cash_month_budget(PEAK, prices)
+        measured_cash = result["variants_usd"][result["binding_variant"]]
+        self.assertEqual(result["r2_reserve_increment_usd"], 11)
+        self.assertEqual(result["binding_total_usd"], measured_cash + 11)
+        self.assertFalse(cash_month_budget(replace(PEAK, cap=measured_cash), prices)["pass"])
+        self.assertTrue(cash_month_budget(replace(PEAK, cap=measured_cash + 11), prices)["pass"])
+
+        prices["backup"] = Fraction(24)
+        self.assertEqual(cash_month_budget(PEAK, prices)["r2_reserve_increment_usd"], 0)
+
+    def test_former_peak_price_fails_even_with_capacity_and_amortized_price_pass(self):
+        usage = usage_for(synthetic_stage(PEAK), PEAK)
+        db = usage_for(synthetic_stage(BASE), BASE)["postgres"]["month_12_bytes"]
+        result = evaluate(FORMER_PEAK, usage, db, target_usage(FORMER_PEAK), synthetic_deployment(FORMER_PEAK))
+        self.assertTrue(result["capacity"]["pass"])
+        self.assertTrue(result["amortized_price_pass"])
+        self.assertGreater(result["cash_month"]["total_usd"], 500)
+        self.assertFalse(result["price_pass"])
+        self.assertFalse(result["pass"])
 
     def test_provider_rounding_and_free_allowance_once(self):
         self.assertEqual(billable_units(10_000_000, 10**6, 10), 0)
@@ -260,15 +303,18 @@ class MonthlyCostTest(unittest.TestCase):
         usage = usage_for(synthetic_stage(BASE), BASE)
         db = usage["postgres"]["month_12_bytes"]
         for scenario in (BASE, PEAK):
-            with self.subTest(scenario=scenario.sku):
+            with self.subTest(cap=scenario.cap):
                 measured = usage_for(synthetic_stage(scenario), scenario)
                 target = target_usage(scenario)
                 deployment = synthetic_deployment(scenario)
                 result = evaluate(scenario, measured, db, target, deployment)
-                total = Fraction(result["monthly_usd_exact"])
+                cash = result["cash_month"]
+                total = Fraction(cash["binding_total_usd_exact"])
                 self.assertTrue(evaluate(replace(scenario, cap=total), measured, db, target, deployment)["pass"])
-                self.assertFalse(evaluate(replace(scenario, cap=total - Fraction("0.01")),
-                                          measured, db, target, deployment)["price_pass"])
+                over = evaluate(replace(scenario, cap=total - Fraction("0.000001")), measured, db, target, deployment)
+                self.assertTrue(over["amortized_price_pass"])
+                self.assertFalse(over["price_pass"])
+                self.assertFalse(over["pass"])
                 max_gb = result["frame_web_sse_break_even"][0]["max_retained_archive_gb"]
                 at_limit = dict(measured, stored_archive_gb=max_gb)
                 self.assertTrue(evaluate(scenario, at_limit, db, target)["price_pass"])
@@ -287,7 +333,10 @@ class MonthlyCostTest(unittest.TestCase):
             self.assertEqual(completed.returncode, 1, completed.stderr)
             result = json.loads(completed.stdout)
             self.assertIn("monthly_usd_exact", result["peak"])
+            self.assertTrue(result["peak"]["cash_month"]["pass"])
             self.assertFalse(result["peak"]["pass"])
+            self.assertTrue(result["former_peak_ax102_1"]["amortized_price_pass"])
+            self.assertFalse(result["former_peak_ax102_1"]["cash_month"]["pass"])
             for name, scenario in (("base", BASE), ("peak", PEAK)):
                 path = Path(tmp) / f"{name}-host.json"
                 path.write_text(json.dumps(synthetic_stage(scenario, priced_host=True)))
@@ -335,7 +384,7 @@ class MonthlyCostTest(unittest.TestCase):
             self.assertEqual(result["peak"]["report_sha256"], sha256(peak.read_bytes()).hexdigest())
             self.assertTrue(result["peak"]["price_pass"])
             self.assertFalse(result["peak"]["pass"])
-            self.assertLess(Decimal(result["peak"]["headroom_with_upfront_setup_usd"]), 0)
+            self.assertGreater(Decimal(result["peak"]["cash_month"]["binding_headroom_usd"]), 0)
 
             completed = subprocess.run(command + ["--peak-host-report", str(peak)],
                                        capture_output=True, text=True, check=False)

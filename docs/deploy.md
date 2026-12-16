@@ -1,10 +1,10 @@
 # Deploying `traction-server`
 
-Axum serves the public origin with embedded migrations and Caddy for TLS. A standalone Next.js process serves the website behind Axum on the same host. **No Docker is required.** Provisioning (buying the server, DNS, the Postgres password, the R2 bucket, the GitHub App and the CI key) is a human step; this page lists what to provision and what to put where. Prices: `docs/cost-model.md`.
+Axum serves the public origin with embedded migrations and Caddy for TLS. A standalone Next.js process serves the website behind Axum on the same host. **No Docker is required.** Provisioning is a human step. Use the [Step 6 cost and capacity model](step-6-cost.md) for the host quote and launch budget.
 
 ## What you need
 
-- A Linux host (the cost model assumes a Hetzner AX42) with Postgres 17 and Caddy 2 installed from the distro or vendor packages.
+- The priced launch candidate is one Hetzner AX42-1 in Falkenstein for normal and peak. Install Postgres 17 and Caddy 2 on the Linux host.
 - A Cloudflare R2 bucket and an S3 API token for it (Audit Bundles and `pg_dump` backups).
 - A domain pointing at the host.
 - A Hack Club Auth OIDC client (`client_id` and secret).
@@ -239,14 +239,10 @@ systemctl status traction-server
 sudo -u postgres psql traction -c '\dt'              # migrated tables, monthly partitions
 ```
 
-## 10. Proving capacity (Gate 1)
+## 10. Verify capacity and the hosting ceiling
 
-The `load` binary drives the real server and Postgres 17. A reduced version runs on every PR (`load-smoke` in `.github/workflows/ci.yml`). The full-scale run is `.github/workflows/load.yml` (nightly and `workflow_dispatch`), which publishes the report as the `gate1-load-report` artifact. To run it by hand against a scratch Postgres (it creates and drops its own database):
+Use the [Step 6 mixed-load workflow and deployed fixture procedure](mixed-load.md#running-on-a-deployed-fixture). Run the normal 200 req/s and peak 765 req/s stages as separate fixture runs on the same priced machine. Include Caddy, Axum, standalone Next.js, Postgres and the object store in the evidence, and use a separate fixture database and bucket for each run. Preserve the raw reports, usable RAID 1 capacity, uplink and host quote.
 
-```sh
-cargo build --release -p traction-server --bins
-target/release/load --database-url postgres://postgres@127.0.0.1/postgres \
-    --devices 15488 --seed-buckets 6600000 --report gate1-load-report.json
-```
+Reproduce the [cost gate](step-6-cost.md#reproduce-the-gate) with the matching CI reports and priced-host measurements before public signup. The maximum is **$300 normal and $500 peak in any modeled billing month**, including the month with full setup and annual domain charges. Compare the actual quote, taxes, currency and account fees with the [production billing requirements](step-6-cost.md#production-billing-requirements).
 
-A full-scale run needs about 4 GB of free disk and some tens of minutes. It exits non-zero when ingest p95 is not below 50 ms or server RSS is not below 512 MB.
+Confirm the R2 storage and request controls and the email quota and overage settings before opening access. The existing Jev spend limit applies to Jev usage. A calculator pass and Cloudflare budget alerts alone leave pay-as-you-go charges able to exceed the modeled amount.
