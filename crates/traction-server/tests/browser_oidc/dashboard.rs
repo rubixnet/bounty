@@ -4,7 +4,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use serde_json::json;
-use traction_core::sync::SyncMode;
+use traction_core::sync::{SyncMode, TimelineMark};
+use traction_core::{
+    AttributionSource, EndReason, EventType, HarnessId, MetricsOnly, MutationKind, NetworkClass,
+    PresenceMinute, RollupInput, SCHEMA_VERSION, TRACTION_RULES_1, TelemetryTier, TractionEvent,
+    rollup, uuid_v7,
+};
 use traction_server::config::{Config, ServerConfig};
 
 use super::connections::{NOW, Owner, WINDOW, body, track};
@@ -12,6 +17,82 @@ use super::{read_line, visibility::seed_link};
 use crate::common::{self, PROJECT, idp};
 
 const HIDDEN: &str = "dir:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const CRAFT_WINDOW: u64 = WINDOW + 120_000;
+
+fn debugging_fixture() -> traction_core::RollupOutput {
+    let event = |offset, kind, metrics, manual: bool| TractionEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: uuid_v7(CRAFT_WINDOW + offset, [0; 10]),
+        event_type: kind,
+        timestamp_ms: CRAFT_WINDOW + offset,
+        project_id: Some(HIDDEN.into()),
+        harness_id: (!manual).then_some(HarnessId::ClaudeCode),
+        session_id: (!manual).then(|| "debugging-fixture".into()),
+        parent_orchestrator_id: None,
+        end_reason: (kind == EventType::TurnEnd).then_some(EndReason::Completed),
+        cwd: None,
+        model_id: None,
+        attribution_source: if kind == EventType::FileMutation {
+            AttributionSource::FileWatcher
+        } else {
+            AttributionSource::HarnessHook
+        },
+        network_class: if manual {
+            NetworkClass::Manual
+        } else {
+            NetworkClass::CloudApi
+        },
+        metrics_only: metrics,
+    };
+    let tool = |exit_code| MetricsOnly {
+        tool_name: Some("Bash".into()),
+        exit_code: Some(exit_code),
+        ..Default::default()
+    };
+    let mutation = || MetricsOnly {
+        mutation_kind: Some(MutationKind::Modified),
+        ..Default::default()
+    };
+    let events = [
+        event(
+            5_000,
+            EventType::PromptSubmit,
+            MetricsOnly::default(),
+            false,
+        ),
+        event(15_000, EventType::ToolFail, tool(1), false),
+        event(35_000, EventType::FileMutation, mutation(), false),
+        event(45_000, EventType::ToolPost, tool(0), false),
+        event(50_000, EventType::TurnEnd, MetricsOnly::default(), false),
+        event(75_000, EventType::FileMutation, mutation(), true),
+    ];
+    for event in &events {
+        event.validate().unwrap();
+    }
+    let presence = [CRAFT_WINDOW, CRAFT_WINDOW + 60_000].map(|minute_start_ms| PresenceMinute {
+        minute_start_ms,
+        key_events: None,
+        pointer_events: None,
+        injected_events: None,
+        active_subslots: None,
+        cadence_entropy_milli: None,
+        category_sec: None,
+        category_switches: None,
+        idle_sec: Some(0),
+        telemetry_tier: TelemetryTier::Reduced,
+    });
+    rollup(
+        &TRACTION_RULES_1,
+        &RollupInput {
+            events: &events,
+            presence: &presence,
+            commits: &[],
+            baseline: &[],
+            from_ms: CRAFT_WINDOW,
+            to_ms: CRAFT_WINDOW + 120_000,
+        },
+    )
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires packaged Next.js, PostgreSQL 17, and Chromium"]
@@ -81,12 +162,19 @@ async fn packaged_next_dashboard_renders_and_resyncs_through_axum() {
     let mut request = common::heartbeat(&common::device_key(1), 1, 'b', WINDOW + 120_000, NOW);
     request.sync_mode = SyncMode::OfflineBuffered;
     request.projects.clear();
-    assert_eq!(
-        common::send_heartbeat(&server, &first, &request)
-            .await
-            .status,
-        200
-    );
+    // Failure and mutation counts alone cannot establish a loop on the shared Project.
+    request.timeline_marks.push(TimelineMark {
+        project_id: PROJECT.into(),
+        minute_start_ms: CRAFT_WINDOW,
+        mutations_manual: 2,
+        mutations_harness: 1,
+        turns_started: 1,
+        tool_failures: 3,
+        harnesses: vec![HarnessId::ClaudeCode],
+    });
+    let reply = common::send_heartbeat(&server, &first, &request).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(body(&reply)["rejected"], json!([]));
     let merged = common::http(
         "GET",
         format!("{}/v1/users/{}/projects", server.base, owner.id),
@@ -116,6 +204,42 @@ async fn packaged_next_dashboard_renders_and_resyncs_through_axum() {
         json!({"projects": by_project, "hiddenToken": hidden})
     )
     .unwrap();
+
+    assert_eq!(read_line(&mut output), "craft");
+    let key = common::device_key(2);
+    let mut request = common::heartbeat(&key, 1, 'b', CRAFT_WINDOW, NOW);
+    let fixture = debugging_fixture();
+    request.work_buckets = fixture.work_buckets;
+    request.activity_rollups = fixture.activity_rollups;
+    request.projects.clear();
+    assert_eq!(
+        request
+            .work_buckets
+            .iter()
+            .map(|b| b.struggle_axes.friction)
+            .collect::<Vec<_>>(),
+        [1_000, TRACTION_RULES_1.friction_revert_milli]
+    );
+    assert!(
+        request
+            .work_buckets
+            .iter()
+            .all(|b| b.file_mutations.is_none())
+    );
+    let reply = common::send_heartbeat(&server, &hidden, &request).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(body(&reply)["rejected"], json!([]));
+    writeln!(input, "{}", json!({"minute": CRAFT_WINDOW})).unwrap();
+
+    assert_eq!(read_line(&mut output), "publish-craft-project");
+    seed_link(
+        &server,
+        &owner,
+        HIDDEN,
+        (91, "fixture/Debugging-public", false, NOW as i64),
+    )
+    .await;
+    writeln!(input, "null").unwrap();
     drop(input);
     assert!(
         browser.wait().unwrap().success(),

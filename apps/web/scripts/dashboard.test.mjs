@@ -121,7 +121,7 @@ async function exercise({ origin, owner }, synchronize) {
     await synchronize("overlap");
     await renderedTotals(page, ["2m", "1m", "1m 20s"]);
     await page.getByRole("heading", { name: "Hidden local draft" }).waitFor();
-    assert.deepEqual(await page.getByRole("region", { name: "Projects" }).locator("li dd").allTextContents(),
+    assert.deepEqual(await page.getByRole("region", { name: "Projects" }).locator("li dl:first-of-type dd").allTextContents(),
       ["1m", "30s", "40s", "1m", "30s", "40s"]);
     await renderedTotals(other, ["0s", "0s", "0s"]);
     assert.equal(await other.getByRole("region", { name: "Projects" }).getByRole("listitem").count(), 0);
@@ -148,7 +148,9 @@ async function exercise({ origin, owner }, synchronize) {
     assert.match(stream.headers()["content-type"], /^text\/event-stream/);
     noStore(stream);
     await renderedTotals(recovering, ["3m 10s", "1m 35s", "2m"]);
-    assert.deepEqual(await readDashboard(recovering, origin, {}, totals(190, 95, 120)), merged.projects);
+    const projects = await readDashboard(recovering, origin, {}, totals(190, 95, 120));
+    assert.deepEqual(projects.map(({ craft, ...project }) => project), merged.projects);
+    assert.ok(projects.every(({ craft }) => craft.verification_loop_minute_start_ms === null));
     assert.equal(otherRefreshes, initialOtherRefreshes);
 
     const cookies = (await recovering.context().cookies(origin)).filter(({ name }) => name === "traction_owner");
@@ -188,13 +190,53 @@ async function exercise({ origin, owner }, synchronize) {
 
     const visibility = await recovering.request.get(`${origin}/api/owner/visibility`);
     const { handle } = await visibility.json();
-    const publicApi = await anonymous.request.get(`${origin}/api/public/profiles/${handle}`);
+    const profileApi = `${origin}/api/public/profiles/${handle}`;
+    const publicApi = await anonymous.request.get(profileApi);
     noStore(publicApi);
-    assert.deepEqual(await publicApi.json(), {
+    const publicControl = {
       handle,
       projects: [{ project_name: "Dashboard-public", ...totals(140, 70, 80) }],
       totals: totals(140, 70, 80),
+    };
+    assert.deepEqual(await publicApi.json(), publicControl);
+    const { minute } = await synchronize("craft");
+
+    const crafted = await noJs.goto(`${origin}/dashboard`);
+    assert.equal(crafted.status(), 200);
+    noStore(crafted);
+    const hidden = noJs.getByRole("listitem").filter({ hasText: "Hidden local draft" });
+    await hidden.getByRole("heading", { name: "Craft Breakdown" }).waitFor();
+    await hidden.getByRole("heading", { name: "Build Stories" }).waitFor();
+    assert.deepEqual(await hidden.locator("dl:first-of-type dd").allTextContents(), ["2m 16s", "1m 15s", "1m 25s"]);
+    assert.deepEqual(await hidden.locator("dl:last-of-type dd").allTextContents(), ["1", "1"]);
+    assert.ok(await hidden.getByText("Retried after a change", { exact: true }).isVisible());
+    assert.equal(await hidden.locator("time").getAttribute("datetime"), new Date(minute).toISOString());
+    assert.ok(await hidden.getByText(/tool failure, a file change/).isVisible());
+    assert.ok(await hidden.getByText(/retry outcome are unknown/).isVisible());
+    assert.ok(await hidden.getByText(/limited or missing presence telemetry/).isVisible());
+    assert.ok(await hidden.getByText(/older Ruleset leaves file-change counts unavailable/).isVisible());
+    const open = noJs.getByRole("listitem").filter({ hasText: "Open playground" });
+    assert.ok(await open.getByText("No verification-loop evidence in this window.").isVisible());
+    assert.ok(await open.getByText(/Unsigned Timeline Marks are excluded/).isVisible());
+    const firstRead = await recovering.request.get(origin + dashboardPath);
+    const nextRead = await recovering.request.get(origin + dashboardPath);
+    const snapshot = await firstRead.json();
+    assert.deepEqual(await nextRead.json(), snapshot);
+    assert.deepEqual(snapshot.projects.find((p) => p.project_name === "Hidden local draft").craft, {
+      verification_loop_minute_start_ms: minute,
+      verification_loop_minutes: 1,
+      rework_signal_minutes: 1,
+      limited_presence: true,
+      change_counts_unavailable: true,
     });
+    assert.deepEqual(snapshot.projects.find((p) => p.project_name === "Open playground").craft, {
+      verification_loop_minute_start_ms: null,
+      verification_loop_minutes: 0,
+      rework_signal_minutes: 0,
+      limited_presence: false,
+      change_counts_unavailable: true,
+    });
+    assert.deepEqual(await (await anonymous.request.get(profileApi)).json(), publicControl);
     // The same authenticated browser sees only the public projection here.
     for (const headers of [{}, { RSC: "1" }]) {
       const response = await recovering.request.get(`${origin}/u/${handle}`, { headers });
@@ -202,8 +244,25 @@ async function exercise({ origin, owner }, synchronize) {
       noStore(response);
       const content = await response.text();
       assert.ok(content.includes("Dashboard-public"));
-      excludes(content, [...credentials, "Hidden local draft", "Open playground", '"human_active_sec":190']);
+      excludes(content, [
+        ...credentials, "Hidden local draft", "Open playground", "Retried after a change",
+        "verification_loop_minute_start_ms", String(minute), '"human_active_sec":190',
+      ]);
     }
+
+    await synchronize("publish-craft-project");
+    const sharedApi = await anonymous.request.get(profileApi);
+    noStore(sharedApi);
+    const shared = await sharedApi.json();
+    const sharedStory = shared.projects.find((p) => p.project_name === "Debugging-public");
+    assert.equal(sharedStory.verification_loop_minute_start_ms, minute);
+    assert.equal(sharedStory.craft, undefined);
+    const sharedPage = await anonymous.goto(`${origin}/u/${handle}`);
+    assert.equal(sharedPage.status(), 200);
+    noStore(sharedPage);
+    await anonymous.getByText("Retried after a change", { exact: true }).waitFor();
+    const legacy = await anonymous.request.get(`${origin}/v1/users/${owner}/projects`);
+    assert.ok((await legacy.json()).projects.every((p) => p.verification_loop_minute_start_ms === undefined));
   } finally {
     await browser.close();
   }

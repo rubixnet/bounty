@@ -13,6 +13,7 @@ use tokio::time::{Instant, timeout_at};
 use super::{OwnerSession, now_ms, session};
 use crate::aliases;
 use crate::app::AppState;
+use crate::craft::{Craft, project_craft_in};
 use crate::error::ApiError;
 use crate::fanout::{Totals, next_event};
 use crate::merge::project_totals_in;
@@ -37,6 +38,7 @@ struct Project {
     project_name: String,
     #[serde(flatten)]
     totals: Totals,
+    craft: Craft,
 }
 
 pub(crate) async fn snapshot(state: &AppState, owner: OwnerSession) -> Result<Dashboard, ApiError> {
@@ -50,12 +52,14 @@ pub(crate) async fn snapshot(state: &AppState, owner: OwnerSession) -> Result<Da
     .await?;
     let aliases = aliases::load(&mut *tx, &owner.user_id).await?;
     let by_project = project_totals_in(&mut tx, &owner.user_id, &aliases, None).await?;
+    let mut craft = project_craft_in(&mut tx, &owner.user_id, &aliases, None).await?;
     tx.commit().await?;
     let projects = rows
         .into_iter()
         .filter(|(id, _)| !aliases.is_alias(id))
         .map(|(project_id, project_name)| Project {
             totals: by_project.get(&project_id).copied().unwrap_or_default(),
+            craft: craft.remove(&project_id).unwrap_or_default(),
             project_id,
             project_name,
         })

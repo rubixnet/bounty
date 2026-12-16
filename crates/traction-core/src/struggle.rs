@@ -17,6 +17,9 @@ use crate::{AppCategory, EventType, PresenceMinute, Ruleset, TelemetryTier, Trac
 
 const DAY_MS: u64 = 86_400_000;
 
+/// Friction in a Work Bucket whose minute is covered by a verification loop.
+pub const VERIFICATION_LOOP_FRICTION_MILLI: u32 = 1_000;
+
 /// Histogram bins per axis per baseline day (each 100 per mille wide). This
 /// is the stored shape of [`BaselineDay`], not a tuning knob.
 pub const BASELINE_BINS: usize = 10;
@@ -275,7 +278,7 @@ pub(crate) fn score(rules: &Ruleset, input: &ScoreInput<'_>, buckets: &mut [Work
             });
             let revert = reverts.get(project).is_some_and(|set| set.contains(&m));
             if in_loop {
-                1000
+                VERIFICATION_LOOP_FRICTION_MILLI
             } else if revert {
                 rules.friction_revert_milli
             } else {

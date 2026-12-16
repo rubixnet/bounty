@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgPool};
 
 use crate::aliases::{self, AliasMap};
 use crate::app::AppState;
+use crate::craft::project_craft_in;
 use crate::error::ApiError;
 use crate::fanout::Totals;
 use crate::github::valid_repo_name;
@@ -123,6 +124,8 @@ pub(crate) struct PublicProject {
     project_name: String,
     #[serde(flatten)]
     totals: PublicTotals,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_loop_minute_start_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -142,6 +145,8 @@ pub(crate) async fn public_profile(
     account: AccountLookup<'_>,
 ) -> Result<Option<PublicProfile>, sqlx::Error> {
     let mut tx = read_snapshot(pool).await?;
+    // The legacy Projects list serves names and time only.
+    let include_story = matches!(account, AccountLookup::Handle(_));
     let (query, value) = match account {
         AccountLookup::Handle(handle) => (
             "SELECT id, public_handle FROM users WHERE profile_public AND public_handle = $1",
@@ -173,12 +178,20 @@ pub(crate) async fn public_profile(
             .flat_map(|g| g.members.iter().cloned())
             .collect();
         let mut totals = project_totals_in(&mut tx, &user_id, &aliases, Some(&allowed)).await?;
+        let mut craft = if include_story {
+            project_craft_in(&mut tx, &user_id, &aliases, Some(&allowed)).await?
+        } else {
+            BTreeMap::new()
+        };
         for (id, group) in groups {
             let total = totals.remove(&id).unwrap_or_default();
             profile.totals.add(&total);
             let mut project = PublicProject {
                 project_name: group.name,
                 totals: PublicTotals::default(),
+                verification_loop_minute_start_ms: craft
+                    .remove(&id)
+                    .and_then(|c| c.verification_loop_minute_start_ms),
             };
             project.totals.add(&total);
             profile.projects.push(project);

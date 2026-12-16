@@ -57,7 +57,9 @@ pub use ruleset::{
     KNOWN_RULESETS, MINUTE_MS, PERSONA_MARKS_1, PersonaMarks, Ruleset, TRACTION_RULES_1,
     TRACTION_RULES_2, ruleset_by_id,
 };
-pub use struggle::{BASELINE_BINS, BaselineDay, StruggleAxes, fold_baseline};
+pub use struggle::{
+    BASELINE_BINS, BaselineDay, StruggleAxes, VERIFICATION_LOOP_FRICTION_MILLI, fold_baseline,
+};
 pub use url_policy::{same_origin, secure_http_url};
 pub use validate::{
     EventError, MAX_CWD_LEN, MAX_IDENTIFIER_LEN, MAX_SESSION_ID_LEN, ValidationError, uuid_v7,

@@ -19,6 +19,7 @@ pub mod auth;
 pub mod blob;
 pub mod capture_nonce;
 pub mod config;
+mod craft;
 pub mod decision;
 pub mod error;
 pub mod export;

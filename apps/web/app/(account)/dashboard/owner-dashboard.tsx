@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { BuildStory } from "../../build-story";
 
 type Totals = {
   human_active_sec: number;
@@ -8,10 +9,20 @@ type Totals = {
   agent_compute_sec: number;
 };
 
+type Craft = {
+  verification_loop_minute_start_ms: number | null;
+  verification_loop_minutes: number;
+  rework_signal_minutes: number;
+  limited_presence: boolean;
+  change_counts_unavailable: boolean;
+};
+
+type Project = { project_id: string; project_name: string; craft: Craft } & Totals;
+
 export type DashboardData = {
   display_name: string;
   totals: Totals;
-  projects: ({ project_id: string; project_name: string } & Totals)[];
+  projects: Project[];
 };
 
 const clocks = [
@@ -31,16 +42,62 @@ function duration(seconds: number) {
   ].filter(Boolean).join(" ");
 }
 
-function TimeBreakdown({ totals }: { totals: Totals }) {
+function TimeBreakdown({ totals, craft = false }: { totals: Totals; craft?: boolean }) {
   return (
     <dl className="m-0 grid grid-cols-1 gap-4 sm:grid-cols-3">
       {clocks.map(([label, key]) => (
         <div key={key}>
-          <dt className="text-muted">{label}</dt>
+          <dt className="text-muted">
+            {craft && key === "agent_compute_sec" ? "AI Leverage (Agent Compute Time)" : label}
+          </dt>
           <dd className="m-0 text-lg font-bold tabular-nums">{duration(totals[key])}</dd>
         </div>
       ))}
     </dl>
+  );
+}
+
+function ProjectCraft({ project }: { project: Project }) {
+  const { craft } = project;
+  return (
+    <>
+      <h4 className="mt-4 mb-2 font-bold">Craft Breakdown</h4>
+      <TimeBreakdown totals={project} craft />
+      <p className="mt-2 mb-0 text-muted">
+        Human Active Time uses the shared 60-second cap across devices and Projects for each UTC minute.
+        AI Leverage sums recorded Agent Compute Time across devices and can run alongside Human Active Time.
+      </p>
+      <h5 className="mt-4 mb-2 font-bold">Debugging and verification</h5>
+      <dl className="m-0 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div>
+          <dt className="text-muted">Verification-loop minutes</dt>
+          <dd className="m-0 font-bold tabular-nums">{craft.verification_loop_minutes}</dd>
+        </div>
+        <div>
+          <dt className="text-muted">Rework-signal minutes</dt>
+          <dd className="m-0 font-bold tabular-nums">{craft.rework_signal_minutes}</dd>
+        </div>
+      </dl>
+      <p className="mt-2 mb-0 text-muted">
+        Counts UTC minutes with a signal in the seven days ending at your latest synced minute.
+        A minute with both signals counts once as a verification loop.
+        Rework means manual changes soon after an agent edit. Either signal can overlap with Agent Compute
+        or Human Active Time. The counts show which minutes held evidence and do not measure time spent debugging.
+        Unsigned Timeline Marks are excluded.
+      </p>
+      {craft.limited_presence && (
+        <p className="mt-2 mb-0 text-muted">Some minutes have limited or missing presence telemetry.</p>
+      )}
+      {craft.change_counts_unavailable && (
+        <p className="mt-2 mb-0 text-muted">An older Ruleset leaves file-change counts unavailable for some minutes.</p>
+      )}
+      <h4 className="mt-4 mb-2 font-bold">Build Stories</h4>
+      {craft.verification_loop_minute_start_ms === null ? (
+        <p className="m-0 text-muted">No verification-loop evidence in this window.</p>
+      ) : (
+        <BuildStory minuteStartMs={craft.verification_loop_minute_start_ms} />
+      )}
+    </>
   );
 }
 
@@ -182,7 +239,7 @@ export function OwnerDashboard({ initial }: { initial: DashboardData }) {
             {projects.map((project) => (
               <li key={project.project_id} className="rounded-lg border border-ink bg-panel p-4">
                 <h3 className="mt-0 mb-3 break-words font-bold">{project.project_name}</h3>
-                <TimeBreakdown totals={project} />
+                <ProjectCraft project={project} />
               </li>
             ))}
           </ul>

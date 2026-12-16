@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { BuildStory } from "../../build-story";
 
 export const metadata: Metadata = { title: "Traction — Public profile" };
 export const dynamic = "force-dynamic";
@@ -12,7 +13,10 @@ type PublicTotals = {
 
 type PublicProfile = {
   handle: string;
-  projects: ({ project_name: string } & PublicTotals)[];
+  projects: ({
+    project_name: string;
+    verification_loop_minute_start_ms?: number;
+  } & PublicTotals)[];
   totals: PublicTotals;
 };
 
@@ -52,6 +56,12 @@ export default async function Profile({ params }: { params: Promise<{ handle: st
             <li key={index} className="flex flex-wrap justify-between gap-2 rounded-lg border border-ink p-4">
               <span className="break-all font-bold">{project.project_name}</span>
               <span>{seconds.format(project.human_active_sec)}</span>
+              {project.verification_loop_minute_start_ms !== undefined && (
+                <section className="mt-2 w-full">
+                  <h3 className="mt-0 mb-2 font-bold">Build Stories</h3>
+                  <BuildStory minuteStartMs={project.verification_loop_minute_start_ms} />
+                </section>
+              )}
             </li>
           ))}
         </ul>
