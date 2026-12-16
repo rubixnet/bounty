@@ -67,8 +67,11 @@ jobs:
             -e VGW_HEALTH=/health \
             -v "$RUNNER_TEMP/load-s3:/data" \
             "$TRACTION_LOAD_S3_IMAGE" --port :9000 posix /data
-          curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
-            http://127.0.0.1:9000/health
+          for attempt in $(seq 1 30); do
+            curl -sf --max-time 2 http://127.0.0.1:9000/health > /dev/null && break
+            sleep 1
+          done
+          curl -sf --max-time 2 http://127.0.0.1:9000/health > /dev/null || { docker logs traction-load-s3; exit 1; }
       - name: Run the full-scale mixed load ladder
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
