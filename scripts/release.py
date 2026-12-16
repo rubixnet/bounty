@@ -151,6 +151,10 @@ def smoke_test(archive, checksum, version, exe):
                 args = ["--data-dir", data, "--port", port]
                 if not exe:
                     args += ["--socket-path", scratch / "absent.sock"]
+                # The Router checks event timestamps against closed Device Pause
+                # spans. Windows Python 3.12's clock can lag the daemon's clock
+                # just after Resume, so exercise ingestion before opening a span.
+                smoke_community_ingest(cli, args, data, home, scratch, env, int(port))
                 for command, expected in (
                     ("pause-status", "Tracking"),
                     ("pause", "Paused until Resume"),
@@ -163,7 +167,6 @@ def smoke_test(archive, checksum, version, exe):
                     )
                     if response.returncode or response.stdout.strip() != expected:
                         raise RuntimeError(f"packaged CLI {command} failed: {response}")
-                smoke_community_ingest(cli, args, data, home, scratch, env, int(port))
             finally:
                 if daemon.poll() is None:
                     daemon.terminate()
@@ -204,20 +207,47 @@ def smoke_community_ingest(cli, args, data, home, scratch, env, port):
     expected_ids = {event["event_id"], second["event_id"]}
     deadline = time.monotonic() + 10
     with contextlib.closing(sqlite3.connect(database, uri=True)) as db:
-        while time.monotonic() < deadline:
+        while True:
             rows = db.execute(
-                "SELECT event_id, project_id, schema_version FROM traction_event "
-                "WHERE harness_id = 'community' AND attribution_source = 'community_adapter'"
+                "SELECT event_id, project_id, schema_version, harness_id, attribution_source "
+                "FROM traction_event WHERE event_id IN (?, ?) "
+                "OR (harness_id = 'community' AND attribution_source = 'community_adapter') "
+                "ORDER BY event_id",
+                (event["event_id"], second["event_id"]),
             ).fetchall()
-            if {row[0] for row in rows} == expected_ids:
-                projects = {row[1] for row in rows}
-                if (len(rows) == 2 and len(projects) == 1
-                        and all(project and project.startswith("dir:") for project in projects)
-                        and all(row[2] == 1 for row in rows)):
-                    return
+            if expected_ids <= {row[0] for row in rows} or time.monotonic() >= deadline:
                 break
             time.sleep(0.1)
-    raise RuntimeError("expected two distinct routed schema-v1 community events in SQLite")
+
+        root_matches = False
+        project_ids = {row[1] for row in rows}
+        if len(project_ids) == 1:
+            (project_id,) = project_ids
+            if project_id and project_id.startswith("dir:"):
+                root = db.execute(
+                    "SELECT root_path FROM project WHERE project_id = ? AND kind = 'dir'",
+                    (project_id,),
+                ).fetchone()
+                if root:
+                    # The Router stores a canonical path. Compare folder identity,
+                    # including on Windows with drive case or a verbatim prefix.
+                    try:
+                        root_matches = project.samefile(root[0])
+                    except (OSError, ValueError):
+                        pass
+        if (len(rows) == 2 and {row[0] for row in rows} == expected_ids and root_matches
+                and all(row[2:] == (1, "community", "community_adapter") for row in rows)):
+            return
+        pauses = db.execute(
+            "SELECT from_ms, until_ms, resumed_ms FROM device_pause ORDER BY from_ms"
+        ).fetchall()
+    raise RuntimeError(
+        "expected two distinct routed schema-v1 community events in SQLite. "
+        f"Expected event IDs {sorted(expected_ids)!r} at timestamp_ms={event['timestamp_ms']}; "
+        f"observed (event_id, project_id, schema_version, harness_id, attribution_source)={rows!r}, "
+        f"project root matches fixture={root_matches}, "
+        f"device pauses (from_ms, until_ms, resumed_ms)={pauses!r}"
+    )
 
 
 def shipped_executables(system):
