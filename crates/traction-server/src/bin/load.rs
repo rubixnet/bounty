@@ -24,6 +24,9 @@
 //! Gate 1 sizing: 15,488 MAU at 109,759 hours a month is 153 devices working
 //! at any moment on average; peak concurrency is 10x that (about 1,530).
 
+#[path = "load_mixed/mod.rs"]
+mod mixed;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -39,7 +42,7 @@ use traction_core::sync::{ChainTip, HeartbeatRequest, ProjectMeta, SyncMode, Tim
 use traction_core::{
     ActivityRollup, DeviceSigningKey, HarnessId, StruggleAxes, TelemetryTier, WorkBucket,
 };
-use traction_server::token::{hash_secret, random_hex};
+use traction_server::token::{hash_secret, hex_encode, random_hex};
 use zeroize::Zeroizing;
 
 const WINDOW_MS: u64 = 120_000;
@@ -61,6 +64,7 @@ struct Opts {
     max_rss_mb: f64,
     report: Option<PathBuf>,
     keep_db: bool,
+    mixed: mixed::Options,
 }
 
 fn parse_opts() -> Result<Opts, String> {
@@ -79,6 +83,7 @@ fn parse_opts() -> Result<Opts, String> {
         max_rss_mb: 512.0,
         report: None,
         keep_db: false,
+        mixed: mixed::Options::default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -102,7 +107,7 @@ fn parse_opts() -> Result<Opts, String> {
             "--max-rss-mb" => o.max_rss_mb = value()?.parse().map_err(|_| "bad --max-rss-mb")?,
             "--report" => o.report = Some(PathBuf::from(value()?)),
             "--keep-db" => o.keep_db = true,
-            _ => return Err(format!("unknown flag {flag}")),
+            _ => o.mixed.parse(&flag, &mut value)?,
         }
     }
     if o.database_url.is_empty() {
@@ -132,6 +137,13 @@ fn parse_opts() -> Result<Opts, String> {
                 .into(),
         );
     }
+    if o.backlog_percent > 100 {
+        return Err("--backlog-percent must be within 0..=100".into());
+    }
+    if o.peak_devices > o.devices || o.rounds == 0 {
+        return Err("require 1..=devices active devices and at least one paced round".into());
+    }
+    o.mixed.validate(&o)?;
     Ok(o)
 }
 
@@ -142,7 +154,13 @@ fn now_ms() -> u64 {
 }
 
 /// The deterministic Device Signing Key of device `d`.
-fn key_for(d: u64) -> DeviceSigningKey {
+fn key_for(d: u64, scope: &str) -> DeviceSigningKey {
+    if !scope.is_empty() {
+        return DeviceSigningKey::from_seed(Zeroizing::new(hash_secret(&format!(
+            "{scope}:key:{d}"
+        ))))
+        .expect("a valid seed");
+    }
     let mut seed = [0u8; 32];
     seed[..8].copy_from_slice(&(d + 1).to_le_bytes());
     seed[8] = 0x1D;
@@ -153,7 +171,10 @@ fn project_of(d: u64) -> String {
     format!("dir:{d:064x}")
 }
 
-fn token_of(d: u64) -> String {
+fn token_of(d: u64, scope: &str) -> String {
+    if !scope.is_empty() {
+        return hex_encode(&hash_secret(&format!("{scope}:device:{d}")));
+    }
     format!("{d:064x}")
 }
 
@@ -171,15 +192,15 @@ fn sql(e: sqlx::Error) -> String {
 
 /// Enrolls every device: user, device (with its token hash), pinned Device
 /// Signing Key and Project metadata.
-async fn enroll(pool: &PgPool, devices_total: u64) -> Result<(), String> {
+async fn enroll(pool: &PgPool, devices_total: u64, scope: &str) -> Result<(), String> {
     for base in (0..devices_total).step_by(2000) {
         let ids: Vec<u64> = (base..(base + 2000).min(devices_total)).collect();
-        let chunk: Vec<DeviceSigningKey> = ids.iter().map(|d| key_for(*d)).collect();
+        let chunk: Vec<DeviceSigningKey> = ids.iter().map(|d| key_for(*d, scope)).collect();
         let users: Vec<String> = ids.iter().map(|d| format!("lu{d}")).collect();
         let devices: Vec<String> = ids.iter().map(|d| format!("ld{d}")).collect();
         let hashes: Vec<Vec<u8>> = ids
             .iter()
-            .map(|d| hash_secret(&token_of(*d)).to_vec())
+            .map(|d| hash_secret(&token_of(*d, scope)).to_vec())
             .collect();
         let key_ids: Vec<String> = chunk
             .iter()
@@ -233,8 +254,13 @@ async fn seed(pool: &PgPool, o: &Opts, per: u64, seed_end_ms: u64) -> Result<(),
     let stride = (THIRTY_DAYS_MIN / i64::try_from(per).unwrap_or(1)).max(2);
     let per_i = i32::try_from(per).map_err(|_| "too many buckets per device")?;
     let end = i64::try_from(seed_end_ms).map_err(|_| "bad time")?;
-    for lo in (0..o.devices).step_by(500) {
-        let hi = (lo + 499).min(o.devices - 1);
+    let devices = if o.mixed.enabled() {
+        o.devices - mixed::SUBMISSIONS
+    } else {
+        o.devices
+    };
+    for lo in (0..devices).step_by(500) {
+        let hi = (lo + 499).min(devices - 1);
         let (lo, hi) = (
             i32::try_from(lo).unwrap_or(0),
             i32::try_from(hi).unwrap_or(0),
@@ -397,6 +423,8 @@ struct Conn {
 struct PostReply {
     status: u16,
     database_timing: Option<(u64, u64)>,
+    bytes: u64,
+    accepted: bool,
 }
 
 /// Returns the transaction's pool checkout and BEGIN-through-COMMIT times,
@@ -458,6 +486,9 @@ impl Conn {
         Ok(PostReply {
             status,
             database_timing: timing,
+            bytes: length as u64,
+            accepted: serde_json::from_slice::<traction_core::sync::HeartbeatResponse>(&sink)
+                .is_ok_and(|r| r.rejected.is_empty()),
         })
     }
 }
@@ -471,6 +502,8 @@ struct Samples {
     burst_us: Vec<u64>,
     database_us: Vec<(u64, u64)>,
     errors: BTreeMap<String, u64>,
+    request_body_bytes: u64,
+    response_body_bytes: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -497,7 +530,7 @@ fn percentile(sorted: &[u64], p: f64) -> f64 {
     sorted[rank - 1] as f64 / 1000.0
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Plan {
     seq_base: u64,
     backlog_start: u64,
@@ -509,123 +542,157 @@ struct Plan {
     backlog_percent: u64,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Seeded {
     plan: Plan,
+    scope: String,
     buckets: i64,
     seconds: f64,
 }
 
-async fn device_task(
-    addr: String,
-    device: u64,
-    key: Arc<DeviceSigningKey>,
+#[derive(Clone)]
+enum Target {
+    Direct(String),
+    Mixed(mixed::Client),
+}
+
+struct DeviceLoad {
+    target: Target,
     plan: Plan,
-    backlog_barrier: Arc<Barrier>,
-    round_barrier: Arc<Barrier>,
-) -> Samples {
-    let mut samples = Samples::default();
-    let token = token_of(device);
-    let mut conn = match Conn::open(&addr).await {
-        Ok(c) => c,
-        Err(e) => {
-            *samples.errors.entry(format!("connect: {e}")).or_default() += 1;
-            // Keep the barriers whole so the other devices are not stuck.
-            backlog_barrier.wait().await;
-            for _ in 0..plan.rounds + plan.burst_rounds {
-                round_barrier.wait().await;
+    scope: String,
+    backlog_barrier: Barrier,
+    round_barrier: Barrier,
+}
+
+impl DeviceLoad {
+    async fn send(
+        &self,
+        conn: &mut Option<Conn>,
+        token: &str,
+        body: Vec<u8>,
+    ) -> std::io::Result<PostReply> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            match &self.target {
+                Target::Direct(address) => {
+                    if conn.is_none() {
+                        *conn = Some(Conn::open(address).await?);
+                    }
+                    let reply = conn
+                        .as_mut()
+                        .expect("connected")
+                        .post("/v1/anchors", token, &body)
+                        .await;
+                    if reply.is_err() {
+                        *conn = None;
+                    }
+                    reply
+                }
+                Target::Mixed(client) => client.ingest(token, body).await,
             }
-            return samples;
-        }
-    };
-    let record = |samples: &mut Samples,
-                  reply: std::io::Result<PostReply>,
-                  micros: u64,
-                  kind: Kind| match reply {
-        Ok(PostReply {
-            status: 200,
-            database_timing,
-        }) => {
-            match kind {
-                Kind::Backlog => samples.backlog_us.push(micros),
-                Kind::Paced => samples.realtime_us.push(micros),
-                Kind::Burst => samples.burst_us.push(micros),
+        })
+        .await
+        .map_err(|_| std::io::Error::other("heartbeat deadline"))?
+    }
+
+    async fn device_task(&self, device: u64) -> Samples {
+        let mut samples = Samples::default();
+        let plan = self.plan;
+        let key = key_for(device, &self.scope);
+        let token = token_of(device, &self.scope);
+        let mut conn = match &self.target {
+            Target::Direct(addr) => Conn::open(addr).await.ok(),
+            Target::Mixed(_) => None,
+        };
+        let record = |samples: &mut Samples,
+                      reply: std::io::Result<PostReply>,
+                      micros: u64,
+                      kind: Kind| match reply {
+            Ok(PostReply {
+                status: 200,
+                database_timing,
+                bytes,
+                accepted: true,
+            }) => {
+                samples.response_body_bytes += bytes;
+                match kind {
+                    Kind::Backlog => samples.backlog_us.push(micros),
+                    Kind::Paced => samples.realtime_us.push(micros),
+                    Kind::Burst => samples.burst_us.push(micros),
+                }
+                if kind != Kind::Burst
+                    && let Some(timing) = database_timing
+                {
+                    samples.database_us.push(timing);
+                }
             }
-            if kind != Kind::Burst
-                && let Some(timing) = database_timing
-            {
-                samples.database_us.push(timing);
+            Ok(reply) => {
+                samples.response_body_bytes += reply.bytes;
+                let error = if reply.status == 200 {
+                    "rejected heartbeat items".into()
+                } else {
+                    format!("status {}", reply.status)
+                };
+                *samples.errors.entry(error).or_default() += 1;
+            }
+            Err(e) => *samples.errors.entry(format!("io: {e}")).or_default() += 1,
+        };
+        // Offline backlog: a share of the devices replays chunks of 30 links.
+        let has_backlog = device % 100 < plan.backlog_percent;
+        self.backlog_barrier.wait().await;
+        if has_backlog {
+            tokio::time::sleep(phase(device, 99, plan.interval_ms)).await;
+            for chunk in 0..plan.backlog_chunks {
+                let first = plan.backlog_start + chunk * LINKS_PER_CHUNK * WINDOW_MS;
+                let seq = plan.seq_base + chunk * LINKS_PER_CHUNK + LINKS_PER_CHUNK - 1;
+                let request = heartbeat(
+                    &key,
+                    device,
+                    seq,
+                    first,
+                    LINKS_PER_CHUNK,
+                    SyncMode::OfflineBuffered,
+                );
+                let body = serde_json::to_vec(&request).unwrap_or_default();
+                let started = Instant::now();
+                samples.request_body_bytes += body.len() as u64;
+                let status = self.send(&mut conn, &token, body).await;
+                record(
+                    &mut samples,
+                    status,
+                    started.elapsed().as_micros() as u64,
+                    Kind::Backlog,
+                );
             }
         }
-        Ok(reply) => {
-            *samples
-                .errors
-                .entry(format!("status {}", reply.status))
-                .or_default() += 1
-        }
-        Err(e) => *samples.errors.entry(format!("io: {e}")).or_default() += 1,
-    };
-    // Offline backlog: a share of the devices replays chunks of 30 links.
-    let has_backlog = device % 100 < plan.backlog_percent;
-    backlog_barrier.wait().await;
-    if has_backlog {
-        tokio::time::sleep(phase(device, 99, plan.interval_ms)).await;
-        for chunk in 0..plan.backlog_chunks {
-            let first = plan.backlog_start + chunk * LINKS_PER_CHUNK * WINDOW_MS;
-            let seq = plan.seq_base + chunk * LINKS_PER_CHUNK + LINKS_PER_CHUNK - 1;
-            let request = heartbeat(
-                &key,
-                device,
-                seq,
-                first,
-                LINKS_PER_CHUNK,
-                SyncMode::OfflineBuffered,
-            );
+        // Realtime heartbeats. The first rounds are paced: each device sends at
+        // its own random moment inside the interval (daemons are not in step).
+        // The last rounds are bursts: every device sends at the same instant.
+        let rt_seq = plan.seq_base + plan.backlog_chunks * LINKS_PER_CHUNK;
+        for round in 0..plan.rounds + plan.burst_rounds {
+            self.round_barrier.wait().await;
+            let kind = if round < plan.rounds {
+                Kind::Paced
+            } else {
+                Kind::Burst
+            };
+            if kind == Kind::Paced {
+                tokio::time::sleep(phase(device, round, plan.interval_ms)).await;
+            }
+            let first = plan.realtime_start + round * WINDOW_MS;
+            let request = heartbeat(&key, device, rt_seq + round, first, 1, SyncMode::Realtime);
             let body = serde_json::to_vec(&request).unwrap_or_default();
             let started = Instant::now();
-            let status = conn.post("/v1/anchors", &token, &body).await;
+            samples.request_body_bytes += body.len() as u64;
+            let status = self.send(&mut conn, &token, body).await;
             record(
                 &mut samples,
                 status,
                 started.elapsed().as_micros() as u64,
-                Kind::Backlog,
+                kind,
             );
         }
+        samples
     }
-    // Realtime heartbeats. The first rounds are paced: each device sends at
-    // its own random moment inside the interval (daemons are not in step).
-    // The last rounds are bursts: every device sends at the same instant.
-    let rt_seq = plan.seq_base + plan.backlog_chunks * LINKS_PER_CHUNK;
-    for round in 0..plan.rounds + plan.burst_rounds {
-        round_barrier.wait().await;
-        let kind = if round < plan.rounds {
-            Kind::Paced
-        } else {
-            Kind::Burst
-        };
-        if kind == Kind::Paced {
-            tokio::time::sleep(phase(device, round, plan.interval_ms)).await;
-        }
-        let first = plan.realtime_start + round * WINDOW_MS;
-        let request = heartbeat(&key, device, rt_seq + round, first, 1, SyncMode::Realtime);
-        let body = serde_json::to_vec(&request).unwrap_or_default();
-        let started = Instant::now();
-        let status = conn.post("/v1/anchors", &token, &body).await;
-        record(
-            &mut samples,
-            status,
-            started.elapsed().as_micros() as u64,
-            kind,
-        );
-    }
-    samples
-}
-
-fn rss_kb(pid: u32) -> Option<u64> {
-    let out = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 fn start_server(o: &Opts, db_url: &str, port: u16, dir: &std::path::Path) -> Result<Child, String> {
@@ -670,6 +737,9 @@ async fn table_bytes(pool: &PgPool, table: &str) -> Result<i64, String> {
 }
 
 async fn run(o: Opts) -> Result<bool, String> {
+    if let Some(base) = &o.mixed.base {
+        return mixed::run_deployed(&o, base).await;
+    }
     let (prefix, _) = o
         .database_url
         .rsplit_once('/')
@@ -701,6 +771,10 @@ async fn run_in(
 ) -> Result<bool, String> {
     let pool = connect_pool(db_url, 8).await?;
     let seeded = prepare(o, &pool).await?;
+    if let Some(path) = &o.mixed.prepare_dataset {
+        mixed::save_dataset(o, &seeded, path, name)?;
+        return Ok(true);
+    }
     if o.intervals_ms.len() == 1 {
         return run_stage(
             o,
@@ -772,6 +846,13 @@ async fn prepare(o: &Opts, pool: &PgPool) -> Result<Seeded, String> {
     let tail_windows = o.backlog_chunks * LINKS_PER_CHUNK + o.rounds + o.burst_rounds + 2;
     let now_window = now / WINDOW_MS * WINDOW_MS;
     let seed_end = now_window - tail_windows * WINDOW_MS;
+    let oldest = seed_end - per * (THIRTY_DAYS_MIN as u64 / per).max(2) * 60_000;
+    traction_server::partition::ensure_months(
+        pool,
+        &[traction_server::partition::Month::of_ms(oldest)],
+    )
+    .await
+    .map_err(sql)?;
     let plan = Plan {
         seq_base: seed_anchors,
         backlog_start: seed_end,
@@ -785,7 +866,15 @@ async fn prepare(o: &Opts, pool: &PgPool) -> Result<Seeded, String> {
 
     let started = Instant::now();
     eprintln!("load: enrolling {} devices", o.devices);
-    enroll(pool, o.devices).await?;
+    let scope = if o.mixed.enabled() {
+        random_hex(32)
+    } else {
+        String::new()
+    };
+    enroll(pool, o.devices, &scope).await?;
+    if o.mixed.enabled() {
+        mixed::prepare(o, pool, &scope).await?;
+    }
     eprintln!(
         "load: seeding about {} buckets ({per} per device)",
         per * o.devices
@@ -798,6 +887,7 @@ async fn prepare(o: &Opts, pool: &PgPool) -> Result<Seeded, String> {
     sqlx::query("ANALYZE").execute(pool).await.map_err(sql)?;
     Ok(Seeded {
         plan,
+        scope,
         buckets: seeded_buckets,
         seconds: started.elapsed().as_secs_f64(),
     })
@@ -815,55 +905,87 @@ async fn run_stage(
         interval_ms,
         ..seeded.plan
     };
-    let db_max_connections = traction_server::database_max_connections()?;
     let dir = tempfile_dir()?;
-    let port = free_port()?;
-    let mut child = start_server(o, db_url, port, &dir)?;
-    let addr = format!("127.0.0.1:{port}");
-    let ready = Instant::now();
-    loop {
-        if TcpStream::connect(&addr).await.is_ok() {
-            break;
+    let stage = async {
+        if o.mixed.enabled() {
+            let stack = mixed::Stack::start(o, db_url, &dir).await?;
+            return measure(
+                o,
+                pool,
+                seeded,
+                plan,
+                report_path,
+                stack.target(),
+                mixed::Measurement::Mixed(Some(&stack)),
+            )
+            .await;
         }
-        if ready.elapsed() > Duration::from_secs(60) {
-            let _ = child.kill();
-            return Err("the server did not start".into());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let port = free_port()?;
+        let child = mixed::Process::new(start_server(o, db_url, port, &dir)?);
+        let addr = format!("127.0.0.1:{port}");
+        wait_for_port(&addr).await?;
+        measure(
+            o,
+            pool,
+            seeded,
+            plan,
+            report_path,
+            Target::Direct(addr),
+            mixed::Measurement::Ingest(child.id()),
+        )
+        .await
     }
-    let pid = child.id();
-    let idle_rss_kb = rss_kb(pid).unwrap_or(0);
-    let sampler_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let peak_rss = Arc::new(std::sync::atomic::AtomicU64::new(idle_rss_kb));
-    let sampler = {
-        let (stop, peak) = (Arc::clone(&sampler_stop), Arc::clone(&peak_rss));
-        tokio::spawn(async move {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(kb) = rss_kb(pid) {
-                    peak.fetch_max(kb, std::sync::atomic::Ordering::Relaxed);
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-    };
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    stage
+}
 
-    eprintln!(
-        "load: {} devices send {} rounds of heartbeats ({}% also replay a backlog)",
-        o.peak_devices, o.rounds, o.backlog_percent
-    );
-    let backlog_barrier = Arc::new(Barrier::new(o.peak_devices as usize));
-    let round_barrier = Arc::new(Barrier::new(o.peak_devices as usize));
+async fn wait_for_port(addr: &str) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while TcpStream::connect(addr).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the server did not start".into())
+}
+
+async fn measure(
+    o: &Opts,
+    pool: &PgPool,
+    seeded: &Seeded,
+    plan: Plan,
+    report_path: Option<PathBuf>,
+    target: Target,
+    measurement: mixed::Measurement<'_>,
+) -> Result<bool, String> {
+    let db_max_connections = traction_server::database_max_connections()?;
+    let mixed_load = if let (mixed::Measurement::Mixed(stack), Target::Mixed(client)) =
+        (&measurement, &target)
+    {
+        Some(mixed::Workload::new(o, seeded, plan, client.clone(), *stack).await?)
+    } else {
+        None
+    };
+    let sampler = match measurement {
+        mixed::Measurement::Ingest(pid) => mixed::sample_ingest(pid),
+        mixed::Measurement::Mixed(_) => mixed_load.as_ref().expect("mixed workload").sample(),
+    };
+    if let Some(load) = &mixed_load {
+        tokio::time::sleep_until(load.start).await;
+    }
+    let driver = Arc::new(DeviceLoad {
+        target,
+        plan,
+        scope: seeded.scope.clone(),
+        backlog_barrier: Barrier::new(o.peak_devices as usize),
+        round_barrier: Barrier::new(o.peak_devices as usize),
+    });
     let load_started = Instant::now();
     let mut tasks = Vec::new();
     for d in 0..o.peak_devices {
-        tasks.push(tokio::spawn(device_task(
-            addr.clone(),
-            d,
-            Arc::new(key_for(d)),
-            plan,
-            Arc::clone(&backlog_barrier),
-            Arc::clone(&round_barrier),
-        )));
+        let driver = Arc::clone(&driver);
+        tasks.push(tokio::spawn(async move { driver.device_task(d).await }));
     }
     let mut all = Samples::default();
     for task in tasks {
@@ -872,17 +994,21 @@ async fn run_stage(
         all.backlog_us.extend(s.backlog_us);
         all.burst_us.extend(s.burst_us);
         all.database_us.extend(s.database_us);
+        all.request_body_bytes += s.request_body_bytes;
+        all.response_body_bytes += s.response_body_bytes;
         for (k, v) in s.errors {
             *all.errors.entry(k).or_default() += v;
         }
     }
     let load_secs = load_started.elapsed().as_secs_f64();
-    sampler_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = sampler.await;
-    let rss_mb = peak_rss.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1024.0;
-    let _ = child.kill();
-    let _ = child.wait();
-
+    let (mixed_report, idle_rss, peak_rss) = if let Some(load) = mixed_load {
+        let report = load.finish(pool, sampler).await?;
+        let (idle, peak) = (report.idle_axum_mib, report.peak_axum_mib);
+        (Some(report), idle, peak)
+    } else {
+        let sample = sampler.finish().await?;
+        (None, sample.idle_axum_mib, sample.peak_axum_mib)
+    };
     let mut combined: Vec<u64> = all
         .realtime_us
         .iter()
@@ -916,7 +1042,19 @@ async fn run_stage(
         .map_err(sql)?;
     let bytes_per_bucket = total as f64 / buckets.max(1) as f64;
 
-    let pass = errors == 0 && p95 < o.max_p95_ms && rss_mb < o.max_rss_mb && !combined.is_empty();
+    let interval_ms = plan.interval_ms;
+    let backlog_devices = (0..o.peak_devices)
+        .filter(|d| d % 100 < plan.backlog_percent)
+        .count() as u64;
+    let expected_paced = o.peak_devices * plan.rounds + backlog_devices * plan.backlog_chunks;
+    let expected_burst = o.peak_devices * plan.burst_rounds;
+    let pass = errors == 0
+        && combined.len() as u64 == expected_paced
+        && all.burst_us.len() as u64 == expected_burst
+        && p95 < o.max_p95_ms
+        && peak_rss.is_some_and(|rss| rss < o.max_rss_mb)
+        && mixed_report.as_ref().is_none_or(|r| r.pass);
+
     let report = serde_json::json!({
         "gate": "Gate 1",
         "pass": pass,
@@ -936,6 +1074,12 @@ async fn run_stage(
         },
         "ingest_ms": {
             "requests": combined.len(),
+            "expected_paced_including_backlog": expected_paced,
+            "expected_burst": expected_burst,
+            "paced_requests_per_elapsed_sec": combined.len() as f64 / load_secs,
+            "all_requests_per_elapsed_sec": (combined.len() + all.burst_us.len()) as f64 / load_secs,
+            "request_body_bytes": all.request_body_bytes,
+            "response_body_bytes": all.response_body_bytes,
             "p50": percentile(&combined, 0.50),
             "p95": p95,
             "p99": percentile(&combined, 0.99),
@@ -954,7 +1098,8 @@ async fn run_stage(
             "transaction_p95": percentile(&transaction, 0.95),
             "transaction_p99": percentile(&transaction, 0.99),
         },
-        "server_rss_mb": { "idle": idle_rss_kb as f64 / 1024.0, "peak": rss_mb },
+        "server_rss_mb": { "idle": idle_rss, "peak": peak_rss },
+        "mixed": mixed_report.map(|r| r.data),
         "postgres_bytes": {
             "by_table": tables,
             "total": total,
@@ -962,14 +1107,20 @@ async fn run_stage(
             "bytes_per_bucket_all_in": bytes_per_bucket,
         },
         "timing_sec": { "enroll_and_seed": seeded.seconds, "load": load_secs },
+        "ingest_samples_us": { "realtime": all.realtime_us, "offline_backlog": all.backlog_us, "synchronized_burst": all.burst_us },
         "environment": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
     });
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    println!("{text}");
+    if o.mixed.enabled() && report_path.is_some() {
+        println!(
+            "load: {interval_ms} ms stage, pass={pass}, ingest p95={p95:.2} ms, Axum RSS={peak_rss:?} MiB"
+        );
+    } else {
+        println!("{text}");
+    }
     if let Some(path) = report_path {
         std::fs::write(path, &text).map_err(|e| format!("cannot write the report: {e}"))?;
     }
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(pass)
 }
 
@@ -989,6 +1140,15 @@ fn free_port() -> Result<u16, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--serve-mixed-fixture") {
+        return match mixed::serve_fixture().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("load fixture: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let opts = match parse_opts() {
         Ok(o) => o,
         Err(message) => {

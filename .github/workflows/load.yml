@@ -1,12 +1,4 @@
-name: Load (Gate 1, full scale)
-
-# Step 4 Gate 1 (docs/cost-model.md, .scratch/step-4/spec.md): the full-scale
-# run of the `load` binary against the real `traction-server` and Postgres 17:
-# 15,488 enrolled devices, a month of data (~6.6M Work Buckets), peak
-# concurrency at 10x the ~153-device average. It fails when ingest p95 is not
-# below 50 ms or server RSS is not below 512 MB, and publishes the JSON report
-# as the `gate1-load-report` artifact (Gate 1 is ticked against that report).
-# Every PR runs the reduced-scale smoke version in ci.yml instead.
+name: Load (full-scale mixed workload)
 
 on:
   schedule:
@@ -27,10 +19,14 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  TRACTION_DB_MAX_CONNECTIONS: ${{ inputs.db_max_connections || '16' }}
+  TRACTION_R2_ACCESS_KEY_ID: traction-fixture
+  TRACTION_R2_SECRET_ACCESS_KEY: traction-fixture-s3-only
+  TRACTION_LOAD_S3_IMAGE: ghcr.io/versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
 
 jobs:
   load-full-scale:
-    name: Gate 1 load (ubuntu-latest, full scale)
+    name: Mixed load (ubuntu-latest, official ladder)
     runs-on: ubuntu-latest
     timeout-minutes: 150
     services:
@@ -49,46 +45,60 @@ jobs:
       - uses: actions/checkout@v6
       - name: Install pinned toolchain
         run: rustup toolchain install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Build release binaries
-        run: cargo build --release -p traction-server --bins
-      - name: Disk before the run
-        run: df -h /
-      - name: Run the full-scale load test
-        if: github.event_name == 'schedule'
+        run: cargo build --release --locked -p traction-server --bins
+      - name: Build the standalone web artifact and generate fixture Frames
         run: |
-          mkdir -p report
-          target/release/load \
-            --database-url postgres://postgres:postgres@localhost:5432/postgres \
-            --devices 15488 --seed-buckets 6600000 \
-            --max-p95-ms 50 --max-rss-mb 512 \
-            --report report/gate1-load-report.json
-      - name: Run the full-scale load ladder
-        if: github.event_name == 'workflow_dispatch'
+          npm ci
+          npm run build -w apps/web
+          npm exec -- playwright install --with-deps chromium --only-shell
+          node scripts/load-frames.mjs "$RUNNER_TEMP/load-frames"
+          # Run the isolated package from outside the checkout.
+          cp -a apps/web/.next/standalone "$RUNNER_TEMP/load-web"
+      - name: Start the loopback S3-compatible store
+        run: |
+          mkdir -p "$RUNNER_TEMP/load-s3/traction-load"
+          docker run -d --name traction-load-s3 -p 127.0.0.1:9000:9000 \
+            -e ROOT_ACCESS_KEY="$TRACTION_R2_ACCESS_KEY_ID" \
+            -e ROOT_SECRET_KEY="$TRACTION_R2_SECRET_ACCESS_KEY" \
+            -e VGW_HEALTH=/health \
+            -v "$RUNNER_TEMP/load-s3:/data" \
+            "$TRACTION_LOAD_S3_IMAGE" --port :9000 posix /data
+          curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:9000/health
+      - name: Run the full-scale mixed load ladder
         env:
-          TRACTION_DB_MAX_CONNECTIONS: ${{ inputs.db_max_connections }}
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           mkdir -p report
+          df -h /
+          export TRACTION_LOAD_POSTGRES_IMAGE="$(docker inspect --format '{{.Image}}' "$POSTGRES_CONTAINER")"
           target/release/load \
-            --database-url postgres://postgres:postgres@localhost:5432/postgres \
+            --database-url postgres://postgres:postgres@127.0.0.1:5432/postgres \
             --devices 15488 --seed-buckets 6600000 --peak-devices 1530 \
             --interval-ms 15300 --interval-ms 7650 --interval-ms 3825 --interval-ms 2000 \
             --max-p95-ms 50 --max-rss-mb 512 \
-            --report report/gate1-load-report.json
-      - name: Summarize
+            --standalone "$RUNNER_TEMP/load-web/apps/web/server.js" \
+            --frames "$RUNNER_TEMP/load-frames" --revision "$GITHUB_SHA" \
+            --s3-backend http://127.0.0.1:9000 --object-dir "$RUNNER_TEMP/load-s3/traction-load" \
+            --postgres-pid "$(docker inspect --format '{{.State.Pid}}' "$POSTGRES_CONTAINER")" \
+            --object-store-pid "$(docker inspect --format '{{.State.Pid}}' traction-load-s3)" \
+            --report report/mixed-load.json
+      - name: Summarize the ladder
         if: always()
         run: |
-          for suffix in '' -15300ms -7650ms -3825ms -2000ms; do
-            file="report/gate1-load-report${suffix}.json"
+          for suffix in 15300 7650 3825 2000; do
+            file="report/mixed-load-${suffix}ms.json"
             [ -f "$file" ] || continue
-            echo '### Gate 1 load report' >> "$GITHUB_STEP_SUMMARY"
-            echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat "$file" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            jq -r '"- \(.scale.offered_paced_requests_per_sec) offered ingest req/s · pass \(.pass) · p95 \(.ingest_ms.p95) ms · Axum RSS \(.server_rss_mb.peak) MiB"' "$file" >> "$GITHUB_STEP_SUMMARY"
           done
-      - name: Publish the report
+      - name: Preserve raw mixed-load evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate1-load-report
-          path: report/gate1-load-report*.json
+          name: mixed-load-evidence-${{ github.sha }}
+          path: report/mixed-load-*.json
           if-no-files-found: warn
