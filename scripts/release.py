@@ -313,13 +313,18 @@ def package_release(system, credentials, bin_dir, output, client_name, server_na
     return checksums, signing
 
 
-def build(target, output):
+def build(target, output, *, require_signing=False):
     system, arch = TARGETS[target]
     machine = platform.machine().lower()
     machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
     if (platform.system(), machine) != (system, arch):
         raise ValueError(f"{target} requires a native {system} {arch} runner")
     credentials = release_signing.take_credentials(system)
+    seed = os.environ.pop("TRACTION_CI_SIGNING_SEED", "")
+    if require_signing and not seed:
+        raise release_signing.SigningError("TRACTION_CI_SIGNING_SEED is required")
+    if require_signing and system in SIGNED_PLATFORMS and not credentials:
+        raise release_signing.SigningError(f"native signing credentials are required on {system}")
     identity = release_identity()
     version = identity["version"]
     output.mkdir(parents=True)
@@ -327,7 +332,6 @@ def build(target, output):
 
     target_dir = Path.home() / ".cache" / "traction-cargo-target"
     bin_dir = target_dir / target / "release"
-    seed = os.environ.pop("TRACTION_CI_SIGNING_SEED", "")
     env = os.environ | {
         "CARGO_TARGET_DIR": str(target_dir),
         "CARGO_INCREMENTAL": "0",
@@ -443,7 +447,7 @@ def verify_archive_legal(path, identity):
         raise ValueError(f"{path.name} has incomplete or mismatched source and license notices")
 
 
-def assemble(identity, downloads, output, source_archive):
+def assemble(identity, downloads, output, source_archive, *, require_signing=False):
     output.mkdir(parents=True)
     records = []
     checksums = {}
@@ -456,6 +460,12 @@ def assemble(identity, downloads, output, source_archive):
                 or record["authenticated_cli_smoke"] != "passed"):
             raise ValueError(f"missing native smoke evidence for {target}")
         verify_signing_evidence(record, TARGETS[target][0], target)
+        system = TARGETS[target][0]
+        if require_signing and (
+            (system in SIGNED_PLATFORMS and record["platform_signing"] != SIGNED_PLATFORMS[system][0])
+            or record["daemon_build_provenance"]["state"] != "ci_signed"
+        ):
+            raise ValueError(f"required signing evidence missing for {target}")
         names = archive_names(identity["version"], target)
         if set(record["sha256"]) != set(names):
             raise ValueError(f"unexpected archive names for {target}")
@@ -498,21 +508,37 @@ def main():
     native = commands.add_parser("build", help="build and smoke-test one native target")
     native.add_argument("target", choices=TARGETS)
     native.add_argument("output", type=Path)
+    native.add_argument("--require-signing", action="store_true")
     collect = commands.add_parser("assemble", help="verify and collect all four target artifacts")
     collect.add_argument("downloads", type=Path)
     collect.add_argument("output", type=Path)
+    collect.add_argument("--require-signing", action="store_true")
+    for name in ("sign-manifest", "verify-manifest"):
+        commands.add_parser(name).add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "build":
         try:
-            build(args.target, args.output)
+            build(args.target, args.output, require_signing=args.require_signing)
         except release_signing.SigningError as error:
             parser.exit(1, f"release signing: {error}\n")
-    else:
+    elif args.command == "assemble":
         identity = release_identity()
         with tempfile.TemporaryDirectory(prefix="tr-source-asset-") as work:
             source = Path(work) / source_name(identity["git_commit"])
             build_source(identity["git_commit"], source)
-            assemble(identity, args.downloads, args.output, source)
+            assemble(identity, args.downloads, args.output, source, require_signing=args.require_signing)
+    else:
+        fingerprint = os.environ.get("TRACTION_RELEASE_GPG_FINGERPRINT", "")
+        try:
+            if args.command == "sign-manifest":
+                key = os.environ.pop("TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64", "")
+                if not key:
+                    raise release_signing.SigningError("TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64 is required")
+                release_signing.sign_manifest(args.output, fingerprint, key)
+            else:
+                release_signing.verify_manifest(args.output, fingerprint)
+        except release_signing.SigningError as error:
+            parser.exit(1, f"release signing: {error}\n")
 
 
 if __name__ == "__main__":

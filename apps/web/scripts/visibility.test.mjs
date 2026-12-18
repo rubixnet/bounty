@@ -229,6 +229,15 @@ async function exercise({ origin, owners, project: main, duplicate, forbidden },
 
     await toggle(owner, "Publish my profile");
     await profileA(merged, totals(120, 60, 120));
+    await synchronize("visibility-expired");
+    await profileA(stable, totals(70, 35, 40));
+    await profileB([], totals(0, 0, 0));
+    await readEmbeds(reader, profileUrl, {
+      total: 70, projects: [lighthouse], forbidden: [...embedPrivate, hello], headers: conditional,
+    });
+    await synchronize("visibility-restored");
+    await profileA(merged, totals(120, 60, 120));
+    await profileB([project(hello, 70, 35, 40)], totals(70, 35, 40));
     await synchronize("repo-private");
     await profileA(stable, totals(70, 35, 40));
     await profileB([], totals(0, 0, 0));

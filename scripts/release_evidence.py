@@ -15,7 +15,8 @@ CI_CHECKS = {
     "design": ["design-lint", "design-tests"],
     "plugin": ["plugin-tests", "plugin-typecheck"],
     "web": ["postgres-tests", "typecheck", "standalone-build", "landing-reviewer",
-            "production-issuer-rejection", "local-issuer", "authenticated-sse", "mixed-visibility-svg"],
+            "production-issuer-rejection", "local-issuer", "authenticated-sse", "mixed-visibility-svg",
+            "mixed-load-smoke"],
     "budget": ["tray-format", "tray-clippy", "tray-tests-real-daemon", "idle-budget"],
 }
 UPGRADE = "versioned upgrade, failed launch recovery, interrupted upgrade and retry"

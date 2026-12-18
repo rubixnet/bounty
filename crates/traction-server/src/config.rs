@@ -633,6 +633,9 @@ pub struct Github {
     /// A stored visibility check older than this is redone live at
     /// `POST /v1/bundles` (Submission Eligibility, ADR 0002).
     pub check_staleness_sec: u64,
+    /// Maximum age of a public sharing check. Defaults to 900 seconds and
+    /// caps at 3600 seconds. Zero disables Project publication.
+    pub public_visibility_ttl_sec: u64,
 }
 
 impl Default for Github {
@@ -649,6 +652,7 @@ impl Default for Github {
             per_page: 100,
             max_pages: 30,
             check_staleness_sec: 15 * 60,
+            public_visibility_ttl_sec: 15 * 60,
         }
     }
 }

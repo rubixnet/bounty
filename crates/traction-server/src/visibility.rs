@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 
 use crate::aliases::{self, AliasMap};
 use crate::app::AppState;
@@ -40,20 +40,27 @@ impl ProjectSharing {
 }
 
 pub(crate) async fn project_sharing(
+    state: &AppState,
     conn: &mut PgConnection,
     user_id: &str,
 ) -> Result<Vec<ProjectSharing>, sqlx::Error> {
+    let now_ms = i64::try_from(state.now_ms()).unwrap_or(i64::MAX);
+    let ttl_ms = (state.config.github.public_visibility_ttl_sec.min(3600) * 1000) as i64;
     sqlx::query_as(
         "SELECT p.project_id, p.project_name, p.share_on_profile,
                 l.github_repo_id AS repo_id, l.full_name AS repo_name
          FROM projects p
          LEFT JOIN (linked_repos l JOIN repo_sharing_checks r USING (github_repo_id))
            ON p.user_id = l.user_id AND p.project_id = l.project_id
-           AND l.checked_at_ms > 0 AND NOT l.repo_private AND NOT r.repo_private
+           AND NOT l.repo_private AND NOT r.repo_private
+           AND l.checked_at_ms > $2 AND l.checked_at_ms <= $3
+           AND r.checked_at_ms > $2 AND r.checked_at_ms <= $3
          WHERE p.user_id = $1
          ORDER BY p.project_name, p.project_id",
     )
     .bind(user_id)
+    .bind((now_ms - ttl_ms).max(0))
+    .bind(now_ms)
     .fetch_all(conn)
     .await
 }
@@ -151,10 +158,10 @@ pub(crate) struct ProfileResponse {
 }
 
 pub(crate) async fn public_profile(
-    pool: &PgPool,
+    state: &AppState,
     account: AccountLookup<'_>,
 ) -> Result<Option<PublicProfile>, sqlx::Error> {
-    let mut tx = read_snapshot(pool).await?;
+    let mut tx = read_snapshot(&state.pool).await?;
     // The legacy Projects list serves names and time only.
     let by_handle = matches!(account, AccountLookup::Handle(_));
     let (query, value) = match account {
@@ -175,7 +182,7 @@ pub(crate) async fn public_profile(
         return Ok(None);
     };
     let aliases = aliases::load(&mut *tx, &user_id).await?;
-    let rows = project_sharing(&mut tx, &user_id).await?;
+    let rows = project_sharing(state, &mut tx, &user_id).await?;
     let groups = shared_groups(&rows, &aliases);
     let mut profile = PublicProfile {
         handle,
@@ -220,7 +227,7 @@ pub(crate) async fn by_handle(
     State(state): State<Arc<AppState>>,
     Path(handle): Path<String>,
 ) -> Result<Json<ProfileResponse>, ApiError> {
-    let profile = public_profile(&state.pool, AccountLookup::Handle(&handle))
+    let profile = public_profile(&state, AccountLookup::Handle(&handle))
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))?;
     let origin = url::Url::parse(&state.config.server.public_url)

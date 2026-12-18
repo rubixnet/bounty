@@ -41,7 +41,7 @@ use crate::export::{
 };
 use crate::flamegraph::{build_series, offline_sync_finding, ranked_pins, review_page};
 use crate::github_api::SubmissionRepo;
-use crate::review::{asset_response, session_viewer, write_viewer};
+use crate::review::{html_page, session_viewer, write_viewer};
 use crate::verdict::{VerdictKind, VerdictRequest, VerdictState, state_of, validate};
 use crate::views::MAX_TIMELINE_SPAN_MS;
 
@@ -716,10 +716,7 @@ pub async fn page(
         &pins,
         state.config.review.note_max_chars,
     );
-    Ok(asset_response(
-        "text/html; charset=utf-8",
-        html.into_response(),
-    ))
+    Ok(html_page(&html))
 }
 
 fn unverified() -> Response {

@@ -237,7 +237,7 @@ pub async fn logout(
 }
 
 pub async fn redirect_to_slash() -> Response {
-    redirect("/review/")
+    with_source_link(redirect("/review/"))
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
@@ -264,8 +264,31 @@ pub(crate) fn asset_response(content_type: &'static str, mut response: Response)
     response
 }
 
+fn with_source_link(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::LINK,
+        HeaderValue::from_static(concat!(
+            "<",
+            env!("TRACTION_SOURCE_URL"),
+            ">; rel=\"source\""
+        )),
+    );
+    response
+}
+
+pub(crate) fn html_page(html: &str) -> Response {
+    let source = crate::flamegraph::escape(env!("TRACTION_SOURCE_URL"));
+    let footer = format!(
+        "<footer><a id=\"corresponding-source\" href=\"{source}\">Corresponding source</a></footer>\n</body>"
+    );
+    with_source_link(asset_response(
+        "text/html; charset=utf-8",
+        html.replacen("</body>", &footer, 1).into_response(),
+    ))
+}
+
 pub async fn index() -> Response {
-    asset("text/html; charset=utf-8", INDEX)
+    html_page(INDEX)
 }
 
 pub async fn script() -> Response {

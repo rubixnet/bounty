@@ -13,11 +13,18 @@ Each archive includes `traction`, the compatible `traction-daemon` executable, t
 
 ## Corresponding source
 
-Download `traction-source-<full-commit>.tar.gz` from the same release as the binaries. Use the filename and hash in `release.json` and verify it against `SHA256SUMS`. The bundle includes the tracked source, build and installer scripts, both Cargo lockfiles, vendored Rust dependencies with their notices, and the npm lockfile. See the [source distribution policy](source-distribution.md) for the web dependency source references and notices.
+Download `traction-source-<full-commit>.tar.gz` from the same release as the binaries. Use the filename in `release.json` and verify its hash against the signed `SHA256SUMS`. The bundle includes the tracked source, build and installer scripts, both Cargo lockfiles, vendored Rust dependencies with their notices, and the npm lockfile. See the [source distribution policy](source-distribution.md) for the web dependency source references and notices.
 
 ## Verify before unpacking
 
-Download your archive, `SHA256SUMS` and `release.json` from the same Traction GitHub Release. Use that release as your trusted channel for the checksum manifest. Check that `release.json` identifies the version and source commit you intend to use. The manifest lists SHA-256 hashes for the native archives, the source archive, license and notices, and `release.json`. The release metadata records the version, tag, source commit, target architecture and authenticated CLI smoke result.
+Download your archive, `SHA256SUMS`, `SHA256SUMS.asc`, `traction-release-key.gpg` and `release.json` from the same Traction GitHub Release. Verify the detached OpenPGP signature before checking hashes or running an installer. Compare the full primary key fingerprint with the fingerprint published independently by the maintainers. The key file must show exactly one primary key and its fingerprint must match. On Linux, macOS or Windows with GnuPG installed, run these commands from the download directory.
+
+```sh
+gpg --show-keys --with-fingerprint traction-release-key.gpg
+gpgv --keyring ./traction-release-key.gpg SHA256SUMS.asc SHA256SUMS
+```
+
+Continue only after the fingerprint matches and `gpgv` exits successfully. Check that `release.json` identifies the version and source commit you intend to use. The signed manifest covers the client and server archives for all four targets, the source archive, installers, Homebrew cask, license and notices, and `release.json`. The release metadata records the version, tag, source commit, target architecture and authenticated CLI smoke result.
 
 On macOS or Linux, set `archive` to the downloaded filename. This verifies both files before opening the archive.
 
@@ -168,15 +175,17 @@ If removal fails, resolve the reported issue and repeat the preview and confirma
 
 ## Release evidence
 
-A manual Release dispatch produces candidate evidence in Actions. On a version tag, publication depends on the same evidence gate. Each job verifies the end-user archive before extraction and runs both executable names from the archive against an isolated temporary profile. It drives Device Pause over authenticated loopback HTTP, runs the community Adapter example through `traction ingest` and HTTP, and checks SQLite for one routed row per event ID. The workflow verifies every archive again after gathering all four native results and before publication. The Actions summary and `release.json` retain each target's OS, OS version, architecture, packaged version and source commit. [Open Traction Ingestion Spec v1](open-ingestion.md)
+A manual Release dispatch produces candidate evidence in Actions. Publication requires a matching `vVERSION` tag on a commit reachable from `origin/main` and the full evidence gate. Each job verifies the end-user archive before extraction and runs both executable names from the archive against an isolated temporary profile. It drives Device Pause over authenticated loopback HTTP, runs the community Adapter example through `traction ingest` and HTTP, and checks SQLite for one routed row per event ID. The workflow verifies every archive again after gathering all four native results and before publication. The Actions summary and `release.json` retain each target's OS, OS version, architecture, packaged version and source commit. [Open Traction Ingestion Spec v1](open-ingestion.md)
 
-`SHA256SUMS` covers the final archives and `release.json`. Its authenticity comes from the GitHub Release download. `release.json` records `platform_signing` for each target separately. With no credentials, macOS and Windows report `not_performed` and Linux reports `not_applicable`. The macOS linker may apply an ad hoc signature in the `not_performed` build. A signed macOS target reports `developer_id_notarized` with Apple's accepted submission ID, and a signed Windows target reports `authenticode_verified`. Each signed target records the native verification tool and all four verified executable names in `platform_verification`.
+Official releases require the detached `SHA256SUMS.asc` signature, Developer ID signing and Apple notarization on both macOS targets, and Authenticode signing on Windows. Linux archive authenticity is covered by the same signed manifest and its native `platform_signing` field is `not_applicable`. `release.json` reports `developer_id_notarized` with Apple's accepted submission ID on macOS and `authenticode_verified` on Windows. Each signed native target records the verification tool and all four verified executable names in `platform_verification`.
 
-`daemon_build_provenance` reports the separate optional device build statement. `TRACTION_CI_SIGNING_SEED` enables the Ed25519 statement embedded in the daemon, and an empty seed reports `self_built`. The statement covers the version, source commit and target triple. [Device build provenance](deploy.md#7-build-provenance-soft)
+Official builds also require `TRACTION_CI_SIGNING_SEED`. The resulting `daemon_build_provenance` records the embedded Ed25519 statement over the version, source commit and target triple. [Device build provenance](deploy.md#7-build-provenance-soft)
 
-## Enable native signing
+## Configure release signing
 
-Set the chosen platform's full secret set under **Settings → Secrets and variables → Actions → Repository secrets**. The release workflow passes each set only to its native runner. You can enable either platform independently. Leave every secret for a platform unset to use its checksum-only path. A partial set fails before building, and a signing, notarization or native verification failure blocks publication of the release set. [GitHub repository secret permissions and setup](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+Set both platforms' full secret sets under **Settings → Secrets and variables → Actions → Repository secrets**. The workflow passes each set only to its native runner. Missing credentials or a signing, notarization or verification failure blocks publication. To exercise the release workflow without credentials, select `allow_unsigned` in a manual `workflow_dispatch`. That run can produce checksum-only artifacts and cannot publish. [GitHub repository secret permissions and setup](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+
+Use a dedicated OpenPGP release signing key usable by unattended CI. Store its single-line base64 secret-key export in `TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64` and its uppercase 40-character primary fingerprint in the Actions repository variable `TRACTION_RELEASE_GPG_FINGERPRINT`. Publish the trusted fingerprint independently of the release assets, such as in the reviewed release documentation on `main`. The assembly job signs the final checksum manifest. The publication job checks the public key against the configured fingerprint, verifies the signature and rechecks every checksum before uploading the assets.
 
 ### macOS
 
@@ -214,7 +223,7 @@ The Windows job installs the pinned Microsoft Artifact Signing client from NuGet
 ### Activate and verify
 
 1. Run **Release → Run workflow** from the trusted revision you intend to release. This uploads an Actions artifact for inspection. Use the Actions summary or verified `release.json` to confirm the expected state and all four executable checks per enabled target. For macOS, confirm `notarization.status` is `Accepted` on both architectures. Keep the run link and its `release.json` as revision-specific evidence.
-2. Download and check `SHA256SUMS` before unpacking both the client and server archives. Repeat native verification on the unpacked files. On macOS, the following check requires online access to Apple's notarization service. Set the team ID to the 10-character ID of the expected publisher.
+2. Verify `SHA256SUMS.asc` and check the hashes before unpacking both the client and server archives. Repeat native verification on the unpacked files. On macOS, the following check requires online access to Apple's notarization service. Set the team ID to the 10-character ID of the expected publisher.
 
    ```sh
    team=YOURTEAMID
@@ -235,7 +244,7 @@ The Windows job installs the pinned Microsoft Artifact Signing client from NuGet
    }
    ```
 
-3. Once the dispatch passes, publish through the standard matching `vVERSION` tag. The tag run builds and verifies its own artifacts. Keep credential values in Actions secrets and trusted signing sessions. CI failures report the failed stage and exit code. For an Apple rejection with a submission ID, obtain the submission log using `xcrun notarytool log` with your notary credentials in a private session. For Windows, check the account region, profile role assignment and client secret expiry in Azure.
+3. Once the dispatch passes and the release commit is on `main`, publish through the matching `vVERSION` tag on that commit. The tag run builds and verifies its own artifacts. Keep credential values in Actions secrets and trusted signing sessions. CI failures report the failed stage and exit code. For an Apple rejection with a submission ID, obtain the submission log using `xcrun notarytool log` with your notary credentials in a private session. For Windows, check the account region, profile role assignment and client secret expiry in Azure.
 
 ## Local release check
 

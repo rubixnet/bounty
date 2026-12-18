@@ -45,6 +45,19 @@ At `b36683a`, both ladders recorded 15,940 paced requests (including backlog) an
 
 Rates divide the paced count or paced-plus-burst count by the full ingest interval. The 50 ms gate combines realtime and backlog samples across the paced rounds. At 765 offered req/s on the passing run, paced p99 was 193.339 ms, realtime p95 was 13.530 ms, backlog p95 was 247.952 ms and the separately reported burst p95 was 938.562 ms.
 
+### Peak latency diagnosis
+
+The `b36683a..9d6a508` changes leave the Anchor handler, SQL and migrations, load driver, and production Next.js pages unchanged. The production server changes in that range render findings on the Reviewer submission page, which the load driver never requests. The runs below used four logical CPUs, a 32-connection Axum pool, the same Postgres 17 image and recorded settings, and the same offered workload.
+
+| Peak report | Ingest p95 (ms) | Postgres transaction p95 (ms) | Pool acquire p95 (ms) | Mean Postgres CPU cores | Mean Next.js CPU cores | Host samples at least 95% active |
+|---|---:|---:|---:|---:|---:|---:|
+| [`b36683a`, EPYC 9V45][load-32] | 21.647 | 17.158 | 1.182 | 1.264 | 0.148 | 12 / 125 |
+| [`9d6a508`, Xeon 8573C][load-release] | 381.798 | 50.645 | 104.221 | 1.674 | 0.192 | 50 / 134 |
+| [`9d6a508`, EPYC 9V74][load-release-2] | 261.515 | 59.895 | 66.564 | 1.507 | 0.159 | 36 / 137 |
+| [`6c7d1d7`, Xeon 8573C][load-candidate] | 38.881 | 27.039 | 2.071 | 1.382 | 0.159 | 24 / 127 |
+
+Host activity is the change in active ticks divided by the change in total ticks between consecutive 200 ms samples. At 100 offered req/s on attempt 2, transaction p95 was already 111.161 ms while pool acquisition p95 was 0.149 ms. At peak the slow transactions coincided with both higher host saturation and long waits for a free connection. The later candidate passed the same gate on the same Xeon model with the same ingest code. This points to runner-dependent Postgres slowdown amplified by connection-pool queueing. The artifacts lack Postgres wait events and per-request timing correlation, so the relative effects of scheduling, I/O and locks within transactions remain unmeasured.
+
 ### Raw report digests
 
 Both artifacts share the name `mixed-load-evidence-b36683a1ff16b1276c83c5e80430bde6e89b3212`. GitHub lists artifact ID `17003666139` for the 16-connection run with ZIP SHA-256 `c3a34daf745e43eebca98caca67e8005041f90dcbd51c2346d9c4dd4f1593a4a`, and `17005650284` for the 32-connection run with ZIP SHA-256 `5704fea78c9d893b5465a8687884fea695c36cfdf0684a8f0772be37f8e4ae35`. The table hashes the original extracted JSON files. [16-connection artifact listing][load-16] · [32-connection artifact listing][load-32]
@@ -121,3 +134,4 @@ Pass `--proxy-pid` when a separate edge proxy terminates the public connection o
 [load-32]: https://github.com/rubixnet/bounty/actions/runs/49804176530
 [load-release]: https://github.com/rubixnet/bounty/actions/runs/49825564833
 [load-release-2]: https://github.com/rubixnet/bounty/actions/runs/49825564833/attempts/2
+[load-candidate]: https://github.com/rubixnet/bounty/actions/runs/49967025306

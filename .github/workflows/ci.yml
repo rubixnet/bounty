@@ -274,6 +274,15 @@ jobs:
       - name: Test browser sign-in, Project controls and the live dashboard
         timeout-minutes: 10
         run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture --test-threads=1
+      - name: Test packaged mixed load with Postgres and WebP Frames
+        timeout-minutes: 10
+        run: |
+          node scripts/load-frames.mjs "$RUNNER_TEMP/mixed-load-frames"
+          cp -a apps/web/.next/standalone "$RUNNER_TEMP/mixed-load-web"
+          export TRACTION_MIXED_TEST_STANDALONE="$RUNNER_TEMP/mixed-load-web/apps/web/server.js"
+          export TRACTION_MIXED_TEST_REVISION="$GITHUB_SHA"
+          export TRACTION_MIXED_TEST_FRAMES="$RUNNER_TEMP/mixed-load-frames"
+          cargo test -p traction-server --test mixed_load -- --ignored --nocapture
 
       - name: Record packaged web verification
         run: |

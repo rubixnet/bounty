@@ -46,6 +46,9 @@ zeroize.workspace = true
 image-webp.workspace = true
 jpeg-encoder.workspace = true
 
+[build-dependencies]
+url.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["process"] }
 proptest.workspace = true

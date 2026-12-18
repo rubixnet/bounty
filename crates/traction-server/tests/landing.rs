@@ -208,6 +208,34 @@ async fn next_outage_leaves_axum_routes_and_reviewer_authorization_intact() {
     }
 }
 
+#[tokio::test]
+async fn reviewer_source_offer_is_served_by_axum() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = serve(upstream.local_addr().unwrap().port()).await;
+    let source = env!("TRACTION_SOURCE_URL");
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        let redirect = agent.get(format!("{origin}/review")).call().unwrap();
+        assert_eq!(redirect.status(), 302);
+        assert_eq!(redirect.headers()["location"], "/review/");
+        let link = format!("<{source}>; rel=\"source\"");
+        assert_eq!(redirect.headers()["link"], link.as_str());
+        let mut page = agent.get(format!("{origin}/review/")).call().unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()["link"], link.as_str());
+        assert!(page.body_mut().read_to_string().unwrap().contains(&format!(
+            "<a id=\"corresponding-source\" href=\"{}\">Corresponding source</a>",
+            traction_server::flamegraph::escape(source)
+        )));
+    })
+    .await
+    .unwrap();
+}
+
 // The fixture daemon synchronously joins its sync thread at shutdown. Keep
 // Axum serving on a runtime worker while the test thread joins the daemon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

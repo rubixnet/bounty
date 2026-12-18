@@ -215,6 +215,11 @@ class ReleaseTests(unittest.TestCase):
                 cask,
             )
 
+    def test_signed_assembly_rejects_unsigned_native_evidence(self):
+        with self.assertRaisesRegex(ValueError, "required signing evidence missing"):
+            assemble(self.identity, self.target_evidence(), self.root / "release",
+                     self.source_fixture(), require_signing=True)
+
     def test_landing_requires_the_published_distribution(self):
         mirror = self.root / "downloads-public"
         published = mirror / self.identity["tag"]
@@ -405,6 +410,23 @@ class ReleaseSigningTests(unittest.TestCase):
                 with self.assertRaisesRegex(release_signing.SigningError, names[1]) as error:
                     build(target, Path("unused"))
                 self.assertNotIn(CANARY, str(error.exception))
+                identity.assert_not_called()
+
+    def test_official_build_requires_provenance_and_native_signing_credentials(self):
+        for target, (system, arch) in TARGETS.items():
+            with (
+                self.subTest(target=target),
+                patch.dict(os.environ, {}, clear=True),
+                patch("release.platform.system", return_value=system),
+                patch("release.platform.machine", return_value=arch),
+                patch("release.release_identity") as identity,
+            ):
+                with self.assertRaisesRegex(release_signing.SigningError, "TRACTION_CI_SIGNING_SEED"):
+                    build(target, Path("unused"), require_signing=True)
+                if system != "Linux":
+                    os.environ["TRACTION_CI_SIGNING_SEED"] = CANARY
+                    with self.assertRaisesRegex(release_signing.SigningError, "native signing credentials"):
+                        build(target, Path("unused"), require_signing=True)
                 identity.assert_not_called()
 
     @contextmanager

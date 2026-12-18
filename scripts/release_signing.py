@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import subprocess
+import tempfile
 import uuid
 
 
@@ -70,6 +71,55 @@ def decode_secret(value, name):
         return base64.b64decode(value, validate=True)
     except ValueError:
         raise SigningError(f"{name} must contain single-line base64") from None
+
+
+def verify_manifest(directory, fingerprint):
+    if not re.fullmatch(r"[A-F0-9]{40}", fingerprint):
+        raise SigningError("TRACTION_RELEASE_GPG_FINGERPRINT must be the uppercase primary key fingerprint")
+    directory = directory.resolve()
+    keyring = directory / "traction-release-key.gpg"
+    with tempfile.TemporaryDirectory(prefix="tr-gpg-verify-") as home:
+        keys = native_command("read release public key", [
+            "gpg", "--homedir", home, "--batch", "--with-colons", "--show-keys", keyring,
+        ])
+        primary_fingerprints = []
+        primary = False
+        for line in keys.splitlines():
+            fields = line.split(":")
+            if fields[0] == "pub":
+                primary = True
+            elif primary and fields[0] == "fpr":
+                primary_fingerprints.append(fields[9])
+                primary = False
+        if primary_fingerprints != [fingerprint]:
+            raise SigningError("release public key does not match the pinned fingerprint")
+        native_command("verify detached release signature", [
+            "gpgv", "--homedir", home, "--keyring", keyring,
+            directory / "SHA256SUMS.asc", directory / "SHA256SUMS",
+        ])
+
+
+def sign_manifest(directory, fingerprint, key):
+    if not re.fullmatch(r"[A-F0-9]{40}", fingerprint):
+        raise SigningError("TRACTION_RELEASE_GPG_FINGERPRINT must be the uppercase primary key fingerprint")
+    directory = directory.resolve()
+    with tempfile.TemporaryDirectory(prefix="tr-gpg-sign-") as home:
+        secret = Path(home) / "signing-key.gpg"
+        secret.write_bytes(decode_secret(key, "TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64"))
+        gpg = ["gpg", "--homedir", home, "--batch"]
+        try:
+            native_command("import release signing key", [*gpg, "--import", secret])
+            native_command("sign release checksums", [
+                *gpg, "--local-user", fingerprint, "--digest-algo", "SHA256",
+                "--armor", "--detach-sign", "--output", directory / "SHA256SUMS.asc",
+                directory / "SHA256SUMS",
+            ])
+            native_command("export release public key", [
+                *gpg, "--output", directory / "traction-release-key.gpg", "--export", fingerprint,
+            ])
+        finally:
+            native_command("stop temporary release signing agent", ["gpgconf", "--homedir", home, "--kill", "gpg-agent"])
+    verify_manifest(directory, fingerprint)
 
 
 def sign_macos(scratch, binaries, credentials):

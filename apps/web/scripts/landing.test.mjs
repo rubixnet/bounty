@@ -79,6 +79,9 @@ async function checkRoutes(origin, bundleA, bundleB) {
   const review = await loopback(url("/review"));
   assert.equal(review.url, url("/review/"));
   assert.match(review.body.toString(), /\/review\/app.js/);
+  assert.ok(review.body.toString().includes(
+    `href="${downloads}/${tag}/traction-source-${revision}.tar.gz"`,
+  ));
   if (process.env.TRACTION_REQUIRE_DB === "1") {
     assert.ok(bundleA && bundleB, "PostgreSQL checks require both walkthrough submissions");
   }

@@ -51,7 +51,7 @@ async fn settings(
             .await?
             .ok_or_else(ApiError::unauthorized)?;
     let aliases = aliases::load(&mut *tx, &owner.user_id).await?;
-    let rows = project_sharing(&mut tx, &owner.user_id).await?;
+    let rows = project_sharing(&state, &mut tx, &owner.user_id).await?;
     let groups = shared_groups(&rows, &aliases);
     tx.commit().await?;
     let projects = rows

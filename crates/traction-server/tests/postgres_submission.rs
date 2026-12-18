@@ -2453,9 +2453,18 @@ async fn the_review_page_has_its_top_pin_in_the_first_paint_markup() {
     assert_eq!(page.body.matches("<li class=\"pin ").count(), a.pins.len());
     assert!(page.body.contains("<code>zero_change_stretch</code>"));
     assert!(page.body.contains("/review/app.js"));
-    // No external load and no inline script in the rendered page either.
+    let offer = format!(
+        "<a id=\"corresponding-source\" href=\"{}\">Corresponding source</a>",
+        traction_server::flamegraph::escape(env!("TRACTION_SOURCE_URL"))
+    );
+    assert_eq!(page.body.matches(&offer).count(), 1);
+    // The source offer is navigational. Assets stay local and scripts external.
+    let page_without_offer = page.body.replacen(&offer, "", 1);
     for banned in ["http://", "https://", "<script>", "onclick=", "javascript:"] {
-        assert!(!page.body.contains(banned), "page contains {banned}");
+        assert!(
+            !page_without_offer.contains(banned),
+            "page contains {banned}"
+        );
     }
     for canary in ["/home/u/demo", "~/demo", "os_username"] {
         assert!(!page.body.contains(canary));

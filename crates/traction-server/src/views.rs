@@ -163,7 +163,7 @@ pub async fn list_projects(
 ) -> Result<Response, ApiError> {
     let caller = optional_viewer(&state, &headers).await?;
     if !caller.as_ref().is_some_and(|c| c.sees_private_of(&user_id)) {
-        let projects = public_profile(&state.pool, AccountLookup::UserId(&user_id))
+        let projects = public_profile(&state, AccountLookup::UserId(&user_id))
             .await?
             .map_or_else(Vec::new, |profile| profile.projects);
         return Ok(Json(json!({"visibility": "public", "projects": projects})).into_response());

@@ -97,6 +97,7 @@ async fn packaged_next_withdraws_profiles_and_projects_through_axum() {
             api_base_url: github.base.clone(),
             app_id: github::APP_ID.into(),
             private_key_file: Some(app_key.path().to_string_lossy().into_owned()),
+            public_visibility_ttl_sec: 5,
             ..Github::default()
         },
         blob: traction_server::config::Blob {
@@ -181,8 +182,39 @@ async fn packaged_next_withdraws_profiles_and_projects_through_axum() {
     assert_eq!(bundle(&server, &main_token, PROJECT).await.status, 200);
     writeln!(input, "ready").unwrap();
 
+    assert_eq!(read_line(&mut output), "visibility-expired");
+    let now = clock.fetch_add(5_000, Ordering::SeqCst) as i64 + 5_000;
+    // Keep the unrelated repository visible while the original checks expire.
+    sqlx::query("UPDATE linked_repos SET checked_at_ms = $1 WHERE github_repo_id = 90")
+        .bind(now)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE repo_sharing_checks SET checked_at_ms = $1 WHERE github_repo_id = 90")
+        .bind(now)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    writeln!(input, "ready").unwrap();
+
+    assert_eq!(read_line(&mut output), "visibility-restored");
+    for (token, project) in [
+        (&main_token, PROJECT),
+        (&duplicate_token, &*duplicate),
+        (&other_token, &*other),
+    ] {
+        let sync = common::post_json(
+            format!("{}/v1/github/projects/{project}/sync", server.base),
+            Some(token.clone()),
+            "{}".into(),
+        )
+        .await;
+        assert_eq!(sync.status, 200, "{}", sync.body);
+    }
+    writeln!(input, "ready").unwrap();
+
     assert_eq!(read_line(&mut output), "repo-private");
-    clock.fetch_add(1_000, Ordering::SeqCst);
+    clock.fetch_add(1, Ordering::SeqCst);
     *github.state.repo_private.lock().unwrap() = true;
     let sync = common::post_json(
         format!("{}/v1/github/projects/{PROJECT}/sync", server.base),
