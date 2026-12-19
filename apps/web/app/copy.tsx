@@ -22,9 +22,9 @@ export function Copy({ command }: { command: string }) {
   }
 
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex min-w-0 flex-col gap-1 sm:max-w-xs sm:shrink-0">
       <ArrowButton onClick={copy}>Copy command</ArrowButton>
-      <span role="status" className="text-sm empty:hidden">
+      <span role="status" className="text-xs leading-normal empty:hidden">
         {status}
       </span>
     </div>

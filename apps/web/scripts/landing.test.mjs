@@ -15,6 +15,7 @@ const shellCommand = (url) =>
 const HTTP_TIMEOUT = 15_000;
 const BROWSER_TIMEOUT = 15_000;
 const CLOSE_TIMEOUT = 5_000;
+const widths = [320, 360, 375, 768, 1024, 1440, 1366];
 
 async function axumFixture(port) {
   // Reserve stdout for the bound port. Rust replies with the Axum fixture.
@@ -267,10 +268,119 @@ async function checkComparison(browser, origin) {
     await page.getByRole("row", { name: /macos-latest.*phys_footprint.*resident_size/ }).waitFor();
     await page.getByText(/About 60 seconds after extra context/).waitFor();
     await page.getByRole("link", { name: "Step 5 walkthrough log" }).waitFor();
+    for (const id of ["anti-spoof", "cost-proof"]) {
+      await page.locator(`h2#${id}`).waitFor();
+    }
+    assert.equal(await page.getByRole("cell", { name: "Unavailable", exact: true }).count(), 18);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 768 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        `comparison overflows at ${width}px`);
+    }
   } finally {
     await within(CLOSE_TIMEOUT, "Closing the comparison page", () => page.close());
   }
+}
+
+async function checkDemos(page) {
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  const focused = (locator) => locator.evaluate((element) => element === document.activeElement);
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 768 });
+    assert.ok(await fits(), `landing overflows at ${width}px`);
+    if (width === 1366) {
+      for (const id of ["macos", "linux", "windows", "homebrew"]) {
+        await page.locator(`label[for="${id}"]`).click();
+        for (const el of [page.getByRole("button"), page.locator("fieldset code:visible")]) {
+          assert.ok(await el.evaluate((node) => node.getBoundingClientRect().bottom + scrollY <= 768), id);
+        }
+      }
+    }
+  }
+
+  const slider = page.getByRole("slider", { name: "Inspect minute" });
+  assert.match(await slider.getAttribute("aria-valuetext"), /14:09 UTC, 60s human, 60s agent/);
+  await slider.press("End");
+  assert.equal(await slider.inputValue(), "59");
+  await slider.press("Home");
+  assert.equal(await slider.inputValue(), "0");
+  await slider.click();
+  assert.ok([29, 30].includes(Number(await slider.inputValue())));
+  const pin = page.getByRole("link", { name: /Rank #1 · Activity without file changes/ });
+  await pin.press("Enter");
+  assert.ok(await focused(slider));
+  assert.equal(await slider.inputValue(), "12");
+  assert.equal(await pin.getAttribute("aria-current"), "true");
+  await slider.press("ArrowRight");
+  assert.match(await slider.getAttribute("aria-valuetext"), /14:13 UTC, 0s human, 60s agent, 30s unverified, 0 file mutations/);
+  await page.getByRole("link", { name: "Full hour" }).press("Space");
+  assert.equal(await slider.inputValue(), "9");
+  assert.equal(await pin.getAttribute("aria-current"), "false");
+
+  const tab = (name) => page.getByRole("tab", { name, exact: true });
+  const panel = (name) => page.getByRole("tabpanel", { name, exact: true });
+  async function move(from, key, to) {
+    await tab(from).press(key);
+    await panel(to).waitFor();
+    assert.ok(await focused(tab(to)));
+    assert.equal(await tab(to).getAttribute("aria-selected"), "true");
+    assert.equal(await tab(to).getAttribute("tabindex"), "0");
+    assert.equal(await tab(from).getAttribute("tabindex"), "-1");
+    assert.equal(await tab(to).getAttribute("aria-controls"), await panel(to).getAttribute("id"));
+  }
+  const json = async (name) => {
+    const text = await panel(name).locator("code").textContent();
+    const value = JSON.parse(text);
+    assert.equal(JSON.stringify(value), text, name);
+    return value;
+  };
+  assert.equal((await json("On device")).schema_version, 1);
+  await move("On device", "ArrowRight", "Paired sync");
+  assert.equal((await json("Paired sync")).work_buckets[0].agent_compute_sec, 60);
+  await move("Paired sync", "End", "Submitted bundle");
+  const bundle = panel("Submitted bundle");
+  const redact = page.getByRole("switch", { name: "Redact sample Frame" });
+  const before = await json("Submitted bundle");
+  assert.equal(before.redacted, false);
+  assert.equal(before.reason, null);
+  assert.match(before.record.frame_hash, /^[a-f0-9]{64}$/);
+  assert.equal(await bundle.getByText("Included").count(), 2);
+  await redact.press("Space");
+  await bundle.getByText("100% redacted").waitFor();
+  assert.deepEqual(await json("Submitted bundle"), { ...before, reason: "user", redacted: true });
+  assert.equal(await bundle.getByText("Removed").count(), 2);
+  await move("Submitted bundle", "ArrowRight", "On device");
+  await move("On device", "ArrowLeft", "Submitted bundle");
+  assert.equal(await redact.getAttribute("aria-checked"), "true");
+  await redact.press("Enter");
+  await bundle.getByText("0% redacted", { exact: true }).waitFor();
+  assert.deepEqual(await json("Submitted bundle"), before);
+  await move("Submitted bundle", "Home", "On device");
+
+  await move("Build Story", "ArrowLeft", "GitHub README SVG Card");
+  const embeds = panel("GitHub README SVG Card");
+  assert.equal(await embeds.getByRole("img").count(), 2);
+  assert.match(await embeds.innerText(), /badge\.svg\)\]/);
+  const sharing = page.getByRole("switch", { name: "Public profile" });
+  await sharing.press("Enter");
+  await page.getByText("Profile not found").waitFor();
+  assert.equal(await page.locator('img[src^="data:image/svg+xml"]').count(), 0);
+  for (const name of ["GitHub README SVG Card", "Build Story", "Craft Breakdown"]) {
+    await tab(name).click();
+    await panel(name).getByText("Public profile and embeds unavailable.").waitFor();
+    assert.equal(await panel(name).locator("img, svg, code, time").count(), 0);
+    assert.doesNotMatch(await panel(name).textContent(), /Orbit|Retried after a change/);
+    assert.equal(await sharing.getAttribute("aria-checked"), "false");
+  }
+  await sharing.press("Space");
+  await panel("Craft Breakdown").getByText(/Owner preview/).waitFor();
+  await move("Synthetic HID jiggler", "ArrowRight", "Scripted OpenCode loop");
+  assert.match(await panel("Scripted OpenCode loop").innerText(), /150-second turn/);
+  await move("Scripted OpenCode loop", "ArrowRight", "Static or blank Frames");
+  assert.match(await panel("Static or blank Frames").innerText(), /decoded pixels/);
+  assert.equal(await page.getByRole("button").count(), 1);
+  assert.equal(await page.locator("input:checked").count(), 1);
 }
 
 async function checkClient(browser, origin) {
@@ -279,6 +389,10 @@ async function checkClient(browser, origin) {
   const responses = [];
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
+  page.on("requestfailed", (request) => errors.push(request.url()));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
   page.on("response", (response) => responses.push(response));
   await page.goto(origin);
   await page.locator("hc-button:visible [part=arrow]").waitFor();
@@ -297,6 +411,7 @@ async function checkClient(browser, origin) {
     page.evaluate(() => navigator.clipboard.readText()),
   );
   assert.equal(copied, await page.locator("fieldset code:visible").innerText());
+  await checkDemos(page);
   for (const response of responses) {
     assert.equal(new URL(response.url()).origin, origin);
     assert.ok(response.ok(), response.url());

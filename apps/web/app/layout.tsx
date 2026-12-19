@@ -12,7 +12,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     <html lang="en" data-theme="light">
       <body className="min-h-screen bg-canvas text-ink">
         {children}
-        <footer className="mx-auto flex max-w-6xl flex-wrap gap-4 px-6 py-4 text-sm">
+        <footer className="mx-auto flex max-w-6xl flex-wrap gap-4 px-4 py-6 text-sm sm:gap-8 sm:px-8">
           <a id="corresponding-source" href={process.env.TRACTION_SOURCE_URL}>Corresponding source</a>
           <a href="/legal/LICENSE">AGPLv3 license</a>
           <a href="/legal/NOTICE">Third-party notices</a>

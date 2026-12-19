@@ -1,3 +1,24 @@
 @import "tailwindcss" source("./");
 @import "@traction/ui/theme.css";
 @source "../../../packages/ui/src/design-seam";
+
+@layer base {
+  .public-page :where(a, [tabindex], input):focus-visible,
+  footer a:focus-visible {
+    @apply outline-2 outline-offset-2 outline-action;
+  }
+}
+
+/* Keep both lines of display type within the five-column introduction. */
+.landing-headline {
+  @variant lg {
+    font-size: min(var(--hc-text-display), 13cqi);
+  }
+}
+
+/* Highlight the server-rendered evidence without duplicating it in the client. */
+.attack-explorer:has(#attack-tab-0[aria-selected="true"]) tbody tr:nth-child(1),
+.attack-explorer:has(#attack-tab-1[aria-selected="true"]) tbody tr:nth-child(2),
+.attack-explorer:has(#attack-tab-2[aria-selected="true"]) tbody tr:nth-child(3) {
+  @apply bg-canvas;
+}

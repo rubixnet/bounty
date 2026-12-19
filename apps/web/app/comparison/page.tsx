@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ComparisonProof } from "../_landing/proof";
 import { trackers } from "./trackers";
 
 export const metadata: Metadata = {
@@ -12,7 +13,7 @@ const idleRevision = "7195279c00bd9fcc30b6c1a9275786a4da47f336";
 const idleSource = `${repo}/blob/${idleRevision}`;
 const ledger = `${repo}/blob/e292b012b026d549e8b4bde0d1a199cb00c0a1a4/docs/gate-ledger.md#box-6-idle-rss-under-15-mb-and-cpu-under-1-on-all-3-oses-in-ci`;
 const walkthrough = `${repo}/blob/45ec762/docs/walkthrough-step-5.md`;
-const heading = "mb-3 font-sans text-lg font-bold";
+const heading = "mb-4 font-sans text-xl font-bold tracking-tight md:text-heading";
 const link = "font-medium text-action underline underline-offset-2";
 const cell = "border-b border-divider px-3 py-2 align-top";
 
@@ -45,14 +46,14 @@ const idleResults = [
 
 export default function Comparison() {
   return (
-    <div className="mx-auto max-w-6xl px-4 pb-12 sm:px-8">
-      <header className="py-6 text-sm">
+    <div className="public-page mx-auto max-w-6xl px-4 font-sans tabular-nums sm:px-8">
+      <header className="border-b border-ink py-4 text-sm">
         <a className={link} href="/">Traction home</a>
       </header>
-      <main className="space-y-8">
-        <div>
-          <h1 className="mb-4 text-title leading-none tracking-tight">Compare time trackers</h1>
-          <p className="max-w-3xl text-md leading-snug text-muted">
+      <main className="border-b border-ink [&>section]:border-t [&>section]:border-ink [&>section]:py-8 md:[&>section]:py-12">
+        <div className="py-8">
+          <h1 className="mb-4 font-sans text-title leading-none font-bold tracking-tight">Compare time trackers</h1>
+          <p className="mb-0 max-w-3xl text-sm leading-normal text-muted md:text-md">
             What each tracker collects, when it starts tracking, and what its records can tell a
             reviewer about work with AI. Sources checked <time dateTime="2026-12-16">December 16, 2026</time>.
           </p>
@@ -60,33 +61,38 @@ export default function Comparison() {
 
         <section aria-labelledby="tracker-features">
           <h2 id="tracker-features" className={heading}>Tracking and review evidence</h2>
-          <div className="grid gap-4 md:grid-cols-2">
-            {trackers.map(({ name, version, privacy, passive, evidence, sources }) => (
-              <article key={name} className="flex flex-col rounded-xl border border-divider bg-panel p-4 sm:p-6">
-                <h3 className="mb-1 font-sans text-lg font-bold">{name}</h3>
-                <p className="mb-4 text-sm text-muted">{version}</p>
-                <dl className="mb-4 space-y-3 text-sm leading-snug">
-                  <div>
-                    <dt className="font-bold">Privacy</dt>
-                    <dd>{privacy}</dd>
+          <div aria-hidden="true" className="hidden grid-cols-4 gap-5 border-y border-ink py-3 font-mono text-xs tracking-wide uppercase lg:grid">
+            <span>Tracker / Version</span><span>Privacy</span>
+            <span>Passive tracking</span><span>AI / Review evidence</span>
+          </div>
+          {trackers.map(({ name, version, privacy, passive, evidence, sources }) => (
+            <article key={name} className="grid gap-5 border-b border-divider py-6 last:border-0 last:pb-0 lg:grid-cols-4">
+              <div className="min-w-0">
+                <h3 className="mb-2 font-sans text-lg font-bold">{name}</h3>
+                <p className="m-0 text-sm leading-normal text-muted">{version}</p>
+              </div>
+              <dl className="grid min-w-0 gap-5 text-sm leading-normal lg:col-span-3 lg:grid-cols-3">
+                {[
+                  ["Privacy", privacy],
+                  ["Passive tracking", passive],
+                  ["AI-assisted work and reviewer evidence", evidence],
+                ].map(([term, description]) => (
+                  <div key={term} className="min-w-0">
+                    <dt className="mb-1 font-bold lg:sr-only">{term}</dt>
+                    <dd>{description}</dd>
                   </div>
-                  <div>
-                    <dt className="font-bold">Passive tracking</dt>
-                    <dd>{passive}</dd>
-                  </div>
-                  <div>
-                    <dt className="font-bold">AI-assisted work and reviewer evidence</dt>
-                    <dd>{evidence}</dd>
-                  </div>
-                </dl>
-                <ul className="mt-auto flex flex-wrap gap-x-4 gap-y-2 text-sm">
+                ))}
+              </dl>
+              <div className="col-span-full flex min-w-0 flex-wrap gap-x-5 gap-y-2 border-t border-divider pt-3 text-sm">
+                <span className="font-mono text-xs tracking-wide text-muted uppercase">Sources</span>
+                <ul className="flex min-w-0 flex-wrap gap-x-4 gap-y-2">
                   {sources.map(({ label, href }) => (
                     <li key={href}><a className={link} href={href}>{label}</a></li>
                   ))}
                 </ul>
-              </article>
-            ))}
-          </div>
+              </div>
+            </article>
+          ))}
         </section>
 
         <section aria-labelledby="matched">
@@ -95,8 +101,8 @@ export default function Comparison() {
             Unavailable means the cited evidence contains no result under a shared test method.
             That includes RAM on the approximately ten-year-old Windows laptop in the bounty criteria.
           </p>
-          <div className="overflow-x-auto rounded-xl border border-divider bg-panel" tabIndex={0} role="region" aria-labelledby="matched">
-            <table className="w-full text-left text-sm">
+          <div className="overflow-x-auto border-y border-ink bg-panel" tabIndex={0} role="region" aria-labelledby="matched">
+            <table className="w-full text-left text-sm tabular-nums">
               <thead className="bg-canvas">
                 <tr>
                   <th scope="col" className={cell}>Tracker</th>
@@ -136,8 +142,8 @@ export default function Comparison() {
               wall time. Memory figures below are per-process sampled peaks in MiB.
             </p>
           </div>
-          <div className="overflow-x-auto rounded-xl border border-divider bg-panel" tabIndex={0} role="region" aria-labelledby="idle-budget">
-            <table className="w-full text-left text-sm">
+          <div className="overflow-x-auto border-y border-ink bg-panel" tabIndex={0} role="region" aria-labelledby="idle-budget">
+            <table className="w-full text-left text-sm tabular-nums">
               <thead className="bg-canvas">
                 <tr>
                   <th scope="col" className={cell}>Runner</th>
@@ -236,6 +242,7 @@ export default function Comparison() {
             </li>
           </ol>
         </section>
+        <ComparisonProof />
       </main>
     </div>
   );
