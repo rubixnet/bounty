@@ -1,127 +1,147 @@
 "use client";
 
-import { useRef, useState, type KeyboardEvent } from "react";
-import { agentMinutes, humanMinutes, mutations } from "./demo-data";
+import { useRef, useState, type ReactNode } from "react";
+import { activateOnSpace, Pip, RadioGroup, useWorkbench } from "@traction/ui";
+import { clockDuration, modes, sessions, type Mode } from "./demo-data";
 
-function activateOnSpace(event: KeyboardEvent<HTMLAnchorElement>) {
-  if (event.key === " ") {
-    event.preventDefault();
-    event.currentTarget.click();
-  }
-}
+const tracks = ["Human Active", "Agent Assisted", "Unverified Autonomous", "Change Velocity"];
+const paints = ["text-ink", "text-agent", "text-muted", "text-verified"];
 
-export function Flamegraph() {
+export function Flamegraph({ installer }: { installer: ReactNode }) {
+  const { ready } = useWorkbench();
   const scrubber = useRef<HTMLInputElement>(null);
-  const [minute, setMinute] = useState(9);
+  const [mode, setMode] = useState<Mode>("ai_paired");
+  const session = sessions[mode];
+  const [minute, setMinute] = useState(session.minute);
   const [pinned, setPinned] = useState(false);
+  const { bins, totals, finding } = session;
+  const { human, agent, unverified, files } = bins[minute];
   const time = `14:${String(minute).padStart(2, "0")} UTC`;
-  const human = minute < 12 || minute >= 42 ? 60 : 0;
-  const agent = minute >= 6 && minute < 48 ? 60 : 0;
-  const unverified = minute === 13 ? 30 : minute >= 14 && minute < 42 ? 60 : 0;
-  const cursor = minute * 10 + 5;
+  const duration = totals.map(clockDuration);
+  const summary = `${duration[0]} human, ${duration[1]} agent, ${duration[2]} unverified`;
+  const readout = `${time}, ${human}s human, ${agent}s agent, ${unverified}s unverified, ${files} file mutations`;
 
-  function inspect(interval: boolean) {
-    setPinned(interval);
-    setMinute(interval ? 12 : 9);
+  function select(next: Mode) {
+    setMode(next);
+    setMinute(sessions[next].minute);
+    setPinned(false);
+  }
+
+  function inspect(pin: boolean) {
+    setPinned(pin);
+    setMinute(pin && finding ? Math.floor(finding.at) : session.minute);
     scrubber.current?.focus();
   }
 
+  // The hatched span begins at the end of a partially unverified minute.
+  const segments = (clock: "human" | "agent" | "unverified", y: number) =>
+    bins.reduce<{ start: number; end: number }[]>((runs, bin, i) => {
+      const width = bin[clock] / 6;
+      if (!width) return runs;
+      const start = i * 10 + (clock === "unverified" ? 10 - width : 0);
+      const end = start + width;
+      const last = runs.at(-1);
+      if (last?.end === start) last.end = end;
+      else runs.push({ start, end });
+      return runs;
+    }, []).map(({ start, end }) => `M${start} ${y}h${end - start}v16h-${end - start}z`).join("");
+
   return (
-    <section aria-labelledby="flamegraph" className="min-w-0 py-4 lg:col-span-7">
-      <div className="border-y border-ink bg-panel px-3 sm:px-4">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-divider py-2 font-mono text-xs tracking-wide uppercase">
-          <h2 id="flamegraph" className="m-0 font-mono text-xs font-bold">Three-clock Flamegraph</h2>
-          <span className="text-muted">Sample reviewer view</span>
-        </div>
-        <div className="flex items-stretch gap-3 pt-2 pb-1">
-          <div aria-hidden="true" className="flex shrink-0 flex-col font-mono text-xs">
-            <span className="text-muted">UTC</span>
-            <div className="grid grow grid-rows-3 items-center">
-              <span>Human <b className="hidden sm:inline">{humanMinutes}m</b></span>
-              <span className="text-action">Agent <b className="hidden sm:inline">{agentMinutes}m</b></span>
-              <span>Files</span>
-            </div>
+    <div className="workbench-material workbench-deck min-w-0">
+      <section id="review-sample" aria-labelledby="flamegraph" className="min-w-0 px-3 sm:px-4">
+        <header className="flex flex-wrap items-center justify-between gap-x-4 border-b border-divider">
+          <div className="flex flex-wrap items-baseline gap-x-3 py-2">
+            <h2 id="flamegraph" className="m-0 text-lg font-semibold tracking-tight">Session timeline</h2>
+            <span className="hardware-label text-muted">Sample reviewer view</span>
           </div>
-          <div className="min-w-0 grow">
-            <div aria-hidden="true" className="relative flex justify-between font-mono text-xs text-muted">
-              <span>14:00</span><span className="absolute left-1/4 hidden -translate-x-1/2 sm:inline">14:15</span>
-              <span>14:30</span><span className="absolute left-3/4 hidden -translate-x-1/2 sm:inline">14:45</span><span>15:00</span>
-            </div>
-            <div className="relative has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-action">
-              <svg viewBox="0 0 600 180" className="block w-full" role="img" aria-labelledby="hour-description">
-                <title id="hour-description">
-                  60 Work Buckets, 14:00–15:00 UTC. Human Active Time 30m, 14:00–14:12 and
-                  14:42–15:00. Agent Compute Time 42m, 14:06–14:48. Inset shows Unverified
-                  Autonomous Time from 14:13:30 to 14:42. Histogram shows File Mutations per minute.
-                </title>
-                <path d="M0 0v164M150 0v164M300 0v164M450 0v164M600 0v164" strokeDasharray="4 4" className="stroke-divider" />
-                {pinned && <rect x="120" width="300" height="164" className="fill-action/10 stroke-action" />}
-                <path d="M0 13h120v34H0zM420 13h180v34H420z" className="fill-ink" />
-                <rect x="60" y="63" width="420" height="40" className="fill-action" />
-                <rect x="135" y="75" width="285" height="16" className="fill-panel" />
-                {mutations.map((count, index) => count > 0 && (
-                  <rect key={index} x={index * 10 + 1} y={156 - count * 5} width="8" height={count * 5} className="fill-ink" />
+          <Pip mood={mode} />
+        </header>
+
+        <div className="session-deck">
+          <div className="session-modes">
+            {ready ? <RadioGroup label="Sample scenario" choices={modes} value={mode} onChange={select} /> :
+              <p className="m-0 text-sm font-semibold">{modes[mode]}</p>}
+          </div>
+
+          <div className="min-w-0">
+            <div className="session-plot">
+              <div className="session-scale font-mono text-xs text-muted" aria-hidden="true">
+                <span>14:00 UTC</span><span>14:30</span><span>15:00</span>
+              </div>
+              <ul className="session-labels m-0 list-none p-0">
+                {tracks.map((label, i) => (
+                  <li key={label} className="min-w-0">
+                    <span className={`text-xs font-medium ${paints[i]}`}>{label}</span>
+                    {i < duration.length
+                      ? <strong className="font-mono text-base font-semibold text-ink">{duration[i]}</strong>
+                      : <span className="text-xs text-muted">files/min</span>}
+                  </li>
                 ))}
-                <path d="M0 168h600" className="stroke-ink" />
-                <g transform={`translate(${cursor} 0)`}>
-                  <path d="M0 0v168" className="stroke-panel" strokeWidth="5" />
-                  <path d="M0 0v168" className="stroke-action" strokeWidth="2" />
-                  <path d="M0 160l8 8-8 8-8-8z" className="fill-action" />
-                </g>
-              </svg>
-              <input
-                ref={scrubber}
-                id="sample-minute"
-                type="range"
-                min="0"
-                max="59"
-                step="1"
-                aria-label="Inspect minute"
-                aria-valuetext={`${time}, ${human}s human, ${agent}s agent, ${unverified}s unverified, ${mutations[minute]} file mutations`}
-                value={minute}
-                onChange={(event) => setMinute(event.currentTarget.valueAsNumber)}
-                className="absolute inset-0 h-full w-full cursor-ew-resize opacity-0"
-              />
+              </ul>
+              <div id="sample-minute" className="session-chart workbench-well relative has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-action">
+                <svg viewBox="0 0 600 120" preserveAspectRatio="none" className="block h-full w-full" role="img" aria-labelledby="hour-description">
+                  <title id="hour-description">{`${modes[mode]}, 14:00–15:00 UTC. ${summary}. ${finding?.reason ?? "No sample finding"}.`}</title>
+                  <defs>
+                    <pattern id="timeline-hatch" patternUnits="userSpaceOnUse" width="8" height="8" patternTransform="rotate(45)">
+                      <path d="M0 0v8" strokeWidth="3" className="stroke-muted" />
+                    </pattern>
+                  </defs>
+                  <path d="M0 30h600M0 60h600M0 90h600M0 119h600M150 0v120M300 0v120M450 0v120" className="stroke-muted/40" />
+                  {pinned && finding && <rect x={finding.at * 10} width={(finding.end - finding.at) * 10} height="120" className="fill-signal/10 stroke-signal" />}
+                  <path d={segments("human", 7)} className="fill-ink" />
+                  <path d={segments("agent", 37)} className="fill-agent" />
+                  <path d={segments("unverified", 37)} className="fill-panel" />
+                  <path d={segments("unverified", 37)} fill="url(#timeline-hatch)" />
+                  <path d={segments("unverified", 67)} fill="url(#timeline-hatch)" />
+                  <path d={segments("unverified", 67)} className="fill-none stroke-muted" />
+                  <path d={bins.map(({ files }, i) => files ? `M${i * 10 + 1} 119v-${files * 3}h7v${files * 3}z` : "").join("")} className="fill-verified" />
+                  <path d={`M${minute * 10 + 5} 0v120`} className="stroke-panel" strokeWidth="5" />
+                  <path d={`M${minute * 10 + 5} 0v120`} className="stroke-ink" strokeWidth="2" />
+                </svg>
+                {ready && <input ref={scrubber} type="range" min="0" max="59" step="1"
+                  aria-label="Inspect minute" aria-valuetext={readout}
+                  value={minute} onChange={(event) => setMinute(event.currentTarget.valueAsNumber)}
+                  className="absolute inset-0 h-full w-full cursor-ew-resize opacity-0" />}
+              </div>
+              <div className="session-axis" aria-hidden="true">
+                <svg viewBox="0 0 600 12" preserveAspectRatio="none" className="block h-full w-full">
+                  {finding && <path d={`m${finding.at * 10} 0 6 6-6 6-6-6z`} className="fill-signal" />}
+                </svg>
+              </div>
+            </div>
+            <p className="m-0 flex flex-wrap items-baseline gap-x-3 font-mono text-xs text-muted">
+              <strong className="text-ink">{time}</strong>
+              <span>{human}s human</span><span>{agent}s agent</span><span>{unverified}s unverified</span>
+              <span>{files} file mutations</span>
+            </p>
+            <div className="flex flex-wrap items-center justify-between gap-x-3">
+              {finding ? (
+                <a id="sample-pin" href={ready ? "#sample-minute" : "#sample-finding"}
+                  aria-current={ready ? pinned : undefined} aria-controls={ready ? "sample-finding" : undefined}
+                  aria-expanded={ready ? pinned : undefined}
+                  className="inline-flex min-h-11 items-center gap-2 text-sm font-semibold text-signal"
+                  onClick={(event) => { if (ready) { event.preventDefault(); inspect(true); } }}
+                  onKeyDown={ready ? activateOnSpace : undefined}>
+                  <span aria-hidden="true">◆</span>{finding.reason}
+                </a>
+              ) : <span id="sample-pin" className="text-sm text-muted">No sample finding</span>}
+              {ready && <a href="#sample-minute" className="inline-flex min-h-11 items-center text-sm"
+                onClick={(event) => { event.preventDefault(); inspect(false); }} onKeyDown={activateOnSpace}>Full hour</a>}
             </div>
           </div>
         </div>
-        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-y border-divider py-1 font-mono text-xs">
-          <strong className="text-sm">{time}</strong>
-          <span>{human}s human</span>
-          <span className="text-action">{agent}s agent</span>
-          <span>{unverified}s unverified</span>
-          <span>{mutations[minute]} {mutations[minute] === 1 ? "mutation" : "mutations"}</span>
-        </div>
-        <div className="mt-2 flex flex-wrap justify-between gap-x-2 gap-y-1 text-xs text-muted">
-          <span>Agent inset · Unverified Autonomous Time</span>
-          <span>File Mutations · Change Velocity</span>
-        </div>
-        <div className="flex flex-wrap items-baseline justify-between gap-x-3 pt-3 text-sm">
-          <a
-            href="#sample-minute"
-            aria-current={pinned}
-            aria-describedby="sample-finding"
-            className="font-bold"
-            onClick={(event) => { event.preventDefault(); inspect(true); }}
-            onKeyDown={activateOnSpace}
-          >
-            Rank #1 · Activity without file changes
-          </a>
-          <a
-            href="#sample-minute"
-            aria-current={!pinned}
-            onClick={(event) => { event.preventDefault(); inspect(false); }}
-            onKeyDown={activateOnSpace}
-          >
-            Full hour
-          </a>
-        </div>
-        <div id="sample-finding" className="mt-1 font-mono text-xs">Yellow · 30 min · 14:12–14:42 UTC</div>
-        <p className="mt-1 mb-3 text-xs leading-normal text-muted">
-          Traction recorded activity during this stretch without any recorded file changes or commits.
-          Check what was running during this time.
+        <p className="my-2 text-xs text-muted">
+          {mode === "spoof_alert" && <strong className="text-signal">14:10–14:50 UTC excluded. </strong>}
+          Agent Compute can overlap Human Active Time. Unverified time is part of Agent Compute. File changes alone don’t establish attention.
         </p>
+      </section>
+
+      {installer}
+
+      <div id="sample-finding" hidden={!finding || (ready && !pinned)} className="border-t border-divider px-4 py-3">
+        <p className="mb-1 text-xs font-semibold text-signal">Yellow · Anomaly Pin</p>
+        <p className="m-0 text-sm text-muted">{finding?.detail}</p>
       </div>
-    </section>
+    </div>
   );
 }

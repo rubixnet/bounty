@@ -3,6 +3,7 @@ import { createInterface } from "node:readline/promises";
 import { chromium } from "playwright";
 import { readEmbeds } from "./embeds.mjs";
 import { withStandalone } from "./standalone.mjs";
+import { identityThemes } from "./workbench.test.mjs";
 
 const dashboardPath = "/api/owner/dashboard";
 const livePath = "/api/owner/live";
@@ -96,6 +97,7 @@ async function checkProgress(browser, owner, origin, day, synchronize) {
   const publicRead = () => read(reader, profilePath, profileApi, returned, "1 day", "+6.2 percentage points");
   const ownerRead = () => read(ownerSsr, "/dashboard", dashboardPath, withHidden, "2 days", "+23.3 percentage points");
   const beforeSharing = await publicRead();
+  await identityThemes(browser, origin, profilePath);
   await ownerRead();
   const ownerRegions = await ownerSsr.locator("section[aria-labelledby='deep-flow'], section[aria-labelledby='comfort-growth']").allTextContents();
   await ownerRead();
@@ -146,14 +148,48 @@ async function exercise({ origin, owner, day }, synchronize) {
     await signIn(noJs, origin);
     await renderedTotals(noJs, ["0s", "0s", "0s"]);
     assert.ok(await noJs.getByText("No synced work yet.").isVisible());
+    const firstRun = noJs.getByRole("region", { name: "Log your first hour." });
+    assert.equal(await firstRun.getByRole("link").getAttribute("href"), "/#install");
+    assert.deepEqual(await firstRun.locator("li strong").allTextContents(), ["Install", "Pair", "Start coding"]);
+    const recovery = "Still waiting? Run traction doctor and check Pairing and last sync.";
+    assert.ok(await firstRun.getByText(recovery, { exact: true }).isVisible());
+    assert.equal(await firstRun.locator("code").last().evaluate((code) => getComputedStyle(code).userSelect), "all");
+    await noJs.getByRole("region", { name: "Weekly debugging activity" }).waitFor();
     assert.ok(await noJs.getByText("No synced Human Active Time yet.").isVisible());
     assert.ok(await noJs.getByText("Insufficient evidence.").isVisible());
     assert.ok(await noJs.getByText("Projects appear here as your devices sync.").isVisible());
     await signIn(page, origin);
     await page.getByRole("status").getByText("Live", { exact: true }).waitFor();
+    await identityThemes(browser, origin, "/dashboard", await ownerContext.storageState());
+    await page.getByRole("region", { name: "Log your first hour." }).getByRole("link").focus();
+
+    // Exercise the two exact UI boundaries in an isolated page. Axum still
+    // authenticates the read and the real upload below drives the SSE refresh.
+    const boundary = await browser.newPage({ storageState: await ownerContext.storageState() });
+    let humanSeconds = 0;
+    await boundary.route(origin + dashboardPath, async (route) => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      const data = await response.json();
+      await route.fulfill({ response, json: { ...data, totals: totals(humanSeconds, 0, 40) } });
+    });
+    await boundary.goto(origin + "/dashboard");
+    await renderedTotals(boundary, ["0s", "0s", "40s"]);
+    const boundaryHelp = boundary.getByRole("region", { name: "Log your first hour." });
+    assert.ok(await boundaryHelp.getByText("No hands-on hours synced yet.", { exact: true }).isVisible());
+    assert.ok(await boundaryHelp.getByText(recovery, { exact: true }).isVisible());
+    await boundaryHelp.getByRole("link").focus();
+    humanSeconds = 1;
 
     const { token } = await synchronize("first-device");
+    await renderedTotals(boundary, ["1s", "0s", "40s"]);
+    assert.equal(await boundaryHelp.count(), 0);
+    assert.equal(await boundary.evaluate(() => document.activeElement.id), "logged-hours");
+    await boundary.context().close();
     await renderedTotals(page, ["1m 10s", "35s", "40s"]);
+    assert.equal(await page.getByRole("region", { name: "Log your first hour." }).count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "logged-hours");
+    assert.equal(await page.locator("#pip-note").textContent(), "Synced work");
     await page.getByRole("heading", { name: "Open playground" }).waitFor();
 
     await synchronize("second-owner");
@@ -296,6 +332,9 @@ async function exercise({ origin, owner, day }, synchronize) {
     await hidden.getByRole("heading", { name: "Build Stories" }).waitFor();
     assert.deepEqual(await hidden.locator("dl:first-of-type dd").allTextContents(), ["2m 16s", "1m 15s", "1m 25s"]);
     assert.deepEqual(await hidden.locator("dl:last-of-type dd").allTextContents(), ["1", "1"]);
+    const weekly = noJs.getByRole("region", { name: "Weekly debugging activity" });
+    await weekly.getByText("1 min with a verification loop", { exact: true }).waitFor();
+    await weekly.getByText("1 min with rework", { exact: true }).waitFor();
     assert.ok(await hidden.getByText("Retried after a change", { exact: true }).isVisible());
     assert.equal(await hidden.locator("time").getAttribute("datetime"), new Date(minute).toISOString());
     assert.ok(await hidden.getByText(/tool failure, a file change/).isVisible());

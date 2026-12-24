@@ -271,6 +271,15 @@ async function checkComparison(browser, origin) {
     for (const id of ["anti-spoof", "cost-proof"]) {
       await page.locator(`h2#${id}`).waitFor();
     }
+    const evidence = page.getByRole("region", { name: "Anti-Spoof evidence" });
+    for (const attack of ["Synthetic HID jiggler", "Scripted OpenCode loop", "Static or blank Frames"]) {
+      await evidence.getByRole("rowheader", { name: attack }).getByRole("link").waitFor();
+    }
+    await evidence.getByText(/150-second turn/).waitFor();
+    await evidence.getByText(/Comparing decoded pixels/).waitFor();
+    const costs = page.getByRole("region", { name: "Modeled all-in hosting cost" });
+    await costs.getByText("$277.99/mo", { exact: true }).waitFor();
+    await costs.getByText("$372.99/mo", { exact: true }).waitFor();
     assert.equal(await page.getByRole("cell", { name: "Unavailable", exact: true }).count(), 18);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     for (const width of widths) {
@@ -309,6 +318,7 @@ async function checkDemos(page) {
   assert.ok([29, 30].includes(Number(await slider.inputValue())));
   const pin = page.getByRole("link", { name: /Rank #1 · Activity without file changes/ });
   await pin.press("Enter");
+  await page.getByText(/Activity continued for 30 minutes/).waitFor();
   assert.ok(await focused(slider));
   assert.equal(await slider.inputValue(), "12");
   assert.equal(await pin.getAttribute("aria-current"), "true");
@@ -317,6 +327,7 @@ async function checkDemos(page) {
   await page.getByRole("link", { name: "Full hour" }).press("Space");
   assert.equal(await slider.inputValue(), "9");
   assert.equal(await pin.getAttribute("aria-current"), "false");
+  assert.equal(await page.locator("#sample-finding").isVisible(), false);
 
   const tab = (name) => page.getByRole("tab", { name, exact: true });
   const panel = (name) => page.getByRole("tabpanel", { name, exact: true });
@@ -335,28 +346,35 @@ async function checkDemos(page) {
     assert.equal(JSON.stringify(value), text, name);
     return value;
   };
-  assert.equal((await json("On device")).schema_version, 1);
-  await move("On device", "ArrowRight", "Paired sync");
-  assert.equal((await json("Paired sync")).work_buckets[0].agent_compute_sec, 60);
-  await move("Paired sync", "End", "Submitted bundle");
-  const bundle = panel("Submitted bundle");
+  const local = panel("While you code");
+  await local.getByRole("link", { name: "View sample record" }).press("Enter");
+  assert.ok(await local.locator("code").isVisible());
+  assert.equal((await json("While you code")).schema_version, 1);
+  await move("While you code", "ArrowLeft", "What gets synced");
+  const synced = panel("What gets synced");
+  await synced.getByText(/project names and paths.*OS username/).waitFor();
+  await synced.getByText(/zero raw source code, prompts or keystrokes/).waitFor();
+  assert.equal((await json("What gets synced")).work_buckets[0].agent_compute_sec, 60);
+  await move("What gets synced", "ArrowLeft", "Before you submit");
+  const bundle = panel("Before you submit");
   const redact = page.getByRole("switch", { name: "Redact sample Frame" });
-  const before = await json("Submitted bundle");
+  const before = await json("Before you submit");
   assert.equal(before.redacted, false);
   assert.equal(before.reason, null);
   assert.match(before.record.frame_hash, /^[a-f0-9]{64}$/);
   assert.equal(await bundle.getByText("Included").count(), 2);
   await redact.press("Space");
   await bundle.getByText("100% redacted").waitFor();
-  assert.deepEqual(await json("Submitted bundle"), { ...before, reason: "user", redacted: true });
+  await bundle.getByText("Sample hash chain verified").waitFor();
+  assert.deepEqual(await json("Before you submit"), { ...before, reason: "user", redacted: true });
   assert.equal(await bundle.getByText("Removed").count(), 2);
-  await move("Submitted bundle", "ArrowRight", "On device");
-  await move("On device", "ArrowLeft", "Submitted bundle");
+  await move("Before you submit", "End", "What gets synced");
+  await move("What gets synced", "ArrowLeft", "Before you submit");
   assert.equal(await redact.getAttribute("aria-checked"), "true");
   await redact.press("Enter");
   await bundle.getByText("0% redacted", { exact: true }).waitFor();
-  assert.deepEqual(await json("Submitted bundle"), before);
-  await move("Submitted bundle", "Home", "On device");
+  assert.deepEqual(await json("Before you submit"), before);
+  await move("Before you submit", "Home", "While you code");
 
   await move("Build Story", "ArrowLeft", "GitHub README SVG Card");
   const embeds = panel("GitHub README SVG Card");
@@ -375,10 +393,6 @@ async function checkDemos(page) {
   }
   await sharing.press("Space");
   await panel("Craft Breakdown").getByText(/Owner preview/).waitFor();
-  await move("Synthetic HID jiggler", "ArrowRight", "Scripted OpenCode loop");
-  assert.match(await panel("Scripted OpenCode loop").innerText(), /150-second turn/);
-  await move("Scripted OpenCode loop", "ArrowRight", "Static or blank Frames");
-  assert.match(await panel("Static or blank Frames").innerText(), /decoded pixels/);
   assert.equal(await page.getByRole("button").count(), 1);
   assert.equal(await page.locator("input:checked").count(), 1);
 }

@@ -3,22 +3,83 @@
 @source "../../../packages/ui/src/design-seam";
 
 @layer base {
-  .public-page :where(a, [tabindex], input):focus-visible,
+  .public-page :where(a, [tabindex], input, textarea):focus-visible,
   footer a:focus-visible {
     @apply outline-2 outline-offset-2 outline-action;
   }
 }
 
-/* Keep both lines of display type within the five-column introduction. */
-.landing-headline {
-  @variant lg {
-    font-size: min(var(--hc-text-display), 13cqi);
+@layer components {
+  .hardware-shell {
+    max-width: var(--hardware-frame);
+    margin-inline: auto;
+    padding-inline: var(--hardware-gutter);
   }
-}
 
-/* Highlight the server-rendered evidence without duplicating it in the client. */
-.attack-explorer:has(#attack-tab-0[aria-selected="true"]) tbody tr:nth-child(1),
-.attack-explorer:has(#attack-tab-1[aria-selected="true"]) tbody tr:nth-child(2),
-.attack-explorer:has(#attack-tab-2[aria-selected="true"]) tbody tr:nth-child(3) {
-  @apply bg-canvas;
+  .hardware-chapter {
+    padding-block: var(--hardware-chapter-space);
+  }
+
+  .hardware-hero {
+    padding-top: var(--hardware-hero-space);
+  }
+
+  .hardware-hatch {
+    background-image: var(--hardware-hatch);
+  }
+
+  .hardware-bar {
+    height: var(--hardware-segment-height);
+  }
+
+  .hardware-ruler {
+    background:
+      repeating-linear-gradient(to right, var(--ui-muted) 0 var(--hardware-hairline), transparent var(--hardware-hairline) var(--hardware-ruler-major)) top / 100% 100%,
+      repeating-linear-gradient(to right, var(--ui-divider) 0 var(--hardware-hairline), transparent var(--hardware-hairline) var(--hardware-ruler-step)) top / 100% 55%;
+    background-repeat: no-repeat;
+  }
+
+  .comparison-tracker {
+    display: grid;
+    gap: calc(var(--spacing) * 3);
+    font-size: var(--text-sm);
+  }
+
+  @media (min-width: 64rem) {
+    .comparison-tracker {
+      grid-row: span 6;
+      grid-template-rows: subgrid;
+    }
+  }
+
+  .comparison-scroll {
+    @apply min-w-0 overflow-x-auto rounded-lg border border-divider;
+  }
+
+  .comparison-scroll thead th:first-child,
+  .comparison-scroll th[scope="row"] {
+    @apply sticky left-0 bg-panel pl-2;
+  }
+
+  .comparison-scroll tbody tr:nth-child(even) > * {
+    @apply bg-raised;
+  }
+
+  .comparison-method > li {
+    @apply list-inside rounded-xl border border-divider bg-panel p-4;
+  }
+
+  body:has(.hardware-page) .site-footer {
+    color: var(--ui-muted);
+    border-top: var(--hardware-hairline) solid var(--ui-divider);
+  }
+
+  .landing-spec {
+    display: none;
+  }
+
+  body:has(.landing-page) .landing-spec {
+    display: flex;
+    margin-block-end: calc(var(--spacing) * 3);
+  }
 }

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
+import { WorkbenchSettings } from "@traction/ui";
 import { OwnerDashboard, type DashboardData } from "./owner-dashboard";
 
 export const metadata: Metadata = { title: "Traction — Dashboard" };
@@ -29,8 +30,11 @@ async function readDashboard(): Promise<DashboardData> {
 
 export default async function Dashboard() {
   return (
-    <main className="mt-4">
-      <h1 className="mt-0 mb-4 text-title leading-tight tracking-tight">Your dashboard</h1>
+    <main id="main-content" className="hardware-page hardware-dashboard public-page mt-4 tabular-nums">
+      <a className="workbench-skip" href="#dashboard-title">Skip to dashboard</a>
+      <WorkbenchSettings className="mb-5 flex flex-wrap items-center justify-between gap-x-4 border-b border-divider pb-3">
+        <h1 id="dashboard-title" tabIndex={-1} className="hardware-heading m-0">Your dashboard.</h1>
+      </WorkbenchSettings>
       <OwnerDashboard initial={await readDashboard()} />
     </main>
   );

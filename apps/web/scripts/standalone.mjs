@@ -74,7 +74,7 @@ export async function withStandalone(run, axumPort) {
       const port = await within(30_000, "Waiting for standalone Next.js to bind", () =>
         Promise.race([boundPort, stopped]),
       );
-      return await run(port);
+      return await run(port, server.pid);
     } finally {
       try {
         if (server.pid && server.exitCode === null && server.signalCode === null) {

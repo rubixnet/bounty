@@ -106,6 +106,26 @@ Each passing stage verified six stored Audit Bundles, six PUTs and six GETs. The
 
 The CI run used Axum as the entry point with loopback upstreams and no separate public edge. Direct measurements on the two priced tiers, including mixed disk I/O and the public edge, are still required for cost sign-off. [Capacity screening](step-6-cost.md#capacity-screening)
 
+### Linux mixed load on 2026-12-19
+
+[Run 50460288263](https://github.com/rubixnet/bounty/actions/runs/50460288263) exercised `ce3ed9b22e12252ac75e1a5adf4682221ee5f869` on Linux x86-64. All four reports passed. Each stage recorded 15,940 paced requests including backlog and 3,060 burst requests. The p95 column excludes the synchronized bursts. The achieved paced rate uses the full ingest interval.
+
+| Offered req/s | Achieved paced req/s | Ingest p95 (ms) | Axum peak RSS (MiB) | Errors |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 93.694 | 4.878 | 142.617 | 0 |
+| 200 | 185.179 | 5.385 | 141.289 | 0 |
+| 400 | 360.759 | 7.049 | 155.293 | 0 |
+| 765 | 660.641 | 19.110 | 143.844 | 0 |
+
+At 765 offered req/s, realtime p95 was 10.696 ms, backlog p95 was 122.296 ms and burst p95 was 914.508 ms. The [raw archive](https://github.com/rubixnet/bounty/actions/runs/50460288263/artifacts/17299471241) has SHA-256 `7a3471f928d298b04b3ecbee19e4baf5b1e6b8765533e750df7383db0979bb95`. The runner results apply to this revision only. The subsequent Workbench changes and the public deployment still need separate measurements.
+
+| Report | SHA-256 |
+| --- | --- |
+| `mixed-load-15300ms.json` | `288d10799ee7f3dfb855f088b04474985b962dba7ba72ae867e5f9d6f2aab5f8` |
+| `mixed-load-7650ms.json` | `99eafbc2af49bc98d03b257a42208ce8f0011eda8b61b05c7d8a5e80319b1e6e` |
+| `mixed-load-3825ms.json` | `38695eb4ff95a0e04c1d2cf23db2469d33198f128fda15426645d377aa5a1ff6` |
+| `mixed-load-2000ms.json` | `30d5a5bbdb816de9cb4177c3c3dc02800a8b8d121122e6e1dc8cedbc898b4b74` |
+
 ## Running on a deployed fixture
 
 Use a dedicated authorized fixture host with a fresh Postgres database, an isolated S3 bucket and the packaged standalone app. The driver has a fixture provisioning mode that creates a fresh database and writes a scope manifest with owner-only permissions on Unix. Provision one database per deployed stage and use its printed database name for the Axum config. Run within the two-hour lifetime of the fixture owner sessions. The file contains the seed for disposable test identities and belongs outside the repository and report artifacts.

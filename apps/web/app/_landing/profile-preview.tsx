@@ -1,102 +1,120 @@
 "use client";
 
-import { useState } from "react";
-import { profileCard, readmeBadge } from "@traction/ui/profile-svg";
+import { useRef, useState } from "react";
+import { activateOnSpace, RadioGroup, useWorkbench } from "@traction/ui";
+import { sampleCardThemes, sampleProof, type SampleCardStyle, type SampleCardTheme } from "@traction/ui/profile-svg";
 import { BuildStory } from "../build-story";
 import { Switch, Tabs } from "./controls";
-import { agentMinutes, humanMinutes, profile } from "./demo-data";
+import { profile } from "./demo-data";
 
-function Craft() {
-  const measures = [
-    { label: "Logged Human Active Time", minutes: humanMinutes, fill: "fill-ink" },
-    { label: "Credited Time", minutes: 21, fill: "fill-ink" },
-    { label: "AI Leverage (Agent Compute Time)", minutes: agentMinutes, fill: "fill-action" },
-  ];
+const labels = ["GitHub README SVG Card", "Build Story", "Craft Breakdown", "Compact Badge"];
+const styles = ["overview", "story", "craft", "compact"] as const;
+
+function dataUrl(style: SampleCardStyle, theme: SampleCardTheme) {
+  return `data:image/svg+xml,${encodeURIComponent(sampleProof(style, theme, profile))}`;
+}
+
+function Markdown({ text, ready }: { text: string; ready: boolean }) {
+  const code = useRef<HTMLElement>(null);
+  const [feedback, setFeedback] = useState("");
+
+  async function copy() {
+    const snippet = code.current;
+    if (!snippet) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (snippet.isConnected) setFeedback("Markdown copied");
+    } catch {
+      if (!snippet.isConnected) return;
+      snippet.focus();
+      const range = document.createRange();
+      range.selectNodeContents(snippet);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      setFeedback("Markdown selected for copying");
+    }
+  }
+
   return (
-    <>
-      <p className="font-mono text-xs tracking-wide text-muted uppercase">Owner preview · One hour</p>
-      {measures.map(({ label, minutes, fill }) => (
-        <div key={label} className="mb-4">
-          <div className="flex items-baseline justify-between gap-2">
-            {label}<strong className="font-mono text-lg tabular-nums">{minutes}m</strong>
-          </div>
-          <svg aria-hidden="true" viewBox="0 0 60 1" preserveAspectRatio="none" className="h-2 w-full">
-            <rect width="60" height="1" className="fill-divider" />
-            <rect width={minutes} height="1" className={fill} />
-          </svg>
+    <div className="min-w-0">
+      {ready && (
+        <div className="flex flex-wrap items-center gap-x-3">
+          <a href="#studio-markdown" className="inline-flex min-h-11 items-center"
+            onKeyDown={activateOnSpace} onClick={(event) => { event.preventDefault(); void copy(); }}>Copy Markdown</a>
+          <span role="status" aria-atomic="true" className="text-xs text-muted">{feedback}</span>
         </div>
-      ))}
-      <div className="flex flex-wrap justify-between gap-2 border-y border-divider py-3">
-        <span>Verification loops · <b>4 min</b></span><span>Rework signals · <b>3 min</b></span>
-      </div>
-      <p className="mt-3 mb-0 text-muted">
-        Debugging signals count minutes containing evidence. A minute can contain both signals.
-      </p>
-    </>
+      )}
+      <code ref={code} id="studio-markdown" tabIndex={ready ? -1 : undefined}
+        className="studio-markdown block font-mono text-xs leading-relaxed select-all wrap-anywhere">{text}</code>
+    </div>
   );
 }
 
-function Embeds() {
-  const markdown = `[![Traction · Logged Human Active Time](${profile.url}/badge.svg)](${profile.url})`;
+function Proof({ theme, style, ready }: { theme: SampleCardTheme; style: SampleCardStyle; ready: boolean }) {
+  const svg = dataUrl(style, theme);
+  if (style === "overview") return (
+    <div className="grid min-w-0 gap-2">
+      <div data-theme={theme} className="studio-art grid gap-2">
+        <img className="w-full" src={svg} alt={`Sample profile card · Orbit · ${profile.logged} Human Active Time`} />
+        <img className="studio-badge" src={dataUrl("compact", theme)} alt={`Sample README badge · ${profile.logged} logged`} />
+      </div>
+      <p className="m-0 text-muted">Canonical embed template. Find your own card and badge links in <a href="/visibility">profile visibility settings</a>.</p>
+      <Markdown ready={ready} text={`[![Traction · Logged Human Active Time](${profile.url}/badge.svg)](${profile.url})`} />
+    </div>
+  );
+
+  const filename = `traction-${theme}-${style}.svg`;
   return (
-    <>
-      <img
-        src={`data:image/svg+xml,${encodeURIComponent(profileCard(profile))}`}
-        alt={`Sample profile card · ${profile.projects[0].name} · ${profile.logged} Logged Human Active Time`}
-      />
-      <p className="my-3 text-muted">The profile card uses <code>card.svg</code>. GitHub READMEs use <code>badge.svg</code>.</p>
-      <img
-        src={`data:image/svg+xml,${encodeURIComponent(readmeBadge(profile))}`}
-        alt={`Sample README badge · ${profile.logged} logged`}
-      />
-      <p className="mt-4 mb-1 font-bold">Sample Markdown</p>
-      <code className="block bg-transparent p-0 font-mono text-xs leading-relaxed tabular-nums select-all wrap-anywhere sm:text-sm">
-        {markdown}
-      </code>
-    </>
+    <div className="grid min-w-0 gap-2">
+      <div data-theme={theme} className="studio-art">
+        <img className={style === "compact" ? "studio-badge" : "w-full"} src={svg} alt={{
+          story: "Sample retry trace from 14:08 to 14:10 UTC: failure, file change, retry",
+          craft: "Sample Craft Breakdown: 30m human, 21m credited, 42m agent, 4 min verification loops, 3 min rework signals",
+          compact: `Sample instrument badge · ${profile.logged} logged`,
+        }[style]} />
+      </div>
+      {style === "story" && <BuildStory minuteStartMs={Date.UTC(2026, 11, 16, 14, 9)} />}
+      {style === "craft" && (
+        <p className="m-0 text-muted">Owner preview · Verification loops and rework signals are owner-only.</p>
+      )}
+      <a href={svg} download={filename} className="inline-flex min-h-11 w-fit items-center">Download sample SVG</a>
+      <p className="m-0 text-muted">Commit this static sample alongside your README. Downloaded files can’t be revoked.</p>
+      <Markdown ready={ready} text={`![Traction sample](./${filename})`} />
+    </div>
   );
 }
 
 export function ProfilePreview() {
+  const { ready, theme } = useWorkbench();
   const [isPublic, setPublic] = useState(true);
+  const [style, setStyle] = useState(0);
+  const [cardTheme, setCardTheme] = useState<SampleCardTheme>();
+  const selectedTheme = cardTheme ?? theme;
+
   return (
-    <section aria-labelledby="profile" className="grid gap-6 border-t border-ink py-8 md:grid-cols-12 md:py-12">
-      <div className="min-w-0 text-sm leading-normal md:col-span-5 md:text-md">
-        <div className="mb-2 font-mono text-xs tracking-wide text-action uppercase">02 / Sample profile</div>
-        <h2 id="profile" className="font-sans text-xl font-bold tracking-tight md:text-heading">Build Story</h2>
-        <p>
-          See when you tried again after a change. Compare hands-on time with AI Leverage in
-          your Craft Breakdown. Agent Compute Time can overlap with human work.
-        </p>
-        <Switch label="Public profile" checked={isPublic} onChange={setPublic}>
-          {isPublic ? "Public" : "Private"}
-        </Switch>
-        <p className="mt-3 mb-0 text-sm text-muted">
-          This switch previews sharing behavior with sample data. It does not modify an account.
-        </p>
+    <section className="hardware-shell pt-8 md:pt-12" aria-labelledby="github-studio">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3">
+        <h2 id="github-studio" className="hardware-heading m-0">GitHub Card &amp; Profile Studio</h2>
+        <span className="hardware-label text-muted">Sample only</span>
       </div>
-      <div className="min-w-0 md:col-span-7">
-        <Tabs id="profile" label="Profile views" tabs={[
-          { label: "Build Story", content: (
-            <>
-              <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2 border-b border-divider pb-3">
-                <strong className="text-lg">{profile.projects[0].name}</strong>
-                <span>Logged Human Active Time · <b className="font-mono">{profile.logged}</b></span>
+      <div className="studio-layout workbench-material">
+        <div className="studio-tools min-w-0 p-3 sm:p-4">
+          <Switch label="Public profile" checked={isPublic} ready={ready} onChange={setPublic}>
+            {isPublic ? "Public" : "Private"}
+          </Switch>
+          {ready && <RadioGroup label="Card Theme" choices={sampleCardThemes} value={selectedTheme} onChange={setCardTheme} />}
+        </div>
+        <div className="studio-proof min-w-0 p-3 sm:p-4">
+          {ready && <h3 className="m-0 text-sm font-semibold">Card Style</h3>}
+          <Tabs id="profile" label="Profile views" labels={labels} ready={ready} selected={style} onSelect={setStyle}
+            render={index => isPublic ? <Proof key={selectedTheme} ready={ready} theme={selectedTheme} style={styles[index]} /> : (
+              <div role="status" aria-atomic="true">
+                <strong>Profile not found</strong>
+                <p className="mt-1 mb-0 text-muted">Public profile and embeds unavailable.</p>
               </div>
-              <BuildStory minuteStartMs={Date.UTC(2026, 11, 16, 14, 9)} />
-            </>
-          ) },
-          { label: "Craft Breakdown", content: <Craft /> },
-          { label: "GitHub README SVG Card", content: <Embeds /> },
-        ].map((tab) => isPublic === true ? tab : {
-          label: tab.label,
-          content: (
-            <div role="status">
-              <strong>Profile not found</strong>
-              <p className="mt-2 mb-0 text-muted">Public profile and embeds unavailable.</p>
-            </div>
-          ),
-        })} />
+            )} />
+        </div>
       </div>
     </section>
   );

@@ -1,0 +1,13 @@
+.pip{display:flex;align-items:center;gap:4px;width:12rem;color:var(--ui-muted);font-size:.75rem}
+.pip a{display:grid;place-items:center;min-width:44px;height:44px}
+.pip svg{width:36px;fill:none;stroke:var(--ui-verified);stroke-width:1.5}
+.pip path:last-child{stroke:var(--ui-signal)}
+@media(prefers-reduced-motion:no-preference){
+.pip a[href] g{transform-origin:center;animation:pip 160ms ease-out}
+.pip a .poke{animation-duration:240ms}
+[data-mood=ai_paired]{--tip:translateX(-2px);--back:translateX(2px)}
+[data-mood=spoof_alert]{--tip:rotate(-8deg)}
+[data-mood=idle_autonomous]{--tip:translateY(1px)}
+[data-mood=offline] g{animation:none!important}
+@keyframes pip{35%{transform:var(--tip,translateY(2px))}70%{transform:var(--back,none)}}
+}

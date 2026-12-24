@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Pip } from "@traction/ui";
 import { BuildStory } from "../../build-story";
 import { WorkProgress, type Progress } from "../../progress";
 
@@ -46,16 +47,67 @@ function duration(seconds: number) {
 
 function TimeBreakdown({ totals, craft = false }: { totals: Totals; craft?: boolean }) {
   return (
-    <dl className="m-0 grid grid-cols-1 gap-4 sm:grid-cols-3">
+    <dl className="m-0 grid gap-3 sm:grid-cols-3">
       {clocks.map(([label, key]) => (
-        <div key={key}>
-          <dt className="text-muted">
+        <div key={key} className={craft ? "" : "rounded-lg border border-divider bg-canvas p-4 sm:p-5"}>
+          <dt className="text-sm text-muted">
             {craft && key === "agent_compute_sec" ? "AI Leverage (Agent Compute Time)" : label}
           </dt>
-          <dd className="m-0 text-lg font-bold tabular-nums">{duration(totals[key])}</dd>
+          <dd className={craft ? "m-0 text-lg font-semibold" : "mt-2 text-3xl font-semibold tracking-tighter sm:text-4xl"}>
+            {duration(totals[key])}
+          </dd>
         </div>
       ))}
     </dl>
+  );
+}
+
+const firstRunSteps = [
+  ["Install", <>Use the <a href="/#install" className="font-medium underline">command for your OS</a>.</>],
+  ["Pair", <>Run <code className="workbench-chip select-all">traction login</code> and approve the code in your browser.</>],
+  ["Start coding", <>Open a project. Your hours appear as this device syncs, including work buffered while offline.</>],
+] as const;
+
+function FirstRun({ agentOnly }: { agentOnly: boolean }) {
+  return (
+    <section aria-labelledby="first-run" className="mb-5 rounded-xl border border-divider bg-panel p-5 sm:p-6">
+      <h2 id="first-run" className="mt-0 mb-2 min-h-11 pr-32 text-2xl font-semibold tracking-tight">Log your first hour.</h2>
+      <p className="mb-4 text-sm text-muted">{agentOnly ? "No hands-on hours synced yet." : "No synced work yet."}</p>
+      <ol className="m-0 grid list-decimal gap-3 pl-5 sm:grid-cols-3 sm:gap-6">
+        {firstRunSteps.map(([label, instructions]) => (
+          <li key={label} className="border-t border-divider pt-3 marker:text-muted">
+            <p className="mt-0 mb-1 font-semibold"><strong>{label}</strong>{label === "Pair" && " laptop"}</p>
+            <p className="m-0 text-sm text-muted">{instructions}</p>
+          </li>
+        ))}
+      </ol>
+      <p className="mt-4 mb-0 border-t border-divider pt-3 text-sm text-muted">
+        Still waiting? Run <code className="workbench-chip select-all">traction doctor</code> and check Pairing and last sync.
+      </p>
+    </section>
+  );
+}
+
+function WeeklyActivity({ projects }: { projects: Project[] }) {
+  const loops = projects.reduce((sum, { craft }) => sum + craft.verification_loop_minutes, 0);
+  const rework = projects.reduce((sum, { craft }) => sum + craft.rework_signal_minutes, 0);
+  const hasActivity = loops + rework > 0;
+  return (
+    <section aria-labelledby="weekly-activity" className="mt-6 rounded-xl border border-divider bg-panel p-5 sm:p-6">
+      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="weekly-activity" className="m-0 text-xl font-semibold tracking-tight">Weekly debugging activity</h2>
+        <span className="hardware-label text-muted">Latest 7-day window</span>
+      </div>
+      <div aria-hidden="true" className={`hardware-bar flex overflow-hidden rounded-sm border border-divider ${hasActivity ? "" : "hardware-hatch"}`}>
+        <span className="bg-verified" style={{ flexGrow: loops, flexBasis: 0 }} />
+        <span className="bg-cobalt" style={{ flexGrow: rework, flexBasis: 0 }} />
+      </div>
+      <ul className="mt-3 flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted">
+        <li className="flex items-center gap-2"><span className="size-2 bg-verified" />{loops} min with a verification loop</li>
+        <li className="flex items-center gap-2"><span className="size-2 bg-cobalt" />{rework} min with rework</li>
+      </ul>
+      <p className="mt-3 mb-0 text-xs text-muted">Counts minutes with evidence per project in the seven days ending at the latest synced minute.</p>
+    </section>
   );
 }
 
@@ -129,7 +181,7 @@ function SignOut() {
     <div>
       <button
         type="button"
-        className="rounded-lg border border-ink px-4 py-2 font-bold hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-action disabled:opacity-60"
+        className="rounded-full border border-divider px-4 py-2 text-sm font-medium hover:border-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-action disabled:opacity-60"
         disabled={state === "pending"}
         onClick={signOut}
       >
@@ -143,6 +195,7 @@ function SignOut() {
 export function OwnerDashboard({ initial }: { initial: DashboardData }) {
   const [dashboard, setDashboard] = useState(initial);
   const [status, setStatus] = useState("");
+  const loggedHours = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     let source: EventSource;
@@ -168,6 +221,9 @@ export function OwnerDashboard({ initial }: { initial: DashboardData }) {
         if (!response.ok) throw new Error("Dashboard unavailable");
         const latest: DashboardData = await response.json();
         if (!request.signal.aborted) {
+          if (latest.totals.human_active_sec > 0 && document.activeElement?.closest('[aria-labelledby="first-run"]')) {
+            loggedHours.current?.focus({ preventScroll: true });
+          }
           setDashboard(latest);
           setStatus(source.readyState === EventSource.OPEN ? "Live" : "Reconnecting…");
         }
@@ -202,46 +258,46 @@ export function OwnerDashboard({ initial }: { initial: DashboardData }) {
   }, []);
 
   const { display_name, totals, projects } = dashboard;
-  const hasHours = clocks.some(([, key]) => totals[key] > 0);
+  const needsSetup = totals.human_active_sec === 0;
 
   return (
     <>
       <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div>
-          <p className="m-0 font-bold">{display_name}</p>
+          <p className="m-0 font-semibold wrap-anywhere">{display_name}</p>
           <nav aria-label="Account settings" className="mt-2 flex flex-wrap gap-4">
-            <a className="font-bold text-action" href="/connections">Project connections</a>
-            <a className="font-bold text-action" href="/visibility">Profile visibility</a>
+            <a className="text-sm text-muted hover:text-ink" href="/connections">Project connections</a>
+            <a className="text-sm text-muted hover:text-ink" href="/visibility">Profile visibility</a>
           </nav>
         </div>
         <SignOut />
       </div>
-      <section aria-labelledby="logged-hours" className="rounded-xl border-2 border-ink bg-panel p-6 shadow-offset sm:p-8">
-        <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
-          <h2 id="logged-hours" className="m-0 text-lg font-bold">Logged Hours</h2>
-          {status && <p role="status" className="m-0 text-muted">{status}</p>}
+      <div className="relative">
+        <div className="pointer-events-none absolute top-3 right-5 [&>.pip]:w-auto">
+          <Pip caption={needsSetup ? "Setup guide" : "Synced work"} />
         </div>
-        <TimeBreakdown totals={totals} />
-        {!hasHours && (
-          <div className="mt-4 text-muted">
-            <p className="mt-0 mb-2 font-bold">No synced work yet.</p>
-            <p className="m-0">
-              To pair a device, run <code>traction login</code> on it and approve its Pairing code.
-              Work recorded offline appears after the device reconnects and syncs.
-            </p>
+        {needsSetup && <FirstRun agentOnly={totals.agent_compute_sec > 0} />}
+        <section aria-labelledby="logged-hours" className="rounded-xl border border-divider bg-panel p-5 sm:p-6">
+          <div className={`mb-4 flex flex-wrap items-baseline gap-x-4 gap-y-2 ${needsSetup ? "" : "min-h-11 pr-32"}`}>
+            <h2 ref={loggedHours} id="logged-hours" tabIndex={-1} className="m-0 text-xl font-semibold tracking-tight">Logged Hours</h2>
+            {status && <p role="status" className={`m-0 text-sm ${status === "Live" ? "text-verified" : "text-muted"}`}>{status}</p>}
           </div>
-        )}
-      </section>
-      <WorkProgress progress={dashboard.progress} />
+          <TimeBreakdown totals={totals} />
+        </section>
+      </div>
+      <WeeklyActivity projects={projects} />
+      <div className="[&_section]:border-divider [&_section]:p-5">
+        <WorkProgress progress={dashboard.progress} />
+      </div>
       <section aria-labelledby="projects" className="mt-8">
-        <h2 id="projects" className="mt-0 mb-4 text-lg font-bold">Projects</h2>
+        <h2 id="projects" className="mt-0 mb-4 text-xl font-semibold tracking-tight">Projects</h2>
         {projects.length === 0 ? (
           <p className="m-0 text-muted">Projects appear here as your devices sync.</p>
         ) : (
           <ul className="m-0 list-none space-y-3 p-0">
             {projects.map((project) => (
-              <li key={project.project_id} className="rounded-lg border border-ink bg-panel p-4">
-                <h3 className="mt-0 mb-3 break-words font-bold">{project.project_name}</h3>
+              <li key={project.project_id} className="rounded-xl border border-divider bg-panel p-5 sm:p-6">
+                <h3 className="mt-0 mb-3 text-lg font-semibold wrap-anywhere">{project.project_name}</h3>
                 <ProjectCraft project={project} />
               </li>
             ))}

@@ -1,6 +1,6 @@
 # Step 6 bounty evidence ledger
 
-The release candidate is **`9d6a508d8fd3314fe2b4798b93b5a8488d81e13c`**. The passing mixed-load revision is **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The Ticket 30 UI landed at **`6a86499878c3af56524078af78d24346c3979594`**. Hosted release evidence, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
+The release candidate is **`9d6a508d8fd3314fe2b4798b93b5a8488d81e13c`**. The original cost model uses the earlier passing mixed-load baseline at **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The Ticket 30 UI landed at **`6a86499878c3af56524078af78d24346c3979594`**. Hosted release evidence, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
 
 ## Release candidate
 
@@ -123,9 +123,11 @@ The regression run at `b36683a` passed Postgres 17 with packaged Chromium, load 
 
 ## Mixed load and all-in cost
 
-The first Ticket 27 run at `2746fc0` failed at S3 readiness. The 16-connection AMD EPYC 7763 run passed 100, 200 and 400 offered req/s and failed at 765 with 866.717 ms ingest p95. The 32-connection AMD EPYC 9V45 run at the same build revision passed the full 100/200/400/765 ladder with zero errors. Peak pool acquisition p95 moved from 325.416 to 1.182 ms. The two runner CPU models prevent isolating the effect of pool size. [First run](https://github.com/rubixnet/bounty/actions/runs/49779082820) · [16-connection run][mixed] · [32-connection run][mixed-32] · [Raw hashes and rate comparison](mixed-load.md#ticket-27-run-history)
+On 2026-12-19, `ce3ed9b22e12252ac75e1a5adf4682221ee5f869` passed [all 15 CI jobs](https://github.com/rubixnet/bounty/actions/runs/50457729019) and [all four Linux mixed-load stages](mixed-load.md#linux-mixed-load-on-2026-12-19) with zero ingest errors. At 200 and 765 offered req/s, paced ingest p95 was 5.385 and 19.110 ms, and Axum peak RSS was 141.289 and 143.844 MiB, respectively. These measurements predate the Workbench changes. The cost table below retains its original baseline. Production capacity, billing, release verification and the independent walkthrough remain open.
 
-| Evidence from the passing run | Normal (200 offered ingest req/s) | Peak (765 offered ingest req/s) |
+The first Ticket 27 run at `2746fc0` failed at S3 readiness. The 16-connection AMD EPYC 7763 run at `b36683a` passed 100, 200 and 400 offered req/s and failed at 765 with 866.717 ms ingest p95. The 32-connection AMD EPYC 9V45 run at the same build revision passed the full 100/200/400/765 ladder with zero errors. Peak pool acquisition p95 moved from 325.416 to 1.182 ms. The two runner CPU models prevent isolating the effect of pool size. [First run](https://github.com/rubixnet/bounty/actions/runs/49779082820) · [16-connection run][mixed] · [32-connection run][mixed-32] · [Raw hashes and rate comparison](mixed-load.md#ticket-27-run-history)
+
+| Evidence from the `b36683a` baseline | Normal (200 offered ingest req/s) | Peak (765 offered ingest req/s) |
 |---|---:|---:|
 | Paced / all ingest req/s over full interval, ingest p95 | 184.840 / 220.323, 6.369 ms | 647.815 / 772.176, 21.647 ms |
 | Axum / Next.js peak RSS (MiB), mean CPU cores | 135.16 / 150.05, 0.17072 / 0.03632 | 149.97 / 163.83, 0.61296 / 0.14771 |
