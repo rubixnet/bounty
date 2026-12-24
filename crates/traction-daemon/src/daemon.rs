@@ -58,8 +58,8 @@ pub struct DaemonHandle {
     server: Option<JoinHandle<()>>,
     /// The Claude transcript tailer (absent without a Claude config dir).
     tailer: Option<TailerThread>,
-    /// The Codex rollout tailer (absent without a Codex home).
-    codex: Option<TailThread>,
+    /// One passive tailer per accepted Codex source.
+    codex: Vec<TailThread>,
     /// The OpenCode DB poller (absent without a database path).
     opencode: Option<PollerThread>,
     watcher: Option<WatcherThread>,
@@ -125,8 +125,61 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
     let registry = storage::load_registry(&conn).map_err(StartError::Database)?;
     let tailer_state =
         storage::load_tailer_state(&conn, HarnessId::ClaudeCode).map_err(StartError::Database)?;
-    let codex_state =
-        storage::load_tailer_state(&conn, HarnessId::CodexCli).map_err(StartError::Database)?;
+    let codex_sources = codex::discover(&config);
+    let bound_primary = storage::codex_primary_source(&conn).map_err(StartError::Database)?;
+    let new_binding = if bound_primary.is_none() {
+        let previous = storage::load_tailer_source(&conn, codex::LEGACY_SOURCE)
+            .map_err(StartError::Database)?;
+        // Older builds have absolute rollout paths but no root key. Bind
+        // their latest known root, even if CODEX_HOME has since changed.
+        let legacy_root = previous
+            .offsets
+            .iter()
+            .max_by_key(|row| row.updated_ms)
+            .and_then(|row| Path::new(&row.path).ancestors().nth(4))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == codex::SESSIONS_DIR)
+            });
+        let candidate = codex_sources.iter().find_map(|source| match source {
+            codex::Discovered::Root(root) if root.primary => Some(root.source_key(&device_secret)),
+            _ => None,
+        });
+        match (legacy_root, candidate) {
+            (Some(root), _) => Some(codex::Root::key_for(root, &device_secret)),
+            (None, Some(key))
+                if storage::load_tailer_source(&conn, &key)
+                    .map_err(StartError::Database)?
+                    .started_ms
+                    .is_none() =>
+            {
+                Some(key)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let legacy_key = bound_primary.as_ref().or(new_binding.as_ref());
+    let codex_sources = codex_sources
+        .into_iter()
+        .map(|source| {
+            let state = match &source {
+                codex::Discovered::Root(root) => {
+                    let key = root.source_key(&device_secret);
+                    let key = if Some(&key) == legacy_key {
+                        codex::LEGACY_SOURCE.to_owned()
+                    } else {
+                        key
+                    };
+                    Some(storage::load_tailer_source(&conn, &key).map(|state| (key, state))?)
+                }
+                _ => None,
+            };
+            Ok((source, state))
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(StartError::Database)?;
     let poll_cursors = storage::load_poll_cursors(&conn).map_err(StartError::Database)?;
 
     // Loopback IPv4 only: never `0.0.0.0` or `::`. No fallback port.
@@ -160,6 +213,18 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
 
     let (writer_sender, writer_thread) =
         writer::spawn(conn, config.writer, sealer).map_err(StartError::Runtime)?;
+
+    if let Some(key) = new_binding
+        && !writer_sender
+            .send_committed(storage::WriteOp::CodexPrimarySource(key))
+            .unwrap_or(false)
+    {
+        writer_thread.request_stop();
+        stop_startup_writer(writer_sender, writer_thread, None);
+        return Err(StartError::Runtime(io::Error::other(
+            "cannot persist Codex source binding",
+        )));
+    }
 
     let exclusions = Exclusions::load(
         config.home_dir.as_deref(),
@@ -269,23 +334,29 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         },
     };
 
-    let codex_thread = match &config.codex_home {
-        None => None,
-        Some(dir) => match codex::start(dir, codex_state, router_sender.clone(), symbols.clone()) {
-            Ok(thread) => Some(thread),
-            Err(error) => {
-                writer_thread.request_stop();
-                drop(router_sender);
-                if let Some(tailer) = tailer_thread {
-                    let _ = tailer.stop();
+    let mut codex_threads = Vec::new();
+    let mut codex_health = Vec::new();
+    for (source, state) in codex_sources {
+        use crate::doctor::CodexSourceCheck;
+        let check = match (source, state) {
+            (codex::Discovered::Root(root), Some((key, state))) => {
+                match root.start(key, state, router_sender.clone(), symbols.clone()) {
+                    Ok(thread) => {
+                        let check = CodexSourceCheck::Live {
+                            watch: thread.health.clone(),
+                            last_processed: thread.last_processed.clone(),
+                        };
+                        codex_threads.push(thread);
+                        check
+                    }
+                    Err(_) => CodexSourceCheck::Unavailable,
                 }
-                let _ = watcher_thread.stop();
-                let _ = router_thread.join();
-                stop_startup_writer(writer_sender, writer_thread, commit_observer);
-                return Err(StartError::Runtime(error));
             }
-        },
-    };
+            (codex::Discovered::Duplicate, _) => CodexSourceCheck::Duplicate,
+            _ => CodexSourceCheck::Unsafe,
+        };
+        codex_health.push(check);
+    }
 
     // The poller is a fallback source: one that cannot start never stops the
     // daemon or the other sources.
@@ -346,7 +417,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
             if let Some(tailer) = tailer_thread {
                 let _ = tailer.stop();
             }
-            if let Some(codex) = codex_thread {
+            for codex in codex_threads {
                 let _ = codex.stop();
             }
             if let Some(opencode) = opencode_thread {
@@ -435,7 +506,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
 
     diagnostics.send_replace(Some(crate::doctor::RuntimeChecks {
         claude_tail: tailer_thread.as_ref().map(|thread| thread.health.clone()),
-        codex_tail: codex_thread.as_ref().map(|thread| thread.health.clone()),
+        codex_sources: codex_health,
         opencode_poll: opencode_thread.as_ref().map(|thread| thread.health.clone()),
         presence: presence.as_ref().map(|sensor| sensor.tier.clone()),
         sync: sync_thread.as_ref().map(|thread| thread.health.clone()),
@@ -449,7 +520,7 @@ pub fn start(config: DaemonConfig) -> Result<DaemonHandle, StartError> {
         shutdown: Some(shutdown_tx),
         server: Some(server),
         tailer: tailer_thread,
-        codex: codex_thread,
+        codex: codex_threads,
         opencode: opencode_thread,
         watcher: Some(watcher_thread),
         presence,
@@ -613,7 +684,10 @@ impl DaemonHandle {
         let server = self.server.take().map(JoinHandle::join);
         // Every batch the tailer handed over is already queued to the Router.
         let tailer = self.tailer.take().map(TailerThread::stop);
-        let codex = self.codex.take().map(TailThread::stop);
+        let mut codex_panicked = false;
+        for thread in self.codex.drain(..) {
+            codex_panicked |= thread.stop().is_err();
+        }
         let opencode = self.opencode.take().map(PollerThread::stop);
         // Held mutations are decided and handed to the Router while it (and
         // the writer) still run.
@@ -645,10 +719,7 @@ impl DaemonHandle {
         if matches!(server, Some(Err(_))) {
             return Err(ShutdownError::ServerPanicked);
         }
-        if matches!(tailer, Some(Err(_)))
-            || matches!(codex, Some(Err(_)))
-            || matches!(opencode, Some(Err(_)))
-        {
+        if matches!(tailer, Some(Err(_))) || codex_panicked || matches!(opencode, Some(Err(_))) {
             return Err(ShutdownError::TailerPanicked);
         }
         if matches!(watcher, Some(Err(_))) {

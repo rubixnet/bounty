@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "traction-core"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "ed25519-dalek",
  "hmac",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "traction-daemon"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "block2",
  "chacha20poly1305",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "traction-server"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "axum",
  "base64 0.23.1",

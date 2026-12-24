@@ -1,6 +1,80 @@
 # Step 6 bounty evidence ledger
 
-The release candidate is **`9d6a508d8fd3314fe2b4798b93b5a8488d81e13c`**. The original cost model uses the earlier passing mixed-load baseline at **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The Ticket 30 UI landed at **`6a86499878c3af56524078af78d24346c3979594`**. Hosted release evidence, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
+The historical release candidate was **`9d6a508d8fd3314fe2b4798b93b5a8488d81e13c`**. The original cost model uses the earlier passing mixed-load baseline at **`b36683a1ff16b1276c83c5e80430bde6e89b3212`**. The Ticket 30 UI landed at **`6a86499878c3af56524078af78d24346c3979594`**. Hosted release evidence, priced-host proof, bounded production billing, a fresh timed walkthrough and human approval remain open. [Ticket 29](../.scratch/step-6/issues/29-criteria-ledger.md) · [Release candidate](#release-candidate) · [Ticket 30 evidence](#ticket-30-reviewer-evidence) · [Mixed load and cost](#mixed-load-and-all-in-cost)
+
+## December 24 working tree
+
+The checked-out and remote `step-6` baseline was
+`3368f022091adb3b494de2b06bc8e43237cd3718`. Its freeze changed 32 paths
+when both sides of renames are counted. [Exact CI run 51556000480](https://github.com/rubixnet/bounty/actions/runs/51556000480)
+finished with 12 passes, 2 cancellations and 1 skipped aggregate job. The
+macOS Idle Budget and OpenCode plug-in jobs both reported unavailable
+macOS arm64 runners. The three Rust jobs, the packaged Chromium and
+PostgreSQL 17 job with pinned Versity S3, and the packaged mixed-load
+smoke all passed. The frozen run predates the working-tree engineering
+changes. The previously published release remains `v0.1.0`.
+
+The December 19 Linux load archive belongs to
+`ce3ed9b22e12252ac75e1a5adf4682221ee5f869`. All four downloaded report
+hashes matched the ledger. The strict calculation using that run's normal
+and peak reports returned exit 1. Both price screens passed. Both capacity
+screens still require the priced-host public edge measurements and matching
+deployment receipts. [December 19 reports and hashes](mixed-load.md#linux-mixed-load-on-2026-12-19)
+
+Release preparation in the working tree uses `v0.2.0-beta.1`. The
+repository reported no Actions secret or variable names, no configured
+environments, and no protected main branch or active tag rulesets. The
+owner must provision and approve the protected release path and exercise
+signed rehearsal before tagging. [Signing and evidence procedure](releases.md#configure-release-signing)
+
+### Local verification
+
+macOS arm64 verification used isolated profiles and PostgreSQL 17.12.
+The daemon's multi-home fixtures exercised first enrollment, resumed byte
+offsets, overlapping source activity and reused native IDs, older replay
+suppression, links outside valid dated folders, and recovery after a source
+went offline. The migration test retained V20 primary offsets and events
+when the designated primary changed. Doctor showed the discovered sources,
+actual watches and pending evidence with no root paths. The Windows
+junction fixture and real login on each OS await matching native evidence.
+
+- Rust workspace checks reported 1,314 passing cases and 7 ignored entries.
+  Five of the reported passes represented explicit runtime skips for the Mac
+  injection path and the Linux S3 fixture. The Tray Helper passed 37 tests
+  with the built daemon. Workspace, Tray and local-OIDC Clippy passed with
+  warnings denied. The ignored workspace capture, browser, mixed-load,
+  reviewer launcher and OpenCode stand-in cases retain their platform or
+  execution prerequisites.
+- Seven packaged landing and reviewer browser cases ran. Five local-OIDC
+  cases passed, including a read-only totals comparison across device
+  Work Buckets, the authenticated timeline and the dashboard. PostgreSQL
+  submission exercised 48 cases. One submission case and two S3-only
+  cases skipped without the pinned Linux Versity fixture.
+- Four beta installer URLs and the corresponding-source URL rendered with
+  the expected tag and working-tree base revision. Standalone packaging
+  had 1 passing check. The complete standalone Workbench script passed.
+  Design had 14 passing tests and zero seam violations. OpenCode had 18
+  passing tests and passed typecheck. The comparison retains the 18
+  Unavailable cells and the prior evidence qualifications.
+- Apple Silicon debug packages reported `v0.2.0-beta.1`. Both native
+  installer rehearsals passed clean install, failed and interrupted
+  upgrade recovery, retry, uninstall and reinstall. Time to authenticated
+  health from the loopback mirror was 2.003 s for the macOS shell and
+  3.575 s for Homebrew. Both had two fixture Codex homes using the same
+  native session ID. These measurements used an existing graphical login.
+  Native platform signing was `not_performed`.
+- In a local 30-second warmup and 60-second Idle Budget sample with four
+  explicitly configured Codex roots, the debug daemon peaked at
+  6,652,480 bytes physical footprint with 0.091% CPU. The Tray Helper
+  separately peaked at 11,125,504 bytes with 0.022% CPU.
+- The Python release suite exercised 21 tests with one Windows SignTool
+  skip. The disposable OpenPGP signature passed fingerprint and detached
+  manifest verification. A modified manifest and a wrong fingerprint
+  failed. A separate fixture Ed25519 build statement verified, and
+  changed revision and version fields failed verification. All 13 cost
+  tests passed.
+- The disposable reviewer launcher emitted both randomized review URLs
+  and shut down cleanly. R2 did not run. R1 retains its assisted status.
 
 ## Release candidate
 

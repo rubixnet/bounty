@@ -183,9 +183,18 @@ Official builds also require `TRACTION_CI_SIGNING_SEED`. The resulting `daemon_b
 
 ## Configure release signing
 
-Set both platforms' full secret sets under **Settings → Secrets and variables → Actions → Repository secrets**. The workflow passes each set only to its native runner. Missing credentials or a signing, notarization or verification failure blocks publication. To exercise the release workflow without credentials, select `allow_unsigned` in a manual `workflow_dispatch`. That run can produce checksum-only artifacts and cannot publish. [GitHub repository secret permissions and setup](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+The workflow recognizes stable `vX.Y.Z` and beta `vX.Y.Z-beta.N` tags, with a positive beta number and canonical decimal components. The tag must match the Cargo workspace version and name a commit on `origin/main`. The beta uses `--prerelease --latest=false`. Every signed distribution requires CI-signed build statements and an OpenPGP detached signature over `SHA256SUMS`. The beta records `not_performed` for macOS and Windows native signing and `not_applicable` for Linux. Expect OS approval prompts or policy blocks on some Macs and Windows devices. Stable additionally requires both macOS architectures to pass Developer ID signing and notarization and Windows to pass Authenticode verification.
 
-Use a dedicated OpenPGP release signing key usable by unattended CI. Store its single-line base64 secret-key export in `TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64` and its uppercase 40-character primary fingerprint in the Actions repository variable `TRACTION_RELEASE_GPG_FINGERPRINT`. Publish the trusted fingerprint independently of the release assets, such as in the reviewed release documentation on `main`. The assembly job signs the final checksum manifest. The publication job checks the public key against the configured fingerprint, verifies the signature and rechecks every checksum before uploading the assets.
+Protect `main` and enable an active tag ruleset for `v*` in the official repository. Restrict tag creation, updates and deletion to authorized release maintainers. Configure these Actions environments with required reviewers, restricted deployment refs and administrative bypass disabled. Allow the protected `main` branch in the two signing environments for signed rehearsals. Allow only the protected release tag pattern in the publication environment.
+
+| Environment | Settings |
+| --- | --- |
+| `release-build` | `TRACTION_CI_SIGNING_SEED` as an environment secret. Add the native platform secrets below when enabling stable releases. |
+| `release-manifest` | `TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64` as an environment secret. |
+| `release-publish` | Release approval. |
+| `release-rehearsal` | Unsigned branch rehearsal with empty credentials. |
+
+Keep private signing materials out of repository- and organization-wide Actions secrets. Configure the **public** `TRACTION_CI_SIGNING_PUBLIC_KEY` (lowercase Ed25519 verifying key hex) and `TRACTION_RELEASE_GPG_FINGERPRINT` (uppercase 40-character OpenPGP primary fingerprint) as repository variables. An authorized custodian provisions the unattended key and distributes its fingerprint independently, for example in reviewed release documentation on `main`. The assembly and publication jobs verify signatures against the pinned public identities. The publication job also fetches the tag again, checks the commit and validates all 17 manifest hashes. [GitHub deployment environment controls](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
 
 ### macOS
 
@@ -222,8 +231,8 @@ The Windows job installs the pinned Microsoft Artifact Signing client from NuGet
 
 ### Activate and verify
 
-1. Run **Release → Run workflow** from the trusted revision you intend to release. This uploads an Actions artifact for inspection. Use the Actions summary or verified `release.json` to confirm the expected state and all four executable checks per enabled target. For macOS, confirm `notarization.status` is `Accepted` on both architectures. Keep the run link and its `release.json` as revision-specific evidence.
-2. Verify `SHA256SUMS.asc` and check the hashes before unpacking both the client and server archives. Repeat native verification on the unpacked files. On macOS, the following check requires online access to Apple's notarization service. Set the team ID to the 10-character ID of the expected publisher.
+1. Run **Release → Run workflow** from protected `main` at the exact candidate revision with `allow_unsigned` cleared. This uploads an Actions artifact for inspection. Use the Actions summary or verified `release.json` to confirm the expected state and all four executable checks per enabled target. For a stable candidate, confirm `notarization.status` is `Accepted` on both architectures. For a beta, confirm the recorded native signing status and verify the CI-signed provenance and OpenPGP manifest. Keep the run link and its `release.json` as revision-specific evidence.
+2. Verify `SHA256SUMS.asc` and check the hashes before unpacking both the client and server archives. For stable releases, repeat native verification on the unpacked files. On macOS, the following check requires online access to Apple's notarization service. Set the team ID to the 10-character ID of the expected publisher.
 
    ```sh
    team=YOURTEAMID
@@ -256,7 +265,7 @@ From the reviewed checkout after its branch has been pushed, dispatch Release fr
 repo=rubixnet/bounty
 branch=$(git branch --show-current)
 revision=$(git rev-parse HEAD)
-gh workflow run release.yml -R "$repo" --ref "$branch"
+gh workflow run release.yml -R "$repo" --ref "$branch" -f allow_unsigned=true
 gh run list -R "$repo" --workflow release.yml --event workflow_dispatch --commit "$revision" \
   --limit 5 --json databaseId,headSha,conclusion,url
 ```
@@ -272,7 +281,50 @@ gh run download "$run" -R "$repo" --pattern "*-$revision" --dir "$evidence_dir"
 python3 scripts/release_evidence.py verify all "$revision" "$evidence_dir" "$evidence_dir/verified.json"
 ```
 
-Dispatch measures downloads through local mirrors and verifies the source and installer links against assembled release assets. GitHub download latency, interactive Gatekeeper approval and production provider credentials are outside that run. The Windows installer reports whether its standard-user session had a desktop shell. A 15-second overrun remains visible in the timing report. A missing proof, hash mismatch or failing required check fails the gate.
+Use a signed rehearsal on protected `main` before tagging. A checksum-only rehearsal establishes installer and archive coverage. Publication requires the signed run and separate approval. Dispatch measures downloads through local mirrors and verifies the source and installer links against assembled release assets. GitHub download latency, interactive Gatekeeper approval and production provider credentials are outside that run. The Windows installer reports whether its standard-user session had a desktop shell. A 15-second overrun remains visible in the timing report. A missing proof, hash mismatch or failing required check fails the gate.
+
+### Owner sequence for the December 24 candidate
+
+After approval, review the exact working-tree changes with
+`git diff --check` and `git diff --binary`. Include only the reviewed
+paths in the candidate commit. An approved push to `step-6` starts CI.
+
+```sh
+repo=rubixnet/bounty
+revision=$(git rev-parse HEAD)
+git push origin HEAD:step-6
+gh run list -R "$repo" --workflow ci.yml --branch step-6 --commit "$revision"
+gh workflow run load.yml -R "$repo" --ref step-6 -f db_max_connections=32
+gh run list -R "$repo" --workflow load.yml --branch step-6 --commit "$revision"
+```
+
+For each run, check its full SHA before watching it. For the CI run,
+require 15 successes including the aggregate. For Load, require all four
+100, 200, 400 and 765 offered req/s reports and retain their hashes.
+Capture the unsigned branch installer rehearsal and verify all receipts
+with the command above. This establishes the same-revision prepublication
+coverage for four target builds, six installer runs, three OS Idle Budget
+reports, source and license, and rendered links.
+
+```sh
+test "$(gh run view "$ci_run" -R "$repo" --json headSha --jq .headSha)" = "$revision"
+gh run watch "$ci_run" -R "$repo" --exit-status
+gh run view "$ci_run" -R "$repo" --json jobs \
+  --jq '(.jobs | length) == 15 and all(.jobs[]; .conclusion == "success")' | grep -x true
+test "$(gh run view "$load_run" -R "$repo" --json headSha --jq .headSha)" = "$revision"
+gh run watch "$load_run" -R "$repo" --exit-status
+```
+
+After a later approved merge, recheck the actual `main` commit and repeat
+evidence for any changed SHA. With the release protections and keys in
+place, rehearse the signed path before creating a tag. Verify its
+manifest with the independently published fingerprint and inspect all
+matching receipts. The later authorized tag run performs its own
+verification and publishes the beta as a prerelease. From the exact
+published checkout, set the independently verified
+`TRACTION_RELEASE_GPG_FINGERPRINT` and run `npm run build:release -w apps/web`
+before deploying the web app. Human sign-off and the [priced host gate](deploy.md#10-verify-capacity-and-the-hosting-ceiling)
+remain separate from these automation checks.
 
 To reproduce the release check from source on a native target, use Python 3.12 or later and the pinned Rust toolchain. Install the applicable native build dependencies first. Give the build a new output directory outside the checkout.
 
@@ -282,10 +334,68 @@ python3 scripts/release.py build aarch64-apple-darwin /tmp/traction-target-relea
 
 Local evidence marks a dirty checkout explicitly. CI requires a clean checkout to report the exact corresponding revision.
 
+## Configure additional Codex homes
+
+The daemon keeps its primary Codex home from `CODEX_HOME`, the optional profile configuration, or the default `~/.codex`, in that order. To keep extra homes at login and across upgrades on macOS, Windows and Linux, create `codex-homes.json` in the Traction data directory. The normal profile uses `~/.traction`. Supply absolute paths and limit file access to your user. An omitted `primary` leaves the usual primary selection in effect. This example enrolls two extra homes.
+
+```json
+{
+  "extra": ["/absolute/path/Codex research", "/absolute/path/Codex sandbox"]
+}
+```
+
+On Windows, use JSON escapes such as `"D:\\Work\\Codex sandbox"`. The environment variable `TRACTION_CODEX_EXTRA_HOMES` overrides the extra list for a process when present. Use the operating system path-list separator, a colon on Unix or a semicolon on Windows. An empty value clears the extra list for that invocation. Use the JSON file when the login manager does not inherit your shell environment. Restart Traction with its usual user service after editing the file. The user-owned configuration is retained across upgrades and uninstall.
+
+Traction enrolls an explicit source at the end of existing logs. It resumes enrolled sources independently after a restart. Keep the original primary and its Traction data directory to retain its historical cursor and identity. Profile configuration applies to Traction only. A fresh profile starts unpaired with Visual Proof Mode off. Device Pause applies to every source.
+
 ## Diagnose an installation
 
 Run `traction doctor` for a shareable report or `traction doctor --json` for the same checks in a versioned JSON report. Both formats include a status, a reason code and guidance for each check. Exit status 0 means the checks are healthy or informational, 1 means a check needs attention, and 2 means the command arguments are invalid.
 
 Doctor checks the authenticated Local Ingestion Bus, per-user login entries, the configured Tray Helper, Claude Code hooks, the OpenCode plugin, and the Codex and fallback workers. It also reports the Telemetry Tier, Visual Proof Mode and capture capability, local Pairing credentials, and the daemon's most recent local sync state. An unpaired device, absent optional Harnesses, Visual Proof Mode being off, supported reductions in telemetry, and a locally buffered upload are informational.
 
-The command works offline and leaves the profile untouched. It queries only the local daemon, and its report contains no paths, account names, tokens or activity. If the daemon cannot answer, doctor still checks the local installation files and reports live worker state as unchecked. Use `traction doctor --help` for overrides when diagnosing a non-default profile or listener.
+The command works offline and leaves the profile untouched. It queries only the local daemon, and its report omits paths, account names, tokens and work content. The numbered Codex rows distinguish discovered, duplicate and unsafe entries. Each row reports watch state and whether the current process has mapped any activity. `last_processed_ms` is a local processing timestamp, rather than an assertion of time worked or of durable settlement. A watching worker without processed records reports `no_evidence_yet`. An unavailable worker without evidence reports `pending`. If the daemon cannot answer, doctor still checks the local installation files and reports live worker state as unchecked. Use `traction doctor --help` for overrides when diagnosing a non-default profile or listener.
+
+
+### Investigate unexpectedly low hours
+
+First check the installed version, listener, login registration, Device Pause
+and the live per-source Doctor rows. Compare the active intervals against
+daemon runs and pause spans. Check that the right Codex home is present,
+that the Project was resolved and included, and that a Git worktree alias did
+not move activity to another display name. Record the Telemetry Tier.
+Unsupported foreground or input data can limit Human Active Time and
+Struggle Credit. A recent turn or prompt count shows adapter activity.
+Use finalized Work Buckets to measure time.
+
+Use an isolated test profile for automated checks. For an authorized live
+measurement, record a short five-minute session and a longer multi-Project
+session with start and end in UTC and the local time zone. Include any
+midnight crossing and Project switches. After about 20 minutes verify the
+actual cursor, then inspect the same minute-aligned half-open interval
+`[from_ms, to_ms)` in the local store and the viewer. Open only the Traction
+database in read-only mode. This query accepts bounds supplied as SQLite
+parameters and verifies the finalized extent per Ruleset.
+
+```sql
+SELECT ruleset_id, finalized_through_ms FROM rollup_cursor;
+SELECT b.project_id, count(*) AS buckets,
+       sum(b.human_active_sec) AS human_active_sec,
+       sum(b.agent_compute_sec) AS agent_compute_sec,
+       sum(b.idle_autonomous_sec) AS unverified_autonomous_sec,
+       sum(b.struggle_credit_sec) AS struggle_credit_sec
+FROM work_bucket b JOIN rollup_cursor r USING (ruleset_id)
+WHERE b.minute_start_ms >= :from_ms AND b.minute_start_ms < :to_ms
+  AND b.minute_start_ms < r.finalized_through_ms
+GROUP BY b.project_id;
+```
+
+The table key identifies one sealed row per Project, minute and Ruleset.
+Check for duplicate ruleset coverage of any Project-minute before summing
+across a migration. Resolve Project aliases for display. Use the dashboard's
+per-Project seconds after sync, accounting for its cumulative period and
+any multi-device overlap adjustment. For a bounded comparison use a clean
+single-device fixture with all its activity inside the interval. Keep the
+four measures separate. Unverified Autonomous Time is included in Agent
+Compute Time. Inspect any mismatch in the cursor, device sync and account
+scope before interpreting it as an accuracy issue.

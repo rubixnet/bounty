@@ -242,7 +242,8 @@ fn report(mut cmd: Command, code: i32, extra_redactions: &[&str]) -> Value {
     assert_eq!(document["schema_version"], 1);
     let rows = document["checks"].as_array().unwrap();
     let lines = String::from_utf8_lossy(&text.stdout);
-    assert_eq!(lines.lines().count(), rows.len());
+    let sources = document["codex_sources"].as_array().unwrap();
+    assert_eq!(lines.lines().count(), rows.len() + sources.len());
     for (line, row) in lines.lines().zip(rows) {
         assert_eq!(
             line,
@@ -378,6 +379,9 @@ fn codex_only_profile_uses_real_worker_health_without_recording_events() {
     assert_eq!(check(&ok, "claude_hooks"), "optional_harness_absent");
     assert_eq!(check(&ok, "opencode_plugin"), "optional_harness_absent");
     assert_eq!(check(&ok, "codex_tailer"), "tailer_ready");
+    assert_eq!(ok["codex_sources"][0]["watch"], "ready");
+    assert_eq!(ok["codex_sources"][0]["evidence"], "processed");
+    assert!(ok["codex_sources"][0]["last_processed_ms"].is_i64());
     assert_eq!(check(&ok, "visual_proof"), "visual_proof_off");
     assert_eq!(check(&ok, "pairing"), "device_unpaired");
     #[cfg(any(target_os = "macos", windows))]

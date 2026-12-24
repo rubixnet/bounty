@@ -77,8 +77,11 @@ fn substitute(value: &mut Value, substitutions: &[(&str, String)]) {
 fn day_folder(home: &Path) -> PathBuf {
     // Built per component: a `/` inside `join` stays literal on Windows, and
     // the stored offset path is compared as a string.
-    let dir = home
-        .join(".codex")
+    day_in(&home.join(".codex"))
+}
+
+fn day_in(codex_home: &Path) -> PathBuf {
+    let dir = codex_home
         .join("sessions")
         .join("2026")
         .join("12")
@@ -397,10 +400,13 @@ fn codex_offsets(db: &Connection) -> Vec<(String, i64)> {
 fn wait_for_offset(db: &Connection, path: &Path, offset: u64) {
     let offset = i64::try_from(offset).unwrap();
     poll_until(WAIT, "the Codex tailer's offset", || {
-        codex_offsets(db)
-            .iter()
-            .any(|(stored, at)| stored == path_str(path) && *at == offset)
-            .then_some(())
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcript_offset WHERE path = ?1 AND \"offset\" = ?2)",
+            (path_str(path), offset),
+            |row| row.get::<_, bool>(0),
+        )
+        .ok()
+        .filter(|complete| *complete)
     });
 }
 
@@ -1166,4 +1172,222 @@ fn a_codex_turn_left_open_past_the_stale_timeout_stops_claiming_edits() {
     let rows = daemon.wait_for_mutations(1);
     assert_eq!(rows[0].harness_id, None, "{:?}", rows[0]);
     daemon.shutdown();
+}
+
+#[test]
+fn additional_homes_enroll_independently_and_resume_after_reordering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::canonical(tmp.path());
+    let roots: Vec<_> = (0..4)
+        .map(|i| tmp.join(format!("Codex home {i}")))
+        .collect();
+    let (name, lines) = rollout("normal-multi-tool", &tmp, &tmp);
+    for root in &roots {
+        append_lines(
+            &day_in(root).join("rollout-preexisting.jsonl"),
+            &stamped(&lines, 1),
+        );
+    }
+    let unavailable = tmp.join("unavailable");
+    let mut daemon = TestDaemon::start_with(|config| {
+        fast(config);
+        config.codex_extra_homes = roots
+            .iter()
+            .cloned()
+            .chain([
+                roots[0].join("."),
+                roots[1].join("sessions/2026"),
+                unavailable.clone(),
+            ])
+            .collect();
+    });
+    let report = || {
+        let reply = daemon.caller().request("GET", "/v1/internal/doctor").send();
+        assert_eq!(reply.status, 200);
+        assert!(!reply.body.contains(path_str(&tmp)));
+        serde_json::from_str::<Value>(&reply.body).unwrap()
+    };
+    let health = report();
+    let health = health["codex_sources"].as_array().unwrap();
+    assert_eq!(health.len(), 8);
+    assert_eq!(health[1]["evidence"], "no_evidence_yet");
+    assert_eq!(health[5]["discovery"], "duplicate");
+    assert_eq!(health[6]["discovery"], "duplicate");
+    assert_eq!(health[7]["evidence"], "pending");
+    assert_ne!(health[7]["watch"], "ready");
+
+    let live = stamped(&lines, now_ms() + 10);
+    let paths: Vec<_> = roots.iter().map(|root| day_in(root).join(&name)).collect();
+    for path in &paths[..3] {
+        append_lines(path, &live);
+    }
+    let partial = &paths[3];
+    let split = index_of(&live, "task_started");
+    append_lines(partial, &live[..split]);
+    let fragment = live[split].len() / 2;
+    append(partial, &live[split].as_bytes()[..fragment]);
+    let rows = wait_for_events(&daemon, 15);
+    let sessions = rows
+        .iter()
+        .filter(|row| row.event_type == "SESSION_START")
+        .map(|row| row.session_id.as_ref().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        sessions.len(),
+        3,
+        "same native thread ID remains independent per home"
+    );
+    assert!(rows.iter().all(|row| row.timestamp_ms > 1));
+    assert_eq!(report()["codex_sources"][1]["evidence"], "processed");
+    assert_eq!(report()["codex_sources"][4]["evidence"], "no_evidence_yet");
+
+    daemon.shutdown();
+    append(partial, &live[split].as_bytes()[fragment..]);
+    append(partial, b"\n");
+    append_lines(partial, &live[split + 1..]);
+    let mut daemon = daemon.restart_with(|config| {
+        fast(config);
+        config.codex_extra_homes = roots.iter().rev().cloned().collect();
+    });
+    wait_for_events(&daemon, 20);
+
+    let replay = paths[0].with_file_name("rollout-replay.jsonl");
+    append_lines(&replay, &live);
+    wait_for_offset(&daemon.live_db(), &replay, file_len(&replay));
+    let historical = paths[1].with_file_name("rollout-historical-copy.jsonl");
+    append_lines(&historical, &stamped(&lines, 1));
+    wait_for_offset(&daemon.live_db(), &historical, file_len(&historical));
+    assert_eq!(stored(&daemon.shutdown_and_open_db()).len(), 20);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_and_rollouts_outside_dated_folders_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = common::canonical(dir.path());
+    let root = dir.join("source");
+    let day = day_in(&root);
+    let redirect = dir.join("redirect");
+    std::os::unix::fs::symlink(&root, &redirect).unwrap();
+    let mut daemon = TestDaemon::start_with(|config| {
+        fast(config);
+        config.codex_extra_homes = vec![redirect.clone(), root.clone()];
+    });
+    let (name, lines) = rollout("normal-multi-tool", &dir, &dir);
+    let lines = stamped(&lines, now_ms() + 10);
+    append_lines(&root.join("sessions").join(&name), &lines);
+    let victim = dir.join("private.jsonl");
+    append_lines(&victim, &lines);
+    std::os::unix::fs::symlink(&victim, day.join("rollout-redirect.jsonl")).unwrap();
+    fs::hard_link(&victim, day.join("rollout-hardlink.jsonl")).unwrap();
+    append_lines(&day.join(name), &lines);
+    wait_for_events(&daemon, 5);
+    let result = daemon.caller().request("GET", "/v1/internal/doctor").send();
+    let report: Value = serde_json::from_str(&result.body).unwrap();
+    assert_eq!(report["codex_sources"][1]["discovery"], "unsafe");
+    assert_eq!(report["codex_sources"][2]["watch"], "ready");
+    let db = daemon.shutdown_and_open_db();
+    let offsets: i64 = db
+        .query_row("SELECT count(*) FROM transcript_offset", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(offsets, 1);
+}
+
+#[test]
+fn a_legacy_primary_resumes_after_schema_upgrade_and_offline_root_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = common::canonical(dir.path());
+    let extra = dir.join("Codex extra");
+    let mut daemon = TestDaemon::start_with(fast);
+    let home = daemon.home();
+    let repo = repo_under(&home);
+    let (name, lines) = rollout("two-turns", &repo, &home);
+    let primary = day_folder(&home).join(name);
+    let split = lines
+        .iter()
+        .rposition(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["payload"]["type"] == "task_started"
+        })
+        .unwrap();
+    append_lines(&primary, &lines[..split]);
+    let before = wait_for_events(&daemon, 3);
+    daemon.shutdown();
+    // Reproduce the schema shipped before the primary binding existed,
+    // leaving the actual event and offset rows in place.
+    {
+        let db = Connection::open(daemon.data_dir().join(traction_daemon::DB_FILE)).unwrap();
+        db.execute_batch("DROP TABLE codex_primary_source; PRAGMA user_version = 20;")
+            .unwrap();
+    }
+    let mut daemon = daemon.restart_with(|config| {
+        fast(config);
+        config.codex_home = Some(extra.clone());
+        config.codex_extra_homes = vec![home.join(".codex")];
+    });
+    let before_offset = file_len(&primary);
+    wait_for_offset(&daemon.live_db(), &primary, before_offset);
+    let sessions = home.join(".codex").join("sessions");
+    let offline = sessions.with_file_name("offline");
+    fs::rename(&sessions, &offline).unwrap();
+    let watching = || {
+        let reply = daemon.caller().request("GET", "/v1/internal/doctor").send();
+        let report: Value = serde_json::from_str(&reply.body).unwrap();
+        report["codex_sources"][1]["watch"] == "ready"
+    };
+    poll_until(WAIT, "removed source becomes unavailable", || {
+        (!watching()).then_some(())
+    });
+    fs::rename(&offline, &sessions).unwrap();
+    poll_until(WAIT, "returned source resumes watching", || {
+        watching().then_some(())
+    });
+    append_lines(&primary, &lines[split..]);
+    let after = wait_for_events(&daemon, 7);
+    assert_eq!(&after[..before.len()], before.as_slice());
+    assert!(
+        after
+            .iter()
+            .all(|row| row.session_id == before[0].session_id)
+    );
+    daemon.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_junction_is_not_an_enrolled_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = common::canonical(dir.path());
+    let root = dir.join("real Codex home");
+    let day = day_in(&root);
+    let junction = dir.join("Codex junction");
+    let result = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TRACTION_TEST_JUNCTION -Target $env:TRACTION_TEST_ROOT | Out-Null",
+        ])
+        .env("TRACTION_TEST_JUNCTION", &junction)
+        .env("TRACTION_TEST_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "could not create the fixture junction"
+    );
+    let mut daemon = TestDaemon::start_with(|config| {
+        fast(config);
+        config.codex_extra_homes = vec![junction.clone(), root.clone()];
+    });
+    let (name, lines) = rollout("normal-multi-tool", &dir, &dir);
+    append_lines(&day.join(name), &stamped(&lines, now_ms() + 10));
+    wait_for_events(&daemon, 5);
+    let reply = daemon.caller().request("GET", "/v1/internal/doctor").send();
+    let report: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(report["codex_sources"][1]["discovery"], "unsafe");
+    assert_eq!(report["codex_sources"][2]["watch"], "ready");
+    daemon.shutdown();
+    fs::remove_dir(&junction).unwrap();
 }

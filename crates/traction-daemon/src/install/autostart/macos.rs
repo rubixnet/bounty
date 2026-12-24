@@ -102,10 +102,17 @@ pub(super) fn install_release_agents(
         .as_deref()
         .or(Some(Path::new(":memory:")));
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    // A home from codex-homes.json must be read at each launch, so it can
+    // be edited without making a stale copy in the LaunchAgent.
+    let codex_override =
+        std::env::var_os(crate::codex::CODEX_HOME_ENV).filter(|value| !value.is_empty());
     let values = [
         ("HOME", home),
         ("CLAUDE_CONFIG_DIR", config.claude_config_dir.as_deref()),
-        ("CODEX_HOME", config.codex_home.as_deref()),
+        (
+            crate::codex::CODEX_HOME_ENV,
+            codex_override.as_deref().map(Path::new),
+        ),
         ("OPENCODE_DB", opencode_db),
         ("XDG_RUNTIME_DIR", runtime_dir.as_deref().map(Path::new)),
     ];

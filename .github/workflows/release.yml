@@ -18,31 +18,39 @@ env:
 
 jobs:
   release-ref:
-    name: Check tag ancestry on origin/main
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    name: Validate the release channel and trusted ref
     runs-on: ubuntu-22.04
+    outputs:
+      channel: ${{ steps.ref.outputs.channel }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA^{commit}" refs/remotes/origin/main; then
-            echo '::error::The tagged commit must be an ancestor of origin/main'
-            exit 1
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - id: ref
+        env:
+          UNSIGNED: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_unsigned }}
+        run: |
+          if [[ "$UNSIGNED" == "true" ]]; then
+            channel=$(python scripts/release.py check-ref --unsigned)
+          else
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            channel=$(python scripts/release.py check-ref)
           fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
   verify:
     name: Verify the release revision in CI
     needs: release-ref
-    if: ${{ !cancelled() && (needs.release-ref.result == 'success' || github.event_name == 'workflow_dispatch') }}
     uses: ./.github/workflows/ci.yml
 
   build:
     name: Package and verify (${{ matrix.target }})
     needs: release-ref
-    if: ${{ !cancelled() && (needs.release-ref.result == 'success' || github.event_name == 'workflow_dispatch') }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -57,6 +65,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    environment: ${{ needs.release-ref.outputs.channel == 'unsigned' && 'release-rehearsal' || 'release-build' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -71,20 +80,21 @@ jobs:
         run: python -m unittest discover -s scripts -p test_release.py
       - name: Build, sign, and exercise the unpacked release
         env:
-          TRACTION_CI_SIGNING_SEED: ${{ secrets.TRACTION_CI_SIGNING_SEED }}
-          TRACTION_MACOS_CERT_P12_BASE64: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_P12_BASE64 || '' }}
-          TRACTION_MACOS_CERT_PASSWORD: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_PASSWORD || '' }}
-          TRACTION_MACOS_NOTARY_KEY_P8_BASE64: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_P8_BASE64 || '' }}
-          TRACTION_MACOS_NOTARY_KEY_ID: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_ID || '' }}
-          TRACTION_MACOS_NOTARY_ISSUER_ID: ${{ runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_ISSUER_ID || '' }}
-          TRACTION_WINDOWS_TENANT_ID: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_TENANT_ID || '' }}
-          TRACTION_WINDOWS_CLIENT_ID: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_ID || '' }}
-          TRACTION_WINDOWS_CLIENT_SECRET: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_SECRET || '' }}
-          TRACTION_WINDOWS_SIGNING_ENDPOINT: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ENDPOINT || '' }}
-          TRACTION_WINDOWS_SIGNING_ACCOUNT: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ACCOUNT || '' }}
-          TRACTION_WINDOWS_CERTIFICATE_PROFILE: ${{ runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CERTIFICATE_PROFILE || '' }}
-        run: |
-          python scripts/release.py build "${{ matrix.target }}" "${{ runner.temp }}/target-release" ${{ (github.event_name != 'workflow_dispatch' || !inputs.allow_unsigned) && '--require-signing' || '' }}
+          RELEASE_SIGNING: ${{ needs.release-ref.outputs.channel == 'unsigned' && 'unsigned' || 'signed' }}
+          TRACTION_CI_SIGNING_SEED: ${{ needs.release-ref.outputs.channel != 'unsigned' && secrets.TRACTION_CI_SIGNING_SEED || '' }}
+          TRACTION_MACOS_CERT_P12_BASE64: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_P12_BASE64 || '' }}
+          TRACTION_MACOS_CERT_PASSWORD: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'macOS' && secrets.TRACTION_MACOS_CERT_PASSWORD || '' }}
+          TRACTION_MACOS_NOTARY_KEY_P8_BASE64: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_P8_BASE64 || '' }}
+          TRACTION_MACOS_NOTARY_KEY_ID: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_KEY_ID || '' }}
+          TRACTION_MACOS_NOTARY_ISSUER_ID: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'macOS' && secrets.TRACTION_MACOS_NOTARY_ISSUER_ID || '' }}
+          TRACTION_WINDOWS_TENANT_ID: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'Windows' && secrets.TRACTION_WINDOWS_TENANT_ID || '' }}
+          TRACTION_WINDOWS_CLIENT_ID: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_ID || '' }}
+          TRACTION_WINDOWS_CLIENT_SECRET: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CLIENT_SECRET || '' }}
+          TRACTION_WINDOWS_SIGNING_ENDPOINT: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ENDPOINT || '' }}
+          TRACTION_WINDOWS_SIGNING_ACCOUNT: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'Windows' && secrets.TRACTION_WINDOWS_SIGNING_ACCOUNT || '' }}
+          TRACTION_WINDOWS_CERTIFICATE_PROFILE: ${{ needs.release-ref.outputs.channel == 'stable' && runner.os == 'Windows' && secrets.TRACTION_WINDOWS_CERTIFICATE_PROFILE || '' }}
+        shell: bash
+        run: python scripts/release.py build "${{ matrix.target }}" "$RUNNER_TEMP/target-release" --signing "$RELEASE_SIGNING"
       - name: Build native upgrade fixtures
         run: python scripts/test_release_upgrade.py "${{ matrix.target }}" "${{ runner.temp }}/target-release" "${{ runner.temp }}/target-release/upgrade-fixtures"
       - uses: actions/upload-artifact@v4
@@ -96,8 +106,9 @@ jobs:
 
   assemble:
     name: Verify the full release
-    needs: build
+    needs: [release-ref, build]
     runs-on: ubuntu-22.04
+    environment: ${{ needs.release-ref.outputs.channel == 'unsigned' && 'release-rehearsal' || 'release-manifest' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -109,11 +120,14 @@ jobs:
           path: ${{ runner.temp }}/release-inputs
       - run: rustup toolchain install
       - name: Bind the verified archive hashes to this revision
+        env:
+          RELEASE_SIGNING: ${{ needs.release-ref.outputs.channel == 'unsigned' && 'unsigned' || 'signed' }}
+          TRACTION_CI_SIGNING_PUBLIC_KEY: ${{ vars.TRACTION_CI_SIGNING_PUBLIC_KEY }}
         run: |
           for package in "$RUNNER_TEMP"/release-inputs/release-target-*-"$GITHUB_SHA"; do
             mv "$package" "${package%-"$GITHUB_SHA"}"
           done
-          python scripts/release.py assemble "$RUNNER_TEMP/release-inputs" "$RUNNER_TEMP/release" ${{ (github.event_name != 'workflow_dispatch' || !inputs.allow_unsigned) && '--require-signing' || '' }}
+          python scripts/release.py assemble "$RUNNER_TEMP/release-inputs" "$RUNNER_TEMP/release" --signing "$RELEASE_SIGNING"
           cd "$RUNNER_TEMP/release"
           sha256sum --check SHA256SUMS
           for package in "$RUNNER_TEMP"/release-inputs/release-target-*; do
@@ -128,7 +142,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Sign and verify the assembled checksum manifest
-        if: github.event_name != 'workflow_dispatch' || !inputs.allow_unsigned
+        if: needs.release-ref.outputs.channel != 'unsigned'
         env:
           TRACTION_RELEASE_GPG_FINGERPRINT: ${{ vars.TRACTION_RELEASE_GPG_FINGERPRINT }}
           TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64: ${{ secrets.TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64 }}
@@ -494,6 +508,8 @@ jobs:
           pattern: "*-${{ github.sha }}"
           path: evidence-inputs
       - run: python scripts/release_evidence.py verify all "$GITHUB_SHA" evidence-inputs release-evidence.json
+        env:
+          TRACTION_RELEASE_GPG_FINGERPRINT: ${{ vars.TRACTION_RELEASE_GPG_FINGERPRINT }}
       - uses: actions/upload-artifact@v4
         with:
           name: release-evidence-${{ github.sha }}
@@ -505,6 +521,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: [release-ref, evidence]
     runs-on: ubuntu-22.04
+    environment: release-publish
     permissions:
       contents: write
     steps:
@@ -512,6 +529,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -519,19 +537,31 @@ jobs:
         with:
           name: traction-release-${{ github.sha }}
           path: ${{ runner.temp }}/release
+      - run: rustup toolchain install
+      - name: Verify the current tag, provenance, and signed assets
+        id: assets
+        env:
+          TRACTION_CI_SIGNING_PUBLIC_KEY: ${{ vars.TRACTION_CI_SIGNING_PUBLIC_KEY }}
+          TRACTION_RELEASE_GPG_FINGERPRINT: ${{ vars.TRACTION_RELEASE_GPG_FINGERPRINT }}
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main "+$GITHUB_REF:refs/traction/release-tag"
+          test "$(git rev-parse 'refs/traction/release-tag^{commit}')" = "$GITHUB_SHA"
+          flags=$(python scripts/release.py check-publication "$RUNNER_TEMP/release")
+          echo "flags=$flags" >> "$GITHUB_OUTPUT"
       - name: Publish the verified archives and manifests
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          TRACTION_RELEASE_GPG_FINGERPRINT: ${{ vars.TRACTION_RELEASE_GPG_FINGERPRINT }}
+          RELEASE_FLAGS: ${{ steps.assets.outputs.flags }}
         run: |
-          python scripts/release.py verify-manifest "$RUNNER_TEMP/release"
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main "+$GITHUB_REF:$GITHUB_REF"
-          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
-          git merge-base --is-ancestor "$GITHUB_SHA^{commit}" refs/remotes/origin/main
+          flags=()
+          if [[ "$RELEASE_FLAGS" == '--prerelease --latest=false' ]]; then
+            flags=(--prerelease --latest=false)
+          elif [[ -n "$RELEASE_FLAGS" ]]; then
+            exit 1
+          fi
           cd "$RUNNER_TEMP/release"
-          sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Traction $GITHUB_REF_NAME" "${flags[@]}" \
             --notes "See release.json for the source revision, signing status and native smoke results. Verify SHA256SUMS.asc with the trusted Traction release public key, then check the archives against SHA256SUMS before unpacking." \
             SHA256SUMS SHA256SUMS.asc traction-release-key.gpg release.json LICENSE NOTICE install-linux.sh install-macos.sh install-homebrew.sh install-windows.ps1 traction.rb *.tar.gz *.zip
 
@@ -550,3 +580,5 @@ jobs:
       - run: npm install --global npm@11
       - run: npm ci
       - run: npm run build:release -w apps/web
+        env:
+          TRACTION_RELEASE_GPG_FINGERPRINT: ${{ vars.TRACTION_RELEASE_GPG_FINGERPRINT }}

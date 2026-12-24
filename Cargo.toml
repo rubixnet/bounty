@@ -6,7 +6,7 @@ members = ["crates/traction-core", "crates/traction-daemon", "crates/traction-se
 exclude = ["crates/traction-tray"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.100.0"

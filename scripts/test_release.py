@@ -30,6 +30,9 @@ from release import (
     assemble,
     build,
     package_release,
+    publication_flags,
+    release_channel,
+    validate_workflow_ref,
     sha256,
     source_offer,
     shipped_executables,
@@ -216,9 +219,94 @@ class ReleaseTests(unittest.TestCase):
             )
 
     def test_signed_assembly_rejects_unsigned_native_evidence(self):
+        downloads = self.target_evidence()
+        with self.assertRaisesRegex(ValueError, "signing policy mismatch"):
+            assemble(self.identity, downloads, self.root / "release", self.source_fixture(), signing="signed")
+        for path in downloads.glob("*/evidence.json"):
+            record = json.loads(path.read_bytes())
+            path.write_text(json.dumps(record | {"signing_policy": "stable"}))
         with self.assertRaisesRegex(ValueError, "required signing evidence missing"):
-            assemble(self.identity, self.target_evidence(), self.root / "release",
-                     self.source_fixture(), require_signing=True)
+            assemble(self.identity, downloads, self.root / "unsigned-stable",
+                     self.source_fixture(), signing="signed")
+
+    def test_only_canonical_tags_matching_cargo_are_accepted(self):
+        for version, channel in [("1.2.3", "stable"), ("0.2.0-beta.1", "beta")]:
+            self.assertEqual(release_channel(version, f"v{version}"), channel)
+        for version, tag in [
+            ("0.2.0-beta.1", "v0.2.0"), ("0.2.0-beta.1", "0.2.0-beta.1"),
+            ("01.2.3", "v01.2.3"), ("1.2.3+build", "v1.2.3+build"),
+            ("1.2.3-beta.0", "v1.2.3-beta.0"), ("1.2.3-beta.01", "v1.2.3-beta.01"),
+            ("1.2.3-rc.1", "v1.2.3-rc.1"), ("1.2.3", "v1.2.3\n"),
+        ]:
+            with self.subTest(version=version, tag=tag), self.assertRaises(ValueError):
+                release_channel(version, tag)
+
+    def test_signed_runs_require_a_protected_official_ancestor_and_dispatch_never_publishes(self):
+        identity = self.identity | {"version": "0.2.0-beta.1", "tag": "v0.2.0-beta.1"}
+        context = dict(unsigned=False, official=True, protected=True, on_main=True,
+                       event="push", ref="refs/tags/v0.2.0-beta.1", sha=identity["git_commit"])
+        self.assertEqual(validate_workflow_ref(identity, **context), "beta")
+        for changes in ({"official": False}, {"protected": False}, {"on_main": False},
+                        {"unsigned": True}, {"sha": "b" * 40}, {"ref": "refs/tags/v0.2.0"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_workflow_ref(identity, **(context | changes))
+        rehearsal = identity | {"tag": None}
+        self.assertEqual(validate_workflow_ref(rehearsal, **(context | {
+            "event": "workflow_dispatch", "ref": "refs/heads/main",
+        })), "beta")
+        self.assertEqual(validate_workflow_ref(rehearsal, **(context | {
+            "event": "workflow_dispatch", "ref": "refs/heads/candidate", "unsigned": True, "on_main": False,
+        })), "unsigned")
+        with self.assertRaisesRegex(ValueError, "tagged revision"):
+            publication_flags(rehearsal, self.root, "")
+
+    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgv"), "OpenPGP executables unavailable")
+    def test_beta_manifest_requires_fingerprint_and_signature_and_cannot_become_stable(self):
+        self.identity.update(version="0.2.0-beta.1", tag="v0.2.0-beta.1")
+        downloads = self.target_evidence()
+        statements = []
+        for target in TARGETS:
+            path = downloads / f"{ARTIFACT_PREFIX}{target}" / "evidence.json"
+            record = json.loads(path.read_bytes())
+            statement = dict(version=self.identity["version"], git_commit=self.identity["git_commit"],
+                             target_triple=target, signature="1" * 128)
+            statements.append(statement)
+            record.update(signing_policy="beta", daemon_build_provenance={"state": "ci_signed", "statement": statement})
+            path.write_text(json.dumps(record))
+        output = self.root / "release"
+        with patch("release.verify_build_statements") as verify:
+            assemble(self.identity, downloads, output, self.source_fixture(), signing="signed")
+            verify.assert_called_once_with(statements)
+
+        # This disposable key signs only synthetic test assets.
+        keyhome = self.root / "test-key"
+        keyhome.mkdir(mode=0o700)
+        gpg = ["gpg", "--homedir", str(keyhome), "--batch"]
+        try:
+            subprocess.run([*gpg, "--pinentry-mode", "loopback", "--passphrase", "",
+                            "--quick-generate-key", "Traction Release Fixture", "ed25519", "sign", "1d"],
+                           check=True, capture_output=True)
+            listing = subprocess.check_output([*gpg, "--with-colons", "--list-secret-keys"], text=True)
+            fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+            key = base64.b64encode(subprocess.check_output([*gpg, "--export-secret-keys", fingerprint])).decode()
+        finally:
+            subprocess.run(["gpgconf", "--homedir", str(keyhome), "--kill", "gpg-agent"], check=True)
+        with self.assertRaisesRegex(release_signing.SigningError, "fingerprint"):
+            release_signing.sign_manifest(output, "", key)
+        with self.assertRaisesRegex(release_signing.SigningError, "read release public key"):
+            publication_flags(self.identity, output, fingerprint)
+        release_signing.sign_manifest(output, fingerprint, key)
+        with patch("release.verify_build_statements") as verify:
+            self.assertEqual(publication_flags(self.identity, output, fingerprint), "--prerelease --latest=false")
+            verify.assert_called_once_with(statements)
+        with self.assertRaisesRegex(release_signing.SigningError, "pinned fingerprint"):
+            publication_flags(self.identity, output, "A" * 40)
+        with self.assertRaisesRegex(ValueError, "checksum entries"):
+            publication_flags(self.identity | {"version": "0.2.0", "tag": "v0.2.0"}, output, fingerprint)
+        manifest = output / "SHA256SUMS"
+        manifest.write_bytes(manifest.read_bytes().replace(b"  release.json", b"  wrong.json"))
+        with self.assertRaisesRegex(release_signing.SigningError, "detached release signature"):
+            publication_flags(self.identity, output, fingerprint)
 
     def test_landing_requires_the_published_distribution(self):
         mirror = self.root / "downloads-public"
@@ -405,12 +493,11 @@ class ReleaseSigningTests(unittest.TestCase):
                 patch.dict(os.environ, {names[0]: CANARY}, clear=True),
                 patch("release.platform.system", return_value=system),
                 patch("release.platform.machine", return_value=arch),
-                patch("release.release_identity") as identity,
+                patch("release.release_identity", return_value={"version": "1.0.0", "tag": "v1.0.0"}),
             ):
                 with self.assertRaisesRegex(release_signing.SigningError, names[1]) as error:
                     build(target, Path("unused"))
                 self.assertNotIn(CANARY, str(error.exception))
-                identity.assert_not_called()
 
     def test_official_build_requires_provenance_and_native_signing_credentials(self):
         for target, (system, arch) in TARGETS.items():
@@ -419,15 +506,14 @@ class ReleaseSigningTests(unittest.TestCase):
                 patch.dict(os.environ, {}, clear=True),
                 patch("release.platform.system", return_value=system),
                 patch("release.platform.machine", return_value=arch),
-                patch("release.release_identity") as identity,
+                patch("release.release_identity", return_value={"version": "1.0.0", "tag": "v1.0.0"}),
             ):
                 with self.assertRaisesRegex(release_signing.SigningError, "TRACTION_CI_SIGNING_SEED"):
-                    build(target, Path("unused"), require_signing=True)
+                    build(target, Path("unused"), signing="signed")
                 if system != "Linux":
                     os.environ["TRACTION_CI_SIGNING_SEED"] = CANARY
                     with self.assertRaisesRegex(release_signing.SigningError, "native signing credentials"):
-                        build(target, Path("unused"), require_signing=True)
-                identity.assert_not_called()
+                        build(target, Path("unused"), signing="signed")
 
     @contextmanager
     def fake_native_tools(self, system, fail=None, notary=None):

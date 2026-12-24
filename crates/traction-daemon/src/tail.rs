@@ -100,6 +100,15 @@ pub trait Source: Send + 'static {
     /// The deepest a log lies below the root (path components, the file
     /// name included). Folders are scanned no deeper.
     const MAX_DEPTH: usize;
+    /// A Codex root must be watchable before reading, and can disappear
+    /// independently of the other sources.
+    const STRICT_ROOT: bool = false;
+
+    fn enroll(&mut self, _started_ms: i64) {}
+
+    fn scan_folder(&self, _relative: &Path) -> bool {
+        true
+    }
 
     /// Whether `relative` (a path below the root) names a log.
     fn is_log(&self, relative: &Path) -> bool;
@@ -143,6 +152,7 @@ pub struct TailThread {
     tx: Sender<Message>,
     handle: JoinHandle<()>,
     pub(crate) health: tokio::sync::watch::Receiver<crate::doctor::WatchState>,
+    pub(crate) last_processed: Arc<std::sync::atomic::AtomicI64>,
 }
 
 /// Where other components send paths they saw reported. Cheap to clone;
@@ -227,13 +237,27 @@ pub fn start<S: Source>(
     state: TailerState,
     router: RouterSender,
 ) -> io::Result<TailThread> {
+    start_source(source, root, state, router, S::HARNESS.as_str().to_owned())
+}
+
+pub(crate) fn start_source<S: Source>(
+    source: S,
+    root: &Path,
+    state: TailerState,
+    router: RouterSender,
+    source_key: String,
+) -> io::Result<TailThread> {
     let (tx, rx) = mpsc::channel();
+    let last_processed = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let queued = Arc::new(AtomicUsize::new(0));
     let overflowed = Arc::new(AtomicBool::new(false));
     let backend = start_backend::<S>(tx.clone(), Arc::clone(&queued), Arc::clone(&overflowed));
     let (health_tx, health) = tokio::sync::watch::channel(crate::doctor::WatchState::Unavailable);
     let mut worker = Worker {
         source,
+        source_key,
+        root_identity: None,
+        last_processed: last_processed.clone(),
         root: std::path::absolute(root)?,
         backend,
         root_watched: false,
@@ -261,7 +285,12 @@ pub fn start<S: Source>(
     let handle = thread::Builder::new()
         .name(S::THREAD.to_owned())
         .spawn(move || worker.run(&rx))?;
-    Ok(TailThread { tx, handle, health })
+    Ok(TailThread {
+        tx,
+        handle,
+        health,
+        last_processed,
+    })
 }
 
 fn start_backend<S: Source>(
@@ -271,19 +300,20 @@ fn start_backend<S: Source>(
 ) -> Option<RecommendedWatcher> {
     let handler = move |result: notify::Result<notify::Event>| {
         // Backend errors carry paths; they are never logged.
-        let Ok(event) = result else {
-            overflowed.store(true, Ordering::Release);
-            return;
+        let paths = match result {
+            Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
+            Ok(event) => event.paths,
+            Err(_) => {
+                overflowed.store(true, Ordering::Release);
+                Vec::new()
+            }
         };
-        if matches!(event.kind, EventKind::Access(_)) {
-            return;
-        }
         if queued.fetch_add(1, Ordering::AcqRel) >= MAX_QUEUED_NOTIFICATIONS {
             queued.fetch_sub(1, Ordering::AcqRel);
             overflowed.store(true, Ordering::Release);
             return;
         }
-        if tx.send(Message::Changed(event.paths)).is_err() {
+        if tx.send(Message::Changed(paths)).is_err() {
             queued.fetch_sub(1, Ordering::AcqRel);
         }
     };
@@ -306,6 +336,9 @@ fn start_backend<S: Source>(
 
 struct Worker<S: Source> {
     source: S,
+    source_key: String,
+    root_identity: Option<String>,
+    last_processed: Arc<std::sync::atomic::AtomicI64>,
     /// Canonical root folder.
     root: PathBuf,
     backend: Option<RecommendedWatcher>,
@@ -378,15 +411,38 @@ impl<S: Source> Worker<S> {
     }
 
     fn update_watch(&mut self) {
-        if self.root_watched {
+        if self.root_watched && !S::STRICT_ROOT {
             return;
         }
         let Some(backend) = self.backend.as_mut() else {
             return;
         };
+        if S::STRICT_ROOT {
+            let identity = open::directory(&self.root, Path::new(""))
+                .and_then(|dir| open::file_identity(&dir, &dir.metadata()?))
+                .ok();
+            if self.root_watched && self.root_identity == identity {
+                return;
+            }
+            if self.root_watched {
+                let _ = backend.unwatch(&self.root);
+                self.root_watched = false;
+            }
+            self.root_identity = identity;
+        }
         loop {
             if open::directory(&self.root, Path::new("")).is_ok() {
-                if let Some(ancestor) = self.ancestor_watched.take() {
+                if S::STRICT_ROOT {
+                    // Observe deletion/replacement of the root itself, even
+                    // on backends that watch via a handle inside the root.
+                    let parent = self.root.parent().expect("sessions has a parent");
+                    if self.ancestor_watched.as_deref() != Some(parent)
+                        && backend.watch(parent, RecursiveMode::NonRecursive).is_ok()
+                        && let Some(old) = self.ancestor_watched.replace(parent.to_path_buf())
+                    {
+                        let _ = backend.unwatch(&old);
+                    }
+                } else if let Some(ancestor) = self.ancestor_watched.take() {
                     let _ = backend.unwatch(&ancestor);
                 }
                 if backend.watch(&self.root, RecursiveMode::Recursive).is_ok() {
@@ -422,6 +478,9 @@ impl<S: Source> Worker<S> {
 
     /// Every log currently on disk.
     fn logs(&mut self) -> Vec<PathBuf> {
+        if S::STRICT_ROOT && !self.root_watched {
+            return Vec::new();
+        }
         let root = self.root.clone();
         let mut found = Vec::new();
         self.scan_folder(&root, 0, &mut found);
@@ -435,7 +494,7 @@ impl<S: Source> Worker<S> {
         let Ok(relative) = folder.strip_prefix(&self.root) else {
             return;
         };
-        if open::directory(&self.root, relative).is_err() {
+        if !self.source.scan_folder(relative) || open::directory(&self.root, relative).is_err() {
             return;
         }
         let entries = if depth == 0 {
@@ -459,24 +518,42 @@ impl<S: Source> Worker<S> {
             .is_ok_and(|rest| self.source.is_log(rest))
     }
 
+    fn open_log(&self, path: &Path) -> io::Result<(File, Metadata, String)> {
+        #[cfg(unix)]
+        if S::STRICT_ROOT {
+            use std::os::unix::fs::MetadataExt;
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(io::Error::other("not a regular, singly linked log"));
+            }
+        }
+        let opened = open(&self.root, path)?;
+        if S::STRICT_ROOT && !open::single_link(&opened.0)? {
+            return Err(io::Error::other("log has multiple filesystem links"));
+        }
+        Ok(opened)
+    }
+
     /// First-ever start: every existing log starts at its end, and that
     /// start is recorded with those offsets.
     fn pin_existing_at_end(&mut self) {
+        let started_ms = now_ms();
+        self.source.enroll(started_ms);
         let mut offsets = Vec::new();
         for path in self.logs() {
             let Some(key) = path_key(&path) else { continue };
             if self.files.contains_key(&key) {
                 continue;
             }
-            let Ok((_, meta, identity)) = open(&self.root, &path) else {
+            let Ok((_, meta, identity)) = self.open_log(&path) else {
                 continue;
             };
-            offsets.push(offset_row(S::HARNESS, &key, &identity, meta.len()));
+            offsets.push(offset_row(&self.source_key, &key, &identity, meta.len()));
             self.files.insert(key, FileState::new(identity, meta.len()));
         }
         let start = TailerStartRow {
-            harness_id: S::HARNESS,
-            started_ms: now_ms(),
+            source_key: self.source_key.clone(),
+            started_ms,
             offsets,
         };
         if self.router.send_tailer_start(start).is_err() {
@@ -497,13 +574,19 @@ impl<S: Source> Worker<S> {
     /// Drops the state (and, for a Source that asks, the stored row) of
     /// every tracked log no longer on disk.
     fn forget_missing(&mut self) {
-        if !S::FORGET_VANISHED {
+        if !S::FORGET_VANISHED || (S::STRICT_ROOT && !self.root_watched) {
             return;
         }
         let gone: Vec<String> = self
             .files
             .keys()
-            .filter(|key| !Path::new(key).exists())
+            .filter(|key| {
+                let path = Path::new(key);
+                path.starts_with(&self.root)
+                    && path
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            })
             .cloned()
             .collect();
         for key in gone {
@@ -516,7 +599,7 @@ impl<S: Source> Worker<S> {
             return;
         }
         let row = OffsetKey {
-            harness_id: S::HARNESS,
+            source_key: self.source_key.clone(),
             path: key.to_owned(),
         };
         if self.router.send_forget_offset(row).is_err() {
@@ -525,10 +608,11 @@ impl<S: Source> Worker<S> {
     }
 
     fn changed(&mut self, path: &Path) {
-        if !self.root_watched {
-            // Only an ancestor is watched: wait for the root.
+        if !self.root_watched || (S::STRICT_ROOT && self.root.starts_with(path)) {
+            let previous = self.root_identity.clone();
+            let was_watched = self.root_watched;
             self.watch();
-            if self.root_watched {
+            if self.root_watched && (!was_watched || previous != self.root_identity) {
                 self.rescan();
             }
             return;
@@ -581,7 +665,7 @@ impl<S: Source> Worker<S> {
     /// the mapped items to the Router in batches, each with its offset.
     fn read(&mut self, path: &Path) {
         let Some(key) = path_key(path) else { return };
-        let Ok((file, meta, identity)) = open(&self.root, path) else {
+        let Ok((file, meta, identity)) = self.open_log(path) else {
             return;
         };
         let len = meta.len();
@@ -606,7 +690,7 @@ impl<S: Source> Worker<S> {
     /// Hands the Source the file's first line (read through a second
     /// handle, so the reading position is untouched).
     fn prime(&mut self, path: &Path, state: &mut FileState<S::File>) {
-        let Ok((file, _, identity)) = open(&self.root, path) else {
+        let Ok((file, _, identity)) = self.open_log(path) else {
             return;
         };
         if identity != state.identity {
@@ -702,12 +786,15 @@ impl<S: Source> Worker<S> {
 
     fn flush(&mut self, key: &str, identity: &str, offset: u64, pending: &mut Vec<TailedItem>) {
         let items = std::mem::take(pending);
+        let mapped = !items.is_empty();
         if self
             .router
-            .send_tailed(items, offset_row(S::HARNESS, key, identity, offset))
+            .send_tailed(items, offset_row(&self.source_key, key, identity, offset))
             .is_err()
         {
             self.router_gone = true;
+        } else if mapped {
+            self.last_processed.store(now_ms(), Ordering::Relaxed);
         }
     }
 }
@@ -785,9 +872,9 @@ fn path_key(path: &Path) -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
-fn offset_row(harness: HarnessId, key: &str, identity: &str, offset: u64) -> TranscriptOffset {
+fn offset_row(source_key: &str, key: &str, identity: &str, offset: u64) -> TranscriptOffset {
     TranscriptOffset {
-        harness_id: harness,
+        source_key: source_key.to_owned(),
         path: key.to_owned(),
         file_identity: identity.to_owned(),
         offset: i64::try_from(offset).unwrap_or(i64::MAX),

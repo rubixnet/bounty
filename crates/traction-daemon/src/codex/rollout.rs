@@ -128,9 +128,18 @@ pub struct RolloutState {
     held: Option<Held>,
     /// Open tool calls: `call_id` → `tool_name`.
     calls: HashMap<String, Option<String>>,
+    namespace: Option<String>,
+    not_before_ms: Option<u64>,
 }
 
 impl RolloutState {
+    pub(super) fn configure(&mut self, namespace: Option<&str>, not_before_ms: Option<u64>) {
+        if self.namespace.is_none() {
+            self.namespace = namespace.map(str::to_owned);
+            self.not_before_ms = not_before_ms;
+        }
+    }
+
     /// Whether the file needs its first line (its `session_meta`).
     pub fn needs_session(&self) -> bool {
         self.session.is_none()
@@ -157,9 +166,15 @@ impl RolloutState {
     }
 
     fn start_session(&mut self, payload: &Payload, at: Option<u64>) {
-        let Some(thread_id) = payload.id.clone() else {
+        let Some(raw_thread) = payload.id.as_deref() else {
             return;
         };
+        let thread_id = self.namespace.as_ref().map_or_else(
+            || raw_thread.to_owned(),
+            |namespace| {
+                derived_event_id(&[b"codex-thread", namespace.as_bytes(), raw_thread.as_bytes()])
+            },
+        );
         let originator = payload.originator.as_deref().unwrap_or_default();
         let harness = if DESKTOP_ORIGINATORS.contains(&originator) {
             HarnessId::CodexDesktop
@@ -212,8 +227,20 @@ pub fn map_line(
     if kind == "session_meta" {
         if state.session.is_none() {
             let ts = timestamp(record.timestamp.as_deref())?;
-            state.start_session(&payload, Some(ts));
+            state.start_session(
+                &payload,
+                Some(ts).filter(|t| state.not_before_ms.is_none_or(|floor| *t >= floor)),
+            );
         }
+        return Ok(());
+    }
+    if state.not_before_ms.is_some_and(|floor| {
+        record
+            .timestamp
+            .as_deref()
+            .and_then(parse_timestamp_ms)
+            .is_some_and(|ts| ts < floor)
+    }) {
         return Ok(());
     }
     let Some(session) = state.session.clone() else {
@@ -420,7 +447,15 @@ impl Mapper<'_> {
             }
         }
         let offset = at.offset.to_string();
-        let fallback = [at.identity, &offset];
+        let timestamp = timestamp_ms.to_string();
+        let fallback = [
+            if self.state.namespace.is_some() {
+                &timestamp
+            } else {
+                at.identity
+            },
+            &offset,
+        ];
         let parts = if parts.first().is_none_or(|first| first.is_empty()) {
             &fallback[..]
         } else {

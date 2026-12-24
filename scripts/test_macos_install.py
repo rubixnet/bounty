@@ -121,6 +121,13 @@ def harness_fixtures(home, bin_dir):
     rollout = home / ".codex/sessions" / now.strftime("%Y/%m/%d") / f"rollout-{now:%Y-%m-%dT%H-%M-%S}-{session}.jsonl"
     rollout.parent.mkdir(parents=True)
     rollout.write_text(codex_record("session_meta", id=session, cwd=str(project), originator="codex_cli_rs"))
+    extra = home / "Codex second home"
+    extra_rollout = extra / rollout.relative_to(home / ".codex")
+    extra_rollout.parent.mkdir(parents=True)
+    extra_rollout.write_bytes(rollout.read_bytes())
+    data = home / ".traction"
+    data.mkdir(mode=0o700, exist_ok=True)
+    (data / "codex-homes.json").write_text(json.dumps({"extra": [str(extra)]}))
     return claude, existing_hook, opencode, project, rollout
 
 
@@ -133,16 +140,22 @@ def assert_harnesses_record(data, token, project, rollout):
         "message_id": "message", "prompt": "test installed tracking",
     })[0] == 200
 
-    with rollout.open("a") as stream:
-        stream.write(codex_record("turn_context", cwd=str(project), turn_id="test-turn"))
-        stream.write(codex_record("event_msg", type="task_started", turn_id="test-turn"))
-        stream.write(codex_record("event_msg", type="task_complete", turn_id="test-turn"))
+    extra = data.parent / "Codex second home" / rollout.relative_to(data.parent / ".codex")
+    for path in (rollout, extra):
+        with path.open("a") as stream:
+            stream.write(codex_record("turn_context", cwd=str(project), turn_id="test-turn"))
+            stream.write(codex_record("event_msg", type="task_started", turn_id="test-turn"))
+            stream.write(codex_record("event_msg", type="task_complete", turn_id="test-turn"))
 
     def harness_events():
         uri = (data / "traction.db").as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as db:
             harnesses = {row[0] for row in db.execute("SELECT DISTINCT harness_id FROM project_event")}
-        return {"claude-code", "opencode", "codex-cli"}.issubset(harnesses)
+            turns, = db.execute(
+                "SELECT count(DISTINCT session_id) FROM project_event "
+                "WHERE harness_id = 'codex-cli' AND event_type = 'TURN_END'"
+            ).fetchone()
+        return {"claude-code", "opencode", "codex-cli"}.issubset(harnesses) and turns == 2
 
     wait_for(harness_events)
 

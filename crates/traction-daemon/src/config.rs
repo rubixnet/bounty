@@ -107,6 +107,10 @@ pub struct DaemonConfig {
     /// `~/.codex`). `None` turns the tailer off. Tests point it at a folder
     /// under their fake home.
     pub codex_home: Option<PathBuf>,
+    /// Explicit additional Codex homes. See `docs/releases.md` for persistent
+    /// profile configuration and the platform path-list environment override.
+    pub codex_extra_homes: Vec<PathBuf>,
+    pub(crate) codex_config_unreadable: bool,
     /// OpenCode's database, which the read-only poller watches and reads
     /// while OpenCode runs. Default: [`crate::opencode::db_path`]
     /// (`$OPENCODE_DB`, else `<$XDG_DATA_HOME or ~/.local/share>/opencode/
@@ -123,6 +127,10 @@ impl DaemonConfig {
     /// Production defaults on the given data folder.
     pub fn new(data_dir: PathBuf) -> Self {
         let home = std::env::home_dir().filter(|home| home.is_absolute());
+        let (codex, codex_config_unreadable) = match crate::codex::read_config(&data_dir) {
+            Ok(value) => (value, false),
+            Err(_) => (Default::default(), true),
+        };
         Self {
             #[cfg(unix)]
             socket_path: default_socket_path(
@@ -133,7 +141,9 @@ impl DaemonConfig {
             http_port: DEFAULT_HTTP_PORT,
             writer: WriterSettings::default(),
             claude_config_dir: crate::claude_code::config_dir::claude_config_dir(),
-            codex_home: crate::codex::codex_home(),
+            codex_home: crate::codex::codex_home(codex.primary),
+            codex_extra_homes: crate::codex::extra_homes(codex.extra),
+            codex_config_unreadable,
             opencode_db: crate::opencode::db_path(),
             home_dir: home,
             git_program: PathBuf::from(DEFAULT_GIT_PROGRAM),

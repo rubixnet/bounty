@@ -40,12 +40,65 @@ SIGNED_PLATFORMS = {
 }
 
 
+SEMVER_PART = r"(?:0|[1-9][0-9]*)"
+RELEASE_TAG = re.compile(rf"v{SEMVER_PART}\.{SEMVER_PART}\.{SEMVER_PART}(?P<beta>-beta\.[1-9][0-9]*)?")
+OFFICIAL_REPO = "rubixnet/bounty"
+
+
+def release_channel(version, tag=None):
+    expected = f"v{version}"
+    match = RELEASE_TAG.fullmatch(expected)
+    if not match or (tag is not None and tag != expected):
+        raise ValueError("release tag must be canonical and match the Cargo workspace version")
+    return "beta" if match["beta"] else "stable"
+
+
+def signing_policy(identity, signing):
+    channel = release_channel(identity["version"], identity["tag"])
+    if signing == "signed":
+        return channel
+    if signing != "unsigned" or identity["tag"] is not None and os.environ.get("GITHUB_EVENT_NAME") == "push":
+        raise ValueError("tag builds require signing")
+    return "unsigned"
+
+
+def validate_workflow_ref(identity, *, unsigned, official, protected, event, ref, sha, on_main):
+    if identity["git_commit"] != sha or identity["worktree_dirty"]:
+        raise ValueError("release checkout must match the workflow revision")
+    tag = identity["tag"]
+    if event == "workflow_dispatch" and unsigned and tag is None:
+        return "unsigned"
+    if not official or not protected or not on_main:
+        raise ValueError("signed releases require a protected ref in the official repository on origin/main")
+    if event == "push" and tag is not None and ref == f"refs/tags/{tag}" and not unsigned:
+        return release_channel(identity["version"], tag)
+    if event == "workflow_dispatch" and tag is None and ref == "refs/heads/main" and not unsigned:
+        return release_channel(identity["version"])
+    raise ValueError("unsupported release workflow event or ref")
+
+
+def check_workflow_ref(unsigned):
+    identity = release_identity()
+    ref = os.environ.get("GITHUB_REF")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    on_main = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", identity["git_commit"], "refs/remotes/origin/main"],
+        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    return validate_workflow_ref(
+        identity, unsigned=unsigned, official=os.environ.get("GITHUB_REPOSITORY") == OFFICIAL_REPO,
+        protected=os.environ.get("GITHUB_REF_PROTECTED") == "true", event=event, ref=ref,
+        sha=os.environ.get("GITHUB_SHA"), on_main=on_main,
+    )
+
+
 def release_identity():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     tag = os.environ.get("GITHUB_REF_NAME") if os.environ.get("GITHUB_REF_TYPE") == "tag" else None
-    if tag is not None and tag != f"v{version}":
-        raise ValueError(f"release tag {tag} must match Cargo version v{version}")
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" and not tag:
+        raise ValueError("release tag is missing")
+    release_channel(version, tag)
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT))
     if os.environ.get("GITHUB_ACTIONS") == "true" and dirty:
         raise ValueError("a CI release requires a clean checkout")
@@ -129,6 +182,7 @@ def smoke_test(archive, checksum, version, exe):
             "XDG_RUNTIME_DIR": str(scratch),
             "CLAUDE_CONFIG_DIR": str(home / ".claude"),
             "CODEX_HOME": str(home / ".codex"),
+            "TRACTION_CODEX_EXTRA_HOMES": "",
             "OPENCODE_DB": ":memory:",
         }
         for binary in (cli, daemon_bin):
@@ -313,19 +367,24 @@ def package_release(system, credentials, bin_dir, output, client_name, server_na
     return checksums, signing
 
 
-def build(target, output, *, require_signing=False):
+def build(target, output, *, signing="unsigned"):
     system, arch = TARGETS[target]
     machine = platform.machine().lower()
     machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
     if (platform.system(), machine) != (system, arch):
         raise ValueError(f"{target} requires a native {system} {arch} runner")
+    identity = release_identity()
+    policy = signing_policy(identity, signing)
     credentials = release_signing.take_credentials(system)
     seed = os.environ.pop("TRACTION_CI_SIGNING_SEED", "")
-    if require_signing and not seed:
+    if policy != "unsigned" and not seed:
         raise release_signing.SigningError("TRACTION_CI_SIGNING_SEED is required")
-    if require_signing and system in SIGNED_PLATFORMS and not credentials:
+    if policy == "stable" and system in SIGNED_PLATFORMS and not credentials:
         raise release_signing.SigningError(f"native signing credentials are required on {system}")
-    identity = release_identity()
+    if policy != "stable" and credentials:
+        raise release_signing.SigningError("native signing credentials are only used by the stable channel")
+    if policy == "unsigned" and seed:
+        raise release_signing.SigningError("unsigned rehearsals must run without the CI signing seed")
     version = identity["version"]
     output.mkdir(parents=True)
     exe = ".exe" if system == "Windows" else ""
@@ -367,6 +426,7 @@ def build(target, output, *, require_signing=False):
     smoke_test(output / client_name, checksums[client_name], version, exe)
     evidence = {
         **identity,
+        "signing_policy": policy,
         "target": target,
         "os": system,
         "os_version": platform.mac_ver()[0] if system == "Darwin" else platform.version(),
@@ -447,9 +507,75 @@ def verify_archive_legal(path, identity):
         raise ValueError(f"{path.name} has incomplete or mismatched source and license notices")
 
 
-def assemble(identity, downloads, output, source_archive, *, require_signing=False):
+def release_provenance(record, identity, target, policy):
+    system = TARGETS[target][0]
+    verify_signing_evidence(record, system, target)
+    if policy == "unsigned":
+        if record["daemon_build_provenance"]["state"] != "self_built":
+            raise ValueError(f"unexpected signing evidence for unsigned rehearsal on {target}")
+        return None
+    expected_platform = (
+        SIGNED_PLATFORMS[system][0] if policy == "stable" and system in SIGNED_PLATFORMS
+        else "not_applicable" if system == "Linux" else "not_performed"
+    )
+    provenance = record["daemon_build_provenance"]
+    if record["platform_signing"] != expected_platform or provenance["state"] != "ci_signed":
+        raise ValueError(f"required signing evidence missing for {target}")
+    statement = provenance.get("statement", {})
+    if (
+        (statement.get("version"), statement.get("git_commit"), statement.get("target_triple"))
+        != (identity["version"], identity["git_commit"], target)
+        or not re.fullmatch("[a-f0-9]{128}", statement.get("signature", ""))
+    ):
+        raise ValueError(f"invalid build statement for {target}")
+    return statement
+
+
+def verify_build_statements(statements):
+    key = os.environ.get("TRACTION_CI_SIGNING_PUBLIC_KEY", "")
+    if not re.fullmatch("[a-f0-9]{64}", key):
+        raise release_signing.SigningError("TRACTION_CI_SIGNING_PUBLIC_KEY is required")
+    subprocess.run(
+        ["cargo", "run", "--locked", "-q", "-p", "traction-core", "--bin", "traction-sign-build",
+         "--", "--verify", key], cwd=ROOT, input=json.dumps(statements), text=True, check=True,
+    )
+
+
+def publication_flags(identity, directory, fingerprint):
+    if identity["tag"] is None or identity["worktree_dirty"]:
+        raise ValueError("publication requires a clean tagged revision")
+    channel = release_channel(identity["version"], identity["tag"])
+    release_signing.verify_manifest(directory, fingerprint)
+    sums = {}
+    for line in (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        match = re.fullmatch(r"([a-f0-9]{64})  ([a-zA-Z0-9_.+-]+)", line)
+        if not match or match[2] in sums:
+            raise ValueError("invalid or duplicate checksum entry")
+        sums[match[2]] = match[1]
+    names = {name for target in TARGETS for name in archive_names(identity["version"], target)}
+    expected = names | {"release.json", "LICENSE", "NOTICE", "traction.rb",
+                        source_name(identity["git_commit"]), *INSTALLERS}
+    if sums.keys() != expected:
+        raise ValueError("release checksum entries do not match the expected assets")
+    for name, digest in sums.items():
+        verify_checksum(directory / name, digest)
+    manifest = json.loads((directory / "release.json").read_bytes())
+    if (any(manifest[key] != value for key, value in identity.items())
+            or manifest.get("signing_policy") != channel):
+        raise ValueError("assembled release identity or signing policy does not match the tag")
+    records = {record["target"]: record for record in manifest["targets"]}
+    if len(manifest["targets"]) != len(TARGETS) or records.keys() != TARGETS.keys():
+        raise ValueError("release targets missing or duplicated")
+    statements = [release_provenance(record, identity, target, channel) for target, record in records.items()]
+    verify_build_statements(statements)
+    return "--prerelease --latest=false" if channel == "beta" else ""
+
+
+def assemble(identity, downloads, output, source_archive, *, signing="unsigned"):
+    policy = signing_policy(identity, signing)
     output.mkdir(parents=True)
     records = []
+    statements = []
     checksums = {}
     for target in TARGETS:
         source = downloads / f"{ARTIFACT_PREFIX}{target}"
@@ -459,13 +585,11 @@ def assemble(identity, downloads, output, source_archive, *, require_signing=Fal
         if ((record["os"], record["architecture"]) != TARGETS[target]
                 or record["authenticated_cli_smoke"] != "passed"):
             raise ValueError(f"missing native smoke evidence for {target}")
-        verify_signing_evidence(record, TARGETS[target][0], target)
-        system = TARGETS[target][0]
-        if require_signing and (
-            (system in SIGNED_PLATFORMS and record["platform_signing"] != SIGNED_PLATFORMS[system][0])
-            or record["daemon_build_provenance"]["state"] != "ci_signed"
-        ):
-            raise ValueError(f"required signing evidence missing for {target}")
+        if record.get("signing_policy", "unsigned") != policy:
+            raise ValueError(f"signing policy mismatch for {target}")
+        statement = release_provenance(record, identity, target, policy)
+        if statement is not None:
+            statements.append(statement)
         names = archive_names(identity["version"], target)
         if set(record["sha256"]) != set(names):
             raise ValueError(f"unexpected archive names for {target}")
@@ -477,6 +601,9 @@ def assemble(identity, downloads, output, source_archive, *, require_signing=Fal
             shutil.copyfile(archive, output / name)
         records.append(record)
 
+    if statements:
+        verify_build_statements(statements)
+
     name = source_name(identity["git_commit"])
     verify_source(source_archive, identity["git_commit"])
     shutil.copyfile(source_archive, output / name)
@@ -486,7 +613,7 @@ def assemble(identity, downloads, output, source_archive, *, require_signing=Fal
     checksums[name] = sha256(output / name)
     manifest = output / "release.json"
     manifest.write_text(json.dumps({
-        **identity, "targets": records, "corresponding_source": {"archive": name, "sha256": checksums[name]},
+        **identity, "signing_policy": policy, "targets": records, "corresponding_source": {"archive": name, "sha256": checksums[name]},
     }, indent=2) + "\n", encoding="utf-8")
     checksums[manifest.name] = sha256(manifest)
     for name in INSTALLERS:
@@ -508,17 +635,19 @@ def main():
     native = commands.add_parser("build", help="build and smoke-test one native target")
     native.add_argument("target", choices=TARGETS)
     native.add_argument("output", type=Path)
-    native.add_argument("--require-signing", action="store_true")
+    native.add_argument("--signing", choices=("signed", "unsigned"), default="unsigned")
     collect = commands.add_parser("assemble", help="verify and collect all four target artifacts")
     collect.add_argument("downloads", type=Path)
     collect.add_argument("output", type=Path)
-    collect.add_argument("--require-signing", action="store_true")
-    for name in ("sign-manifest", "verify-manifest"):
+    collect.add_argument("--signing", choices=("signed", "unsigned"), default="unsigned")
+    ref = commands.add_parser("check-ref")
+    ref.add_argument("--unsigned", action="store_true")
+    for name in ("sign-manifest", "verify-manifest", "check-publication"):
         commands.add_parser(name).add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "build":
         try:
-            build(args.target, args.output, require_signing=args.require_signing)
+            build(args.target, args.output, signing=args.signing)
         except release_signing.SigningError as error:
             parser.exit(1, f"release signing: {error}\n")
     elif args.command == "assemble":
@@ -526,7 +655,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="tr-source-asset-") as work:
             source = Path(work) / source_name(identity["git_commit"])
             build_source(identity["git_commit"], source)
-            assemble(identity, args.downloads, args.output, source, require_signing=args.require_signing)
+            assemble(identity, args.downloads, args.output, source, signing=args.signing)
+    elif args.command == "check-ref":
+        print(check_workflow_ref(args.unsigned))
     else:
         fingerprint = os.environ.get("TRACTION_RELEASE_GPG_FINGERPRINT", "")
         try:
@@ -535,6 +666,9 @@ def main():
                 if not key:
                     raise release_signing.SigningError("TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64 is required")
                 release_signing.sign_manifest(args.output, fingerprint, key)
+            elif args.command == "check-publication":
+                check_workflow_ref(False)
+                print(publication_flags(release_identity(), args.output, fingerprint))
             else:
                 release_signing.verify_manifest(args.output, fingerprint)
         except release_signing.SigningError as error:

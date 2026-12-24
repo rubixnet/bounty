@@ -1,10 +1,14 @@
-//! Read-only installation diagnostics. Reports contain only fixed strings.
+//! Read-only installation diagnostics. Reports omit configuration values and content.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -56,17 +60,54 @@ pub(crate) enum SyncState {
 
 pub(crate) struct RuntimeChecks {
     pub(crate) claude_tail: Option<watch::Receiver<WatchState>>,
-    pub(crate) codex_tail: Option<watch::Receiver<WatchState>>,
+    pub(crate) codex_sources: Vec<CodexSourceCheck>,
     pub(crate) opencode_poll: Option<watch::Receiver<WatchState>>,
     pub(crate) presence: Option<watch::Receiver<TelemetryTier>>,
     pub(crate) sync: Option<watch::Receiver<SyncState>>,
     pub(crate) capture: bool,
 }
 
+pub(crate) enum CodexSourceCheck {
+    Live {
+        watch: watch::Receiver<WatchState>,
+        last_processed: Arc<AtomicI64>,
+    },
+    Unavailable,
+    Unsafe,
+    Duplicate,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct CodexSourceReport {
+    source: usize,
+    watch: WatchState,
+    discovery: CodexDiscovery,
+    last_processed_ms: Option<i64>,
+    evidence: CodexEvidence,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CodexDiscovery {
+    Discovered,
+    Unsafe,
+    Duplicate,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CodexEvidence {
+    Pending,
+    NoEvidenceYet,
+    Processed,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Snapshot {
     claude_tail: WatchState,
     codex_tail: WatchState,
+    #[serde(default)]
+    codex_sources: Vec<CodexSourceReport>,
     opencode_poll: WatchState,
     presence: Option<TelemetryTier>,
     sync: SyncState,
@@ -85,9 +126,53 @@ impl RuntimeChecks {
             rx.has_changed().ok().map(|_| *rx.borrow())
         }
 
+        let codex_sources: Vec<_> = self
+            .codex_sources
+            .iter()
+            .enumerate()
+            .map(|(i, check)| {
+                let (watch, discovery, last_processed_ms) = match check {
+                    CodexSourceCheck::Live {
+                        watch,
+                        last_processed,
+                    } => {
+                        let ms = last_processed.load(Ordering::Relaxed);
+                        (
+                            live(watch).unwrap_or(WatchState::Unavailable),
+                            CodexDiscovery::Discovered,
+                            (ms > 0).then_some(ms),
+                        )
+                    }
+                    CodexSourceCheck::Unavailable => {
+                        (WatchState::Unavailable, CodexDiscovery::Discovered, None)
+                    }
+                    CodexSourceCheck::Unsafe => {
+                        (WatchState::Unavailable, CodexDiscovery::Unsafe, None)
+                    }
+                    CodexSourceCheck::Duplicate => {
+                        (WatchState::Disabled, CodexDiscovery::Duplicate, None)
+                    }
+                };
+                let evidence = match (watch, last_processed_ms) {
+                    (_, Some(_)) => CodexEvidence::Processed,
+                    (WatchState::Ready, None) => CodexEvidence::NoEvidenceYet,
+                    _ => CodexEvidence::Pending,
+                };
+                CodexSourceReport {
+                    source: i + 1,
+                    watch,
+                    discovery,
+                    last_processed_ms,
+                    evidence,
+                }
+            })
+            .collect();
         Snapshot {
             claude_tail: tail(&self.claude_tail),
-            codex_tail: tail(&self.codex_tail),
+            codex_tail: codex_sources
+                .first()
+                .map_or(WatchState::Disabled, |source| source.watch),
+            codex_sources,
             opencode_poll: tail(&self.opencode_poll),
             presence: self.presence.as_ref().and_then(live),
             sync: self
@@ -188,6 +273,7 @@ impl Finding {
 struct Report {
     schema_version: u8,
     checks: Vec<Finding>,
+    codex_sources: Vec<CodexSourceReport>,
 }
 
 impl Report {
@@ -207,6 +293,14 @@ impl Report {
                     check.status.as_str(),
                     check.code,
                     check.guidance
+                );
+            }
+            for source in &self.codex_sources {
+                let _ = writeln!(
+                    text,
+                    "Codex source {} {}",
+                    source.source,
+                    serde_json::to_string(source).expect("source report serializes")
                 );
             }
             text
@@ -287,6 +381,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Outcome {
     let mut report = Report {
         schema_version: 1,
         checks: Vec::new(),
+        codex_sources: Vec::new(),
     };
     let Some(invocation) = Invocation::parse(&args) else {
         let usage = "Run 'traction doctor --help' for usage.";
@@ -326,6 +421,43 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Outcome {
     report.checks.push(Finding::new("unix_bus", bus.socket));
     let runtime = bus.runtime;
 
+    report.codex_sources = match runtime.as_ref() {
+        Some(snapshot) => snapshot.codex_sources.clone(),
+        None => crate::codex::discover(&config)
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let (watch, discovery) = match source {
+                    crate::codex::Discovered::Root(_) => {
+                        (WatchState::Unavailable, CodexDiscovery::Discovered)
+                    }
+                    crate::codex::Discovered::Unsafe => {
+                        (WatchState::Unavailable, CodexDiscovery::Unsafe)
+                    }
+                    crate::codex::Discovered::Duplicate => {
+                        (WatchState::Disabled, CodexDiscovery::Duplicate)
+                    }
+                };
+                CodexSourceReport {
+                    source: i + 1,
+                    watch,
+                    discovery,
+                    last_processed_ms: None,
+                    evidence: CodexEvidence::Pending,
+                }
+            })
+            .collect(),
+    };
+    if config.codex_config_unreadable {
+        report.checks.push(Finding::new(
+            "codex_config",
+            (
+                Error,
+                "codex_config_unreadable",
+                "Check the profile's codex-homes.json format and permissions.",
+            ),
+        ));
+    }
     let install = InstallChecks::read(
         &config,
         #[cfg(windows)]

@@ -271,6 +271,19 @@ jobs:
         run: |
           (cd apps/web && node --test scripts/standalone.test.mjs)
           cargo test -p traction-server --test landing -- --include-ignored --nocapture
+      - name: Exercise the standalone Workbench in Chromium
+        timeout-minutes: 6
+        working-directory: apps/web
+        env:
+          TRACTION_WORKBENCH_EVIDENCE: ${{ runner.temp }}/workbench-checks
+        run: node scripts/workbench.test.mjs --checks-only
+      - name: Save standalone Workbench failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-checks-failure-${{ github.sha }}
+          path: ${{ runner.temp }}/workbench-checks/*.png
+          if-no-files-found: ignore
       - name: Test browser sign-in, Project controls and the live dashboard
         timeout-minutes: 10
         run: cargo test -p traction-server --features local-oidc --test browser_oidc -- --ignored --nocapture --test-threads=1

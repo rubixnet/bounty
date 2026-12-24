@@ -235,6 +235,9 @@ def exercise_upgrade(fixtures, root, tag, command, env, data, cli, daemon_pids, 
         persistent = [*config_files, data / "signing.key", data / "signing.pub", data / "daemon.token",
                       data / "device.secret", data / "server.url", data / "server.token", data / "server.key_id",
                       data / "exports/upgrade.traction-bundle", *(data / "vault").iterdir()]
+        codex_config = data / "codex-homes.json"
+        if codex_config.is_file():
+            persistent.append(codex_config)
         original_state = {path: sha256(path) for path in persistent}
         offsets = read_data(data, 'SELECT harness_id, path, "offset" FROM transcript_offset ORDER BY 1,2')
         events = read_data(data, "SELECT event_id FROM project_event ORDER BY event_id")

@@ -38,7 +38,7 @@ Set `TRACTION_AXUM_PORT` to Axum’s loopback port when it differs from 8080. Ne
 
 Account sign-in starts at `/sign-in` and uses the registered Hack Club redirect URI `<public_url>/auth/callback`. Axum sets a 30-minute host-only session and returns the browser to `/dashboard`. Axum authenticates the initial page and the browser’s subsequent dashboard reads and SSE connection. Set `public_url` to the exact browser origin for same-origin dashboard reads and CSRF-protected sign-out. Device Pairing and reviewer sign-in retain their own entry points.
 
-Deploy only after `build:release` succeeds. The four [install commands](releases.md) download directly from the GitHub release for the Cargo workspace tag. Keep earlier tagged assets unchanged so copied commands keep working after web upgrades. The build compares the published installers with the matching source files, checks the release revision, verifies the installers, metadata, four client archives and Homebrew cask against the published `SHA256SUMS`, and checks both macOS URLs and hashes in the cask. The release workflow checks the rendered links against assembled candidate bytes before publication and verifies the actual GitHub downloads after publication. The packaged site and the Axum Reviewer UI link to the exact source archive for their build revision. The public origin serves the AGPLv3 license and notices. Publish the corresponding-source archive with the binaries and keep it available for as long as that revision is distributed or served. For a modified deployment, publish its own source archive and set `TRACTION_CORRESPONDING_SOURCE_URL` to its revision-addressed HTTPS archive before building both the production web app and `traction-server`. [Source distribution policy](source-distribution.md)
+Set the independently obtained `TRACTION_RELEASE_GPG_FINGERPRINT` before running `build:release`. Deploy only after `build:release` succeeds on the exact release commit. The four [install commands](releases.md) download directly from the GitHub release for the Cargo workspace tag. Keep earlier tagged assets unchanged so copied commands keep working after web upgrades. The build compares the published installers with the matching source files, checks the release revision and detached OpenPGP signature, verifies the installers, metadata, eight native archives and Homebrew cask against the published `SHA256SUMS`, and checks both macOS URLs and hashes in the cask. The release workflow checks the rendered links against assembled candidate bytes before publication and verifies the actual GitHub downloads after publication. The packaged site and the Axum Reviewer UI link to the exact source archive for their build revision. The public origin serves the AGPLv3 license and notices. Publish the corresponding-source archive with the binaries and keep it available for as long as that revision is distributed or served. For a modified deployment, publish its own source archive and set `TRACTION_CORRESPONDING_SOURCE_URL` to its revision-addressed HTTPS archive before building both the production web app and `traction-server`. [Source distribution policy](source-distribution.md)
 
 To test from the repository root after `npm ci`, run `npm exec -- playwright install chromium --only-shell` then `npm test -w apps/web`. This builds the package and runs Chromium through the real Axum router on ephemeral loopback ports. A loopback release mirror checks the copied command across upgrades without executing the installer. Set `TRACTION_TEST_DATABASE_URL` to a disposable PostgreSQL 17 instance with database creation privileges and `TRACTION_REQUIRE_DB=1` to require the signed-in reviewer check. Without a database, the anonymous check still runs.
 
@@ -246,3 +246,32 @@ Use the [Step 6 mixed-load workflow and deployed fixture procedure](mixed-load.m
 Reproduce the [cost gate](step-6-cost.md#reproduce-the-gate) with the matching CI reports and priced-host measurements before public signup. The maximum is **$300 normal and $500 peak in any modeled billing month**, including the month with full setup and annual domain charges. Compare the actual quote, taxes, currency and account fees with the [production billing requirements](step-6-cost.md#production-billing-requirements).
 
 Confirm the R2 storage and request controls and the email quota and overage settings before opening access. The existing Jev spend limit applies to Jev usage. A calculator pass and Cloudflare budget alerts alone leave pay-as-you-go charges able to exceed the modeled amount.
+
+
+### Private pilot and recovery
+
+After approval, use a dedicated Ubuntu x86-64 host and a pilot-only network
+or access list. Route Caddy to Axum and keep Next.js and PostgreSQL 17
+private. Register the pilot HTTPS callback with Hack Club and verify the
+live issuer endpoints in the operator session. Configure the pilot GitHub App
+for a consenting public fixture repository and allowlist the reviewer
+accounts explicitly. Keep provider credentials out of the checkout and
+use a private R2 bucket scoped to this pilot. Confirm both access grants
+and denials in fresh browser sessions.
+
+Create a consistent `pg_dump -Fc` backup. Make a second disposable
+database, restore with `pg_restore --single-transaction --exit-on-error`,
+and verify schema, user and Work Bucket counts and access against the
+restored copy. Test one consented test Archive and its R2 object against the
+restored database. Record backup and restore time, revision, checksums and
+recovery limits without including object keys, account names or secrets.
+Keep the measured 200 and 765 offered req/s fixture stages away from pilot
+participants and their database and bucket.
+
+On an isolated device profile, walk through the verified published
+installer, sign-in, Pairing, short and longer multi-Project work, settled
+totals, public-repository linking, public withdrawal, opt-out, redaction,
+submission and allowed reviewer access. Capture the relevant revision,
+hardware, Telemetry Tier, durations and evidence limits. Keep personal
+history separate. Any external event submission requires later owner
+approval of both destinations and the exact evidence.

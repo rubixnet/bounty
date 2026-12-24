@@ -73,6 +73,10 @@ const MIGRATIONS: &[&str] = &[
      INSERT INTO capture_slot SELECT nonce_id, max(scheduled_at_ms) FROM frame
      WHERE trigger = 'scheduled' AND nonce_id IS NOT NULL AND scheduled_at_ms IS NOT NULL GROUP BY nonce_id;",
     MIGRATION_20,
+    "CREATE TABLE codex_primary_source (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+        source_key TEXT NOT NULL
+    ) STRICT;",
 ];
 
 /// Step 1b: schema room on `schema_version: 1`, the Project registry and
@@ -806,6 +810,8 @@ pub enum WriteOp {
     /// A tailer's first-ever start and the offsets (each file's end) of
     /// the logs that existed before it. A replay keeps the first.
     TailerStart(TailerStartRow),
+    /// Binds the historical codex-cli offset namespace to its original root.
+    CodexPrimarySource(String),
     /// Drops the offset row of a log that disappeared.
     ForgetOffset(OffsetKey),
     /// Starts a daemon run (`last_alive_ms` starts at `started_ms`).
@@ -916,6 +922,7 @@ impl WriteOp {
             | Self::PauseEnd(_)
             | Self::DevicePause(_)
             | Self::TailerStart(_)
+            | Self::CodexPrimarySource(_)
             | Self::ForgetOffset(_)
             | Self::RunStart(_)
             | Self::HookRun(_)
@@ -957,8 +964,8 @@ pub struct HookRunRow {
 /// One `transcript_offset` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptOffset {
-    /// The Harness whose tailer owns the row.
-    pub harness_id: HarnessId,
+    /// The local tail source whose worker owns the row.
+    pub source_key: String,
     pub path: String,
     pub file_identity: String,
     pub offset: i64,
@@ -1005,14 +1012,14 @@ pub fn load_poll_cursors(conn: &Connection) -> rusqlite::Result<Vec<PollCursor>>
 /// See [`WriteOp::ForgetOffset`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffsetKey {
-    pub harness_id: HarnessId,
+    pub source_key: String,
     pub path: String,
 }
 
 /// See [`WriteOp::TailerStart`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailerStartRow {
-    pub harness_id: HarnessId,
+    pub source_key: String,
     pub started_ms: i64,
     pub offsets: Vec<TranscriptOffset>,
 }
@@ -1027,9 +1034,26 @@ pub struct TailerState {
 
 /// Loads the [`TailerState`] of `harness`'s tailer.
 pub fn load_tailer_state(conn: &Connection, harness: HarnessId) -> rusqlite::Result<TailerState> {
+    load_tailer_source(conn, harness.as_str())
+}
+
+pub(crate) fn codex_primary_source(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row("SELECT source_key FROM codex_primary_source", [], |row| {
+        row.get(0)
+    })
+    .optional()
+}
+
+pub(crate) fn load_tailer_source(
+    conn: &Connection,
+    source_key: &str,
+) -> rusqlite::Result<TailerState> {
+    // The historical harness_id column holds opaque local source keys. Keep
+    // the existing names and primary keys so old rows still resume in place.
     let started_ms = match conn.query_row(
         "SELECT started_ms FROM transcript_tailer_start WHERE harness_id = ?1",
-        [harness.as_str()],
+        [source_key],
         |row| row.get(0),
     ) {
         Ok(ms) => Some(ms),
@@ -1041,9 +1065,9 @@ pub fn load_tailer_state(conn: &Connection, harness: HarnessId) -> rusqlite::Res
          WHERE harness_id = ?1",
     )?;
     let offsets = stmt
-        .query_map([harness.as_str()], |row| {
+        .query_map([source_key], |row| {
             Ok(TranscriptOffset {
-                harness_id: harness,
+                source_key: source_key.to_owned(),
                 path: row.get(0)?,
                 file_identity: row.get(1)?,
                 offset: row.get(2)?,
@@ -1347,7 +1371,7 @@ pub fn apply_batch_with(
                         "INSERT OR IGNORE INTO transcript_tailer_start (harness_id, started_ms)
                          VALUES (?1, ?2)",
                     )?
-                    .execute(params![start.harness_id.as_str(), start.started_ms])?;
+                    .execute(params![start.source_key, start.started_ms])?;
                 // A replay (the first start already stored) keeps the
                 // offsets stored since.
                 if inserted == 1 {
@@ -1356,11 +1380,17 @@ pub fn apply_batch_with(
                     }
                 }
             }
+            WriteOp::CodexPrimarySource(key) => {
+                tx.execute(
+                    "INSERT OR IGNORE INTO codex_primary_source VALUES (1, ?1)",
+                    [key],
+                )?;
+            }
             WriteOp::ForgetOffset(key) => {
                 tx.prepare_cached(
                     "DELETE FROM transcript_offset WHERE harness_id = ?1 AND path = ?2",
                 )?
-                .execute(params![key.harness_id.as_str(), key.path])?;
+                .execute(params![key.source_key, key.path])?;
             }
             WriteOp::RunStart(run) => {
                 tx.prepare_cached(
@@ -1820,7 +1850,7 @@ fn upsert_offset(conn: &Connection, row: &TranscriptOffset) -> rusqlite::Result<
             updated_ms = excluded.updated_ms",
     )?
     .execute(params![
-        row.harness_id.as_str(),
+        row.source_key,
         row.path,
         row.file_identity,
         row.offset,
@@ -2208,7 +2238,7 @@ mod tests {
         assert_eq!(
             claude.offsets,
             vec![TranscriptOffset {
-                harness_id: HarnessId::ClaudeCode,
+                source_key: HarnessId::ClaudeCode.as_str().to_owned(),
                 path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
                 file_identity: "1:2".to_owned(),
                 offset: 42,
@@ -2221,12 +2251,12 @@ mod tests {
 
         // The same path under another Harness is a separate row, and each
         // Harness's first start is its own.
-        let start = |harness_id| {
+        let start = |harness_id: HarnessId| {
             WriteOp::TailerStart(TailerStartRow {
-                harness_id,
+                source_key: harness_id.as_str().to_owned(),
                 started_ms: 2000,
                 offsets: vec![TranscriptOffset {
-                    harness_id,
+                    source_key: harness_id.as_str().to_owned(),
                     path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
                     file_identity: "9:9".to_owned(),
                     offset: 7,
@@ -2248,7 +2278,7 @@ mod tests {
         assert_eq!((codex.started_ms, codex.offsets[0].offset), (Some(2000), 7));
 
         let forget = WriteOp::ForgetOffset(OffsetKey {
-            harness_id: HarnessId::CodexCli,
+            source_key: HarnessId::CodexCli.as_str().to_owned(),
             path: "/home/u/.claude/projects/-code/s.jsonl".to_owned(),
         });
         apply_batch(&mut conn, &[forget]).expect("forget");

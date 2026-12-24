@@ -2,6 +2,7 @@
 
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,10 +10,11 @@ import sys
 import tempfile
 
 from release_source import source_name, verify_source
+from release_signing import SigningError, verify_manifest
 
 from release import (
     INSTALLERS, RELEASE_DOWNLOADS, ROOT, TARGETS, archive_names, homebrew_cask,
-    release_identity, verify_checksum,
+    release_channel, release_identity, release_provenance, verify_checksum,
 )
 
 
@@ -73,6 +75,9 @@ def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLO
     version = identity["version"]
     tag = f"v{version}"
     source = source_name(identity["git_commit"])
+    published = local_release is None and base == RELEASE_DOWNLOADS
+    if published and identity["worktree_dirty"]:
+        raise ValueError("published download verification requires a clean checkout")
     urls = installer_urls(html, base, tag, source)
     with tempfile.TemporaryDirectory() as work:
         def download(name):
@@ -90,8 +95,13 @@ def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLO
                 raise ValueError(f"cannot download {tag}/{name}: {result.stderr.strip()}")
             return path
 
+        sums_file = download("SHA256SUMS")
+        if published:
+            download("traction-release-key.gpg")
+            download("SHA256SUMS.asc")
+            verify_manifest(Path(work), os.environ.get("TRACTION_RELEASE_GPG_FINGERPRINT", ""))
         sums = {}
-        for line in download("SHA256SUMS").read_text(encoding="ascii").splitlines():
+        for line in sums_file.read_text(encoding="ascii").splitlines():
             match = re.fullmatch(r"([0-9a-f]{64})  ([\w.+-]+)", line)
             if not match or match[2] in sums:
                 raise ValueError("invalid or duplicate SHA256SUMS entry")
@@ -109,6 +119,13 @@ def verify_landing(identity, html, scripts=ROOT / "scripts", base=RELEASE_DOWNLO
             identity["tag"] if local_release is not None else tag, version, identity["git_commit"]
         ):
             raise ValueError(f"published release does not match {tag} at this revision")
+
+        if published:
+            channel = release_channel(version, tag)
+            if metadata.get("signing_policy") != channel:
+                raise ValueError("published release signing policy does not match the tag")
+            for record in metadata["targets"]:
+                release_provenance(record, metadata, record["target"], channel)
 
         for name in INSTALLERS:
             if verified(name).read_bytes() != (scripts / name).read_bytes():
@@ -159,6 +176,6 @@ if __name__ == "__main__":
         local = Path(sys.argv[1]) if len(sys.argv) == 2 else None
         verify_landing(identity, sys.stdin.buffer.read().decode("utf-8"), local_release=local)
         verify_web_source_links()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, SigningError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Landing release verification failed: {error}") from error
     print(f"Verified landing downloads for v{identity['version']} at {identity['git_commit']}")

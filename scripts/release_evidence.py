@@ -3,10 +3,12 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 
-from release import (INSTALLERS as INSTALLER_FILES, ROOT, TARGETS, archive_names,
-                     verify_archive_legal, verify_checksum, verify_signing_evidence)
+from release import (INSTALLERS as INSTALLER_FILES, ROOT, TARGETS, archive_names, release_channel,
+                     release_provenance, verify_archive_legal, verify_checksum, verify_signing_evidence)
+from release_signing import verify_manifest
 from release_source import source_name, verify_source
 
 SYSTEMS = {"ubuntu-latest": "linux", "macos-latest": "macos", "windows-latest": "windows"}
@@ -14,7 +16,7 @@ CI_CHECKS = {
     "rust": ["format", "clippy", "workspace-tests"],
     "design": ["design-lint", "design-tests"],
     "plugin": ["plugin-tests", "plugin-typecheck"],
-    "web": ["postgres-tests", "typecheck", "standalone-build", "landing-reviewer",
+    "web": ["postgres-tests", "typecheck", "standalone-build", "landing-reviewer", "workbench-checks",
             "production-issuer-rejection", "local-issuer", "authenticated-sse", "mixed-visibility-svg",
             "mixed-load-smoke"],
     "budget": ["tray-format", "tray-clippy", "tray-tests-real-daemon", "idle-budget"],
@@ -81,6 +83,11 @@ def verify_release(directory, commit):
     release = directory / f"traction-release-{commit}"
     manifest = read(release / "release.json")
     require(manifest["git_commit"] == commit and manifest["worktree_dirty"] is False, "release revision mismatch")
+    policy = manifest.get("signing_policy", "unsigned")
+    signed = policy != "unsigned"
+    if signed:
+        require(policy == release_channel(manifest["version"], manifest["tag"]), "release signing channel mismatch")
+        verify_manifest(release, os.environ.get("TRACTION_RELEASE_GPG_FINGERPRINT", ""))
     sums = {}
     for line in (release / "SHA256SUMS").read_text(encoding="ascii").splitlines():
         checksum, name = line.split("  ")
@@ -108,7 +115,10 @@ def verify_release(directory, commit):
                 f"missing native smoke or verified archive for {target}")
         require(record["daemon_build_provenance"]["state"] in ("self_built", "ci_signed"),
                 f"missing build provenance for {target}")
-        verify_signing_evidence(record, record["os"], target)
+        if signed:
+            release_provenance(record, manifest, target, policy)
+        else:
+            verify_signing_evidence(record, record["os"], target)
         for name in archive_names(version, target):
             verify_archive_legal(release / name, manifest)
 
@@ -137,7 +147,8 @@ def verify_release(directory, commit):
     require(offer == {"git_commit": commit, "source": manifest["corresponding_source"],
                       "verification": "rendered links and assembled bytes"},
             "missing source and installer link verification")
-    return {"source": manifest["corresponding_source"], "targets": targets, "installers": checks}
+    return {"source": manifest["corresponding_source"], "targets": targets, "installers": checks,
+            "signing_policy": policy, "manifest_signature_verified": signed}
 
 
 def main():

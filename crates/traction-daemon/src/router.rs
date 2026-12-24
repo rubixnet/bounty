@@ -891,13 +891,13 @@ impl Router {
                         if age > t3::LIVE_LOG_MS {
                             return None;
                         }
+                        let harness = match event.harness_id? {
+                            HarnessId::CodexDesktop => HarnessId::CodexCli,
+                            harness => harness,
+                        };
                         let (parent, first_proven_ms) = *evidence.get_or_insert_with(|| {
                             (
-                                t3::log_ancestor(
-                                    log.harness_id,
-                                    &log.file_identity,
-                                    event.timestamp_ms,
-                                ),
+                                t3::log_ancestor(harness, &log.file_identity, event.timestamp_ms),
                                 event.timestamp_ms,
                             )
                         });

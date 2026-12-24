@@ -40,7 +40,7 @@ fn cookie(reply: &Reply) -> String {
 }
 
 pub(super) struct Owner {
-    cookie: String,
+    pub(super) cookie: String,
     csrf: String,
     pub(super) id: String,
 }

@@ -7,8 +7,8 @@
 
 use std::process::ExitCode;
 
-use traction_core::DeviceSigningKey;
 use traction_core::sync::SignedBuildStatement;
+use traction_core::{DeviceSigningKey, VerifyingKeyHex};
 use zeroize::Zeroizing;
 
 fn seed_from_env() -> Result<Zeroizing<[u8; 32]>, String> {
@@ -27,18 +27,31 @@ fn seed_from_env() -> Result<Zeroizing<[u8; 32]>, String> {
     Ok(seed)
 }
 
+fn signing_key() -> Result<DeviceSigningKey, String> {
+    DeviceSigningKey::from_seed(seed_from_env()?).map_err(|error| error.to_string())
+}
+
 fn run() -> Result<String, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let key = DeviceSigningKey::from_seed(seed_from_env()?).map_err(|e| e.to_string())?;
     match args.as_slice() {
-        [flag] if flag == "--public-key" => Ok(key.verifying_key().to_hex()),
+        [flag, public_key] if flag == "--verify" => {
+            let key = VerifyingKeyHex::parse(public_key).map_err(|e| e.to_string())?;
+            let statements: Vec<SignedBuildStatement> =
+                serde_json::from_reader(std::io::stdin().lock()).map_err(|_| "invalid build statements")?;
+            if statements.is_empty() || !statements.iter().all(|statement| statement.verifies_against(std::slice::from_ref(&key))) {
+                return Err("build statement signature verification failed".into());
+            }
+            Ok("Build statement signatures verified".into())
+        }
+        [flag] if flag == "--public-key" => Ok(signing_key()?.verifying_key().to_hex()),
         [version, commit, target] => {
+            let key = signing_key()?;
             let statement = SignedBuildStatement::sign(&key, version, commit, target)
                 .ok_or("a field is empty, too long or has unsupported characters")?;
             serde_json::to_string(&statement).map_err(|e| e.to_string())
         }
         _ => Err(
-            "usage: traction-sign-build <version> <git_commit> <target_triple> | --public-key"
+            "usage: traction-sign-build <version> <git_commit> <target_triple> | --public-key | --verify <public_key>"
                 .into(),
         ),
     }

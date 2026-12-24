@@ -230,6 +230,117 @@ fn debugging_fixture() -> traction_core::RollupOutput {
     )
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 17 and the local OIDC issuer"]
+async fn finalized_device_buckets_match_the_viewer_and_dashboard() {
+    use common::review_fixtures::{MIN, MINUTES, PROJECT_A, WINDOW, seed_project_a, sync_project};
+
+    let database = common::database_url().expect("set TRACTION_TEST_DATABASE_URL");
+    let now = common::review_fixtures::now_ms();
+    let clock: traction_server::app::Clock = Arc::new(|| common::review_fixtures::now_ms() * 1000);
+    let issuer = idp::serve(Arc::clone(&clock), None).await.unwrap();
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(secret.path(), idp::CLIENT_SECRET).unwrap();
+    let mut config = Config {
+        auth: idp::auth_config(&issuer, secret.path()),
+        ..Config::default()
+    };
+    config.anchor_policy.max_anchor_lag_ms = 48 * 60 * MIN;
+    let server = common::start(&database, config, Some(clock)).await;
+    let owner = Owner::login(&server).await;
+    let from = (now - (MINUTES + 20) * MIN) / WINDOW * WINDOW;
+    let to = from + MINUTES * MIN;
+    let synced = sync_project(
+        &server,
+        PROJECT_A,
+        from,
+        std::time::Duration::from_secs(24 * 3600),
+        seed_project_a,
+    )
+    .await;
+    let seconds: [i64; 4] = {
+        let db = rusqlite::Connection::open_with_flags(
+            synced.data.path().join(traction_daemon::DB_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let cursor: i64 = db
+            .query_row(
+                "SELECT max(finalized_through_ms) FROM rollup_cursor",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let from = i64::try_from(from).unwrap();
+        let to = i64::try_from(to).unwrap();
+        assert!(cursor >= to, "the comparison interval must have settled");
+        db.query_row(
+            "SELECT sum(human_active_sec), sum(agent_compute_sec), sum(idle_autonomous_sec),
+                    sum(struggle_credit_sec)
+             FROM work_bucket JOIN rollup_cursor USING (ruleset_id)
+             WHERE project_id = ?1 AND minute_start_ms >= ?2 AND minute_start_ms < ?3
+               AND minute_start_ms < finalized_through_ms",
+            (PROJECT_A, from, to),
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+        )
+        .unwrap()
+    };
+    assert!(seconds[0] > 0 && seconds[1] > 0 && seconds[3] > 0);
+    assert!(seconds[2] <= seconds[1]);
+
+    let token =
+        std::fs::read_to_string(synced.data.path().join(traction_daemon::SERVER_TOKEN_FILE))
+            .unwrap();
+    let viewer = common::http(
+        "GET",
+        format!(
+            "{}/v1/users/{}/projects/{PROJECT_A}/timeline?from_ms={from}&to_ms={to}",
+            server.base, owner.id
+        ),
+        Some(token.trim().to_owned()),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(viewer.status, 200);
+    let timeline = body(&viewer);
+    let buckets: Vec<_> = timeline["minutes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|minute| minute["work_buckets"].as_array().unwrap())
+        .collect();
+    let fields = [
+        "human_active_sec",
+        "agent_compute_sec",
+        "idle_autonomous_sec",
+        "struggle_credit_sec",
+    ];
+    assert_eq!(
+        fields.map(|field| buckets
+            .iter()
+            .map(|bucket| bucket[field].as_i64().unwrap())
+            .sum::<i64>()),
+        seconds
+    );
+
+    let dashboard = common::http(
+        "GET",
+        format!("{}/api/owner/dashboard", server.base),
+        None,
+        vec![("cookie", owner.cookie.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(dashboard.status, 200);
+    let dashboard = body(&dashboard);
+    assert_eq!(dashboard["projects"].as_array().unwrap().len(), 1);
+    for index in [0, 1, 3] {
+        assert_eq!(dashboard["totals"][fields[index]], seconds[index]);
+        assert_eq!(dashboard["projects"][0][fields[index]], seconds[index]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires packaged Next.js, PostgreSQL 17, and Chromium"]
 async fn packaged_next_dashboard_renders_and_resyncs_through_axum() {
