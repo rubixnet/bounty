@@ -291,10 +291,8 @@ class ReleaseTests(unittest.TestCase):
         # This disposable key signs only synthetic test assets.
         keyhome = self.root / "test-key"
         keyhome.mkdir(mode=0o700)
-        gpg = ["gpg", "--homedir", str(keyhome), "--batch"]
+        gpg = ["gpg", "--homedir", release_signing.gpg_path(keyhome), "--batch"]
         try:
-            # Avoid relying on an empty command-line argument reaching GPG
-            # through the Windows process argument parser.
             subprocess.run([*gpg, "--generate-key"], check=True, timeout=60, input=(
                 b"Key-Type: eddsa\nKey-Curve: ed25519\nKey-Usage: sign\n"
                 b"Name-Real: Traction Release Fixture\nExpire-Date: 1d\n"
@@ -304,7 +302,8 @@ class ReleaseTests(unittest.TestCase):
             fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
             key = base64.b64encode(subprocess.check_output([*gpg, "--export-secret-keys", fingerprint])).decode()
         finally:
-            subprocess.run(["gpgconf", "--homedir", str(keyhome), "--kill", "gpg-agent"], check=True)
+            subprocess.run(["gpgconf", "--homedir", release_signing.gpg_path(keyhome, "gpgconf"),
+                            "--kill", "gpg-agent"], check=True)
         with self.assertRaisesRegex(release_signing.SigningError, "fingerprint"):
             release_signing.sign_manifest(output, "", key)
         with self.assertRaisesRegex(release_signing.SigningError, "read release public key"):

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -73,6 +74,17 @@ def decode_secret(value, name):
         raise SigningError(f"{name} must contain single-line base64") from None
 
 
+def gpg_path(path, tool="gpg"):
+    # Git for Windows ships MSYS GnuPG. It treats a drive-letter path as
+    # relative to the checkout. Native Windows GnuPG needs the original path.
+    executable = shutil.which(tool) if os.name == "nt" else None
+    if executable:
+        cygpath = Path(executable).with_name("cygpath.exe")
+        if cygpath.is_file():
+            return native_command("convert GnuPG path", [cygpath, "-au", "--", path]).rstrip("\r\n")
+    return str(path)
+
+
 def verify_manifest(directory, fingerprint):
     if not re.fullmatch(r"[A-F0-9]{40}", fingerprint):
         raise SigningError("TRACTION_RELEASE_GPG_FINGERPRINT must be the uppercase primary key fingerprint")
@@ -80,7 +92,7 @@ def verify_manifest(directory, fingerprint):
     keyring = directory / "traction-release-key.gpg"
     with tempfile.TemporaryDirectory(prefix="tr-gpg-verify-") as home:
         keys = native_command("read release public key", [
-            "gpg", "--homedir", home, "--batch", "--with-colons", "--show-keys", keyring,
+            "gpg", "--homedir", gpg_path(home), "--batch", "--with-colons", "--show-keys", gpg_path(keyring),
         ])
         primary_fingerprints = []
         primary = False
@@ -94,8 +106,8 @@ def verify_manifest(directory, fingerprint):
         if primary_fingerprints != [fingerprint]:
             raise SigningError("release public key does not match the pinned fingerprint")
         native_command("verify detached release signature", [
-            "gpgv", "--homedir", home, "--keyring", keyring,
-            directory / "SHA256SUMS.asc", directory / "SHA256SUMS",
+            "gpgv", "--homedir", gpg_path(home, "gpgv"), "--keyring", gpg_path(keyring, "gpgv"),
+            gpg_path(directory / "SHA256SUMS.asc", "gpgv"), gpg_path(directory / "SHA256SUMS", "gpgv"),
         ])
 
 
@@ -106,19 +118,21 @@ def sign_manifest(directory, fingerprint, key):
     with tempfile.TemporaryDirectory(prefix="tr-gpg-sign-") as home:
         secret = Path(home) / "signing-key.gpg"
         secret.write_bytes(decode_secret(key, "TRACTION_RELEASE_GPG_PRIVATE_KEY_BASE64"))
-        gpg = ["gpg", "--homedir", home, "--batch"]
+        gpg = ["gpg", "--homedir", gpg_path(home), "--batch"]
         try:
-            native_command("import release signing key", [*gpg, "--import", secret])
+            native_command("import release signing key", [*gpg, "--import", gpg_path(secret)])
             native_command("sign release checksums", [
                 *gpg, "--local-user", fingerprint, "--digest-algo", "SHA256",
-                "--armor", "--detach-sign", "--output", directory / "SHA256SUMS.asc",
-                directory / "SHA256SUMS",
+                "--armor", "--detach-sign", "--output", gpg_path(directory / "SHA256SUMS.asc"),
+                gpg_path(directory / "SHA256SUMS"),
             ])
             native_command("export release public key", [
-                *gpg, "--output", directory / "traction-release-key.gpg", "--export", fingerprint,
+                *gpg, "--output", gpg_path(directory / "traction-release-key.gpg"), "--export", fingerprint,
             ])
         finally:
-            native_command("stop temporary release signing agent", ["gpgconf", "--homedir", home, "--kill", "gpg-agent"])
+            native_command("stop temporary release signing agent", [
+                "gpgconf", "--homedir", gpg_path(home, "gpgconf"), "--kill", "gpg-agent",
+            ])
     verify_manifest(directory, fingerprint)
 
 
