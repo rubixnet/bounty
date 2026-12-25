@@ -46,6 +46,9 @@ CANARY = "synthetic-private-value"
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
+        # The synthetic tagged archives are local fixtures, even when the
+        # surrounding test suite runs in a GitHub push workflow.
+        self.enterContext(patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}))
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
@@ -241,6 +244,13 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(version=version, tag=tag), self.assertRaises(ValueError):
                 release_channel(version, tag)
 
+    @patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"})
+    def test_tag_push_rejects_unsigned_assembly(self):
+        for version in ("0.1.0", "0.2.0-beta.1"):
+            identity = self.identity | {"version": version, "tag": f"v{version}"}
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "tag builds require signing"):
+                assemble(identity, self.root / "downloads", self.root / "release", self.source_fixture())
+
     def test_signed_runs_require_a_protected_official_ancestor_and_dispatch_never_publishes(self):
         identity = self.identity | {"version": "0.2.0-beta.1", "tag": "v0.2.0-beta.1"}
         context = dict(unsigned=False, official=True, protected=True, on_main=True,
@@ -283,9 +293,13 @@ class ReleaseTests(unittest.TestCase):
         keyhome.mkdir(mode=0o700)
         gpg = ["gpg", "--homedir", str(keyhome), "--batch"]
         try:
-            subprocess.run([*gpg, "--pinentry-mode", "loopback", "--passphrase", "",
-                            "--quick-generate-key", "Traction Release Fixture", "ed25519", "sign", "1d"],
-                           check=True, capture_output=True)
+            # Avoid relying on an empty command-line argument reaching GPG
+            # through the Windows process argument parser.
+            subprocess.run([*gpg, "--generate-key"], check=True, timeout=60, input=(
+                b"Key-Type: eddsa\nKey-Curve: ed25519\nKey-Usage: sign\n"
+                b"Name-Real: Traction Release Fixture\nExpire-Date: 1d\n"
+                b"%no-protection\n%commit\n"
+            ))
             listing = subprocess.check_output([*gpg, "--with-colons", "--list-secret-keys"], text=True)
             fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
             key = base64.b64encode(subprocess.check_output([*gpg, "--export-secret-keys", fingerprint])).decode()
