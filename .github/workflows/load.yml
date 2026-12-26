@@ -8,7 +8,7 @@ on:
       db_max_connections:
         description: Postgres connections in the server pool
         type: choice
-        default: "16"
+        default: "32"
         options:
           - "8"
           - "16"
@@ -19,7 +19,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TRACTION_DB_MAX_CONNECTIONS: ${{ inputs.db_max_connections || '16' }}
+  TRACTION_DB_MAX_CONNECTIONS: ${{ inputs.db_max_connections || '32' }}
   TRACTION_R2_ACCESS_KEY_ID: traction-fixture
   TRACTION_R2_SECRET_ACCESS_KEY: traction-fixture-s3-only
   TRACTION_LOAD_S3_IMAGE: ghcr.io/versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5

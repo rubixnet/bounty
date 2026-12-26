@@ -6,6 +6,103 @@ running local daemon. Use the installed `traction ingest` command or
 Project Router and SQLite WAL writer. The wire format is [Traction Event
 v1](protocol.md#2-normalized-tractionevent-payload).
 
+## Try the examples
+
+From the repository root, run either dependency-free preview with Python 3.9+
+or Node.js 22.13+. On Windows replace `python3` with `py -3`. The commands work
+in a Unix shell or PowerShell.
+
+```sh
+python3 -B scripts/community_adapter_example.py
+node examples/community-adapter/adapter.mjs
+```
+
+Each prints one synthetic JSON object without a working folder. Neither reads
+logs, starts the daemon or needs credentials. The [Python starter](../scripts/community_adapter_example.py)
+maps a session start. The [JavaScript starter](../examples/community-adapter/adapter.mjs)
+maps a completed tool call. Read the [contribution checklist](../CONTRIBUTING.md)
+before proposing a new Adapter.
+
+### Check compatibility and test delivery
+
+Community ingestion landed in [8eb81ad](https://github.com/rubixnet/bounty/commit/8eb81adab216c71b49fdef9184b4d7110967a4a6)
+after [v0.1.0](https://github.com/rubixnet/bounty/releases/tag/v0.1.0).
+Schema version 1 alone does not establish support. Check both the CLI and
+daemon revision. The simplest test uses the same executable for both.
+
+**Run the following delivery checks only inside a disposable VM with no
+personal desktop activity or profiles.** A real daemon starts its OS Presence
+Sensor even with a temporary data directory. Leave Visual Proof Mode off
+and the fixture unpaired.
+
+From source, with the pinned Rust toolchain and default Cargo target directory,
+build the `traction-daemon` binary. The example selects `.exe` on Windows.
+
+```sh
+cargo build --locked -p traction-daemon --bin traction-daemon
+node examples/community-adapter/adapter.mjs --fixture source
+```
+
+For an installed build, check the trusted `traction` on PATH first.
+
+```sh
+traction ingest --help
+```
+
+Look for `usage: traction ingest` on stderr. This revision exits 1 for that
+probe before reading stdin or opening the bus. An unknown argument means
+the installed CLI lacks the command. Use the source build in that case.
+With a compatible installation, run the same check against its binary.
+
+```sh
+node examples/community-adapter/adapter.mjs --fixture installed
+```
+
+The [fixture](../examples/community-adapter/fixture.mjs) creates a temporary
+home, isolated Harness paths and a Project. It starts its own daemon with a fresh
+`--data-dir`, `--port 0` and an explicit `--socket-path` on Unix. It passes
+those paths and the actual port to `ingest`, sends the same bytes twice via
+stdin without a shell, checks SQLite read-only, then stops the daemon and
+removes the fixture. Expect `Two requests accepted. One event stored in the
+disposable daemon.` Node may also print a warning about its built-in SQLite
+module. A normal Adapter never needs to open the database.
+
+## Which integrations work?
+
+| Status | Scope |
+|---|---|
+| Built-in | Claude Code, OpenCode and Codex CLI/Desktop. T3 Code [ancestry attribution](t3-attribution.md) tags supported child Harnesses. The [OpenCode plugin](../packages/opencode-plugin/src/traction.ts), its identity and `/v1/hooks/opencode` belong to the built-in Adapter. |
+| Community | External, opt-in helpers can submit the lifecycle signals below through `ingest` or `/v1/event` on compatible builds. The examples are synthetic. |
+| Proposed | The [sample editor proposal](../CONTRIBUTING.md#unimplemented-example-proposal) is unimplemented. |
+| Unsupported | Browser page scripts calling the daemon, reserved sources, uploading edits, presence claims and requests for Credited Time. |
+
+## Map a Harness lifecycle
+
+Subscribe to deterministic host callbacks after opt-in. A native editor helper
+can receive a small, validated message over local IPC from the extension host,
+construct a fresh allowlisted object and invoke a trusted CLI off the editor's
+critical path. Do not let workspace settings or page content choose an executable,
+arguments or bus address. Keep bearer tokens out of webviews and browser page
+scripts. Never ask a model to report what the user did.
+
+| Observed transition | Event |
+|---|---|
+| Session opens or changes working folder | `SESSION_START` or `CWD_CHANGE` with the absolute folder |
+| Human submits a prompt | `PROMPT_SUBMIT` once, without prompt text |
+| Harness asks permission | `PERMISSION_REQUEST` |
+| Tool starts, returns a result or fails | `TOOL_PRE`, then one of `TOOL_POST` or `TOOL_FAIL` |
+| Child agent starts or stops | `SUBAGENT_START` or `SUBAGENT_STOP` |
+| Turn completes or is cancelled | `TURN_END` with `end_reason` set to `completed` or `aborted` |
+| Turn stops on error or session closes | `STOP_FAILURE` or `SESSION_END` |
+
+For example, match a tool's before and after callbacks by its host call ID in
+memory. Map a known tool to a fixed identifier such as `check`, copy only its
+integer exit code if available, and discard the call ID and result. Ignore
+repeated notifications, unobserved transitions and editor focus changes.
+Never send keystrokes, command lines or a periodic “still working” event.
+A working folder can reveal a username or Project name. Explain [Project
+metadata and sync](protocol.md#2a-project-identity) before collecting it.
+
 ## Community identity
 
 Use `harness_id: "community"` together with
@@ -21,9 +118,9 @@ Project changes. The namespace prevents accidental collisions. The bearer
 authenticates the local caller with the same device credential used by built-in
 Adapters.
 
-Built-in Adapters keep their existing identities, sources and routes.
-Community events require a daemon release that recognizes the two new enum
-values.
+Generate a random UUID for the session key when the host opens a session
+unless it already supplies an opaque key. Never include a username, account
+ID, path or prompt. Use a separate, fresh event ID for each lifecycle moment.
 `browser_extension`, `editor_extension` and `manual_pick` remain reserved.
 Future native integrations can submit compatible lifecycle metadata using their
 own namespace. A new browser or editor source requires its own daemon policy.
@@ -93,6 +190,8 @@ Refusals return `{"error":"<code>"}` with a fixed code and no submitted value.
 
 ## CLI and working example
 
+For a complete isolated run, [try the JavaScript example](#check-compatibility-and-test-delivery).
+
 `traction ingest [--data-dir <path>] [--port <n>] [--socket-path <path>]`
 reads one event from stdin with the same size cap. The command uses the
 daemon token in the selected data directory, tries the Unix socket where
@@ -107,30 +206,40 @@ operations have five-second timeouts.
 - Exit 3 reports `daemon_unreachable`. A lost reply can follow a successful
   submission, so retry the same event ID and body.
 
-[The example Adapter](../scripts/community_adapter_example.py) turns a local
-Harness session-start observation into an event using the Harness's opaque
-session key, observed timestamp and working folder. Its deterministic event ID
-comes from the namespaced session and lifecycle moment. With the daemon running
-and this checkout as the current folder, generate and submit one observation
-over both transports. Choose a fresh session UUID for another observation.
+## Delivery, Device Pause and retries
+
+- **HTTP 202 and CLI exit 0 confirm queueing only.** They guarantee
+  neither persistence nor Credited Time. The daemon alone measures human
+  presence, observes file mutations and computes time.
+- **Without internet**, the local daemon still accepts events before or
+  after Pairing. Normal sync handles stored Work Buckets on reconnection.
+  If the daemon itself is down, neither transport has a queue.
+- **On timeout, exit 3 or `busy`**, drop the event or retry from memory
+  with a short deadline, backoff and a fixed attempt limit. Never stall the
+  host. Serialize once at observation time. Reuse the exact bytes, including
+  the same ID and timestamp. Rerunning a preview creates a new observation.
+  The Python example derives a stable ID for one session start, but running
+  it again changes the timestamp.
+- **During Device Pause** the daemon drops events even when it returns 202.
+  If the helper observes Pause, stop forwarding and discard pending retries.
+  Leave Resume to the user. Never replay paused work, shift timestamps or
+  generate replacement events. Watcher observations are live-only and sealed
+  Work Buckets never change.
+- **On validation, size, authorization or policy failures**, stop retrying.
+  Report a fixed reason code, never a payload, token or raw child output.
+  Fix the field mapping or installation before sending new events.
+
+## Verify a change
+
+Run the offline tests with Python and Node. Run the daemon integration suite
+in the disposable VM.
 
 ```sh
-python3 scripts/community_adapter_example.py 7c365fcc-6657-403d-92b9-10af26a257f2 "$PWD" > event.json
-traction ingest < event.json
-printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.traction/daemon.token")" |
-curl --noproxy '*' --max-time 1 --header @- \
-  --header 'Content-Type: application/json' --data-binary @event.json \
-  http://127.0.0.1:41937/v1/event
+python3 -B examples/community-adapter/test_adapter.py
+cargo test --locked -p traction-daemon --test community_ingest -- --nocapture
 ```
 
-The same request can be sent to `/v1/event` through the Unix socket. Release
-smoke tests run the example through the packaged command and HTTP and poll
-SQLite for the daemon-resolved Project and single row per ID.
-
-The daemon accepts events with the internet disconnected or before Pairing.
-Normal sync handles stored Work Buckets when the device reconnects. If the
-daemon is down, the CLI and endpoint provide no queue. Use a short, bounded
-timeout off the Harness's critical path. An Adapter that retries can keep a
-bounded queue of normalized events with their original timestamps. Device
-Pause spans and sealed Work Buckets still apply, and the watcher's live file
-observations are never backfilled.
+The [integration suite](../crates/traction-daemon/tests/community_ingest.rs)
+covers real persistence across retries and restart, Device Pause, refusals,
+transport checks and watcher ownership. The [release smoke test](../scripts/release.py)
+also submits the Python example through the packaged CLI and loopback HTTP.

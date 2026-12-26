@@ -908,6 +908,7 @@ async fn run_stage(
     let dir = tempfile_dir()?;
     let stage = async {
         if o.mixed.enabled() {
+            mixed::refresh_fixture_profile_repo(pool, o.peak_devices).await?;
             let stack = mixed::Stack::start(o, db_url, &dir).await?;
             return measure(
                 o,

@@ -126,6 +126,72 @@ At 765 offered req/s, realtime p95 was 10.696 ms, backlog p95 was 122.296 ms and
 | `mixed-load-3825ms.json` | `38695eb4ff95a0e04c1d2cf23db2469d33198f128fda15426645d377aa5a1ff6` |
 | `mixed-load-2000ms.json` | `30d5a5bbdb816de9cb4177c3c3dc02800a8b8d121122e6e1dc8cedbc898b4b74` |
 
+## Linux WAL placement comparison
+
+The scheduled ladder and the manual dispatch default use 32 server pool connections. Manual dispatch also accepts 8 and 16. The production server pool default remains 16. The load workflow still uses its PostgreSQL 17 service and pinned Versity store.
+
+On December 25, 2026 UTC, the public-profile fixture refresh was tested as uncommitted work based on `fa364811293f3919ac0b4eefde779de04b90d197`. The comparison used one Debian arm64 guest with four CPUs, 9 GiB RAM, PostgreSQL 17.12, and the exact pinned Linux arm64 Versity executable with its POSIX backend. Both Axum and the generator used soft and hard open-file limits of 65,536. An earlier attempt at a 1,024 soft limit failed during the 1,530-client bursts and lost resource samples. The corrected runs used the same optimized binary and all original workload, resource and correctness gates.
+
+| Offered ingest req/s | Btrfs WAL, 16 connections p95 (ms) | Btrfs WAL, 32 connections p95 (ms) | ext4 WAL, 16 connections p95 (ms) | ext4 WAL, 32 connections p95 (ms) |
+|---:|---:|---:|---:|---:|
+| 100 | 27.027 | 27.962 | 9.323 | 9.285 |
+| 200 | 29.044 | 31.332 | 11.420 | 13.485 |
+| 400 | **332.911** | **804.421** | 16.429 | 15.778 |
+| 765 | **504.583** | 45.478 | **83.624** | 15.234 |
+
+Bold values missed the under-50 ms ingest gate. All four corrected ladders had zero ingest, web, SSE and storage errors. The ext4 WAL ladder at 32 connections passed every stage, with peak Axum RSS of 143.492 MiB. At 400 req/s with Btrfs WAL and 32 connections, PostgreSQL repeatedly had all 32 pool connections waiting on WAL, and pool acquisition p95 was 120.902 ms. The ext4 WAL run reduced it to 0.069 ms at that load. The guest's one-write `pg_test_fsync` probe measured 7.830–8.069 ms for `fdatasync` on Btrfs and 4.044–4.113 ms on ext4. PostgreSQL data stayed on Btrfs while the comparison moved WAL to the guest's ext4 disk. A guest kernel fault interrupted the first ext4 attempt during seeding. The completed comparison retained the same settings after recovery.
+
+### Reproduce and verify durability
+
+On an isolated Linux fixture, put `TRACTION_FIXTURE_DATA_ROOT` and `TRACTION_FIXTURE_WAL_ROOT` on the filesystems to compare. Use writable roots with physical space for the database template, a full stage clone and WAL. A sparse disk's virtual free space needs a separate physical-space check. The example starts a fresh fixture cluster on an unused loopback port. Use the same dedicated shell for setup, probes, both ladders and shutdown. Use the same PostgreSQL version, data filesystem, server settings, package, Frames and optimized binary in both runs. For the baseline, use a WAL root on the same filesystem as the data root.
+
+```sh
+set -eu
+pg_bin=$(pg_config --bindir)
+pg_data=$(mktemp -d "${TRACTION_FIXTURE_DATA_ROOT:?}/pg-data.XXXXXX")
+pg_wal=$(mktemp -d "${TRACTION_FIXTURE_WAL_ROOT:?}/pg-wal.XXXXXX")
+pg_run=$(mktemp -d)
+fixture_port=${TRACTION_FIXTURE_PG_PORT:-5432}
+fixture_url="postgres://postgres:postgres@127.0.0.1:$fixture_port/postgres"
+printf '%s\n' postgres > "$pg_run/password"
+"$pg_bin/initdb" -D "$pg_data" --waldir="$pg_wal" --username=postgres \
+  --auth-local=trust --auth-host=scram-sha-256 --pwfile="$pg_run/password"
+rm "$pg_run/password"
+"$pg_bin/pg_ctl" -D "$pg_data" -l "$pg_run/postgres.log" \
+  -o "-h 127.0.0.1 -p $fixture_port -k $pg_run -c track_io_timing=on -c track_wal_io_timing=on" \
+  -w start
+trap '
+  pg_status=$?
+  "$pg_bin/pg_ctl" -D "$pg_data" -m fast -w stop || :
+  exit "$pg_status"
+' 0
+findmnt -T "$pg_data" -o TARGET,SOURCE,FSTYPE,OPTIONS
+findmnt -T "$(readlink -f "$pg_data/pg_wal")" -o TARGET,SOURCE,FSTYPE,OPTIONS
+durability=$(psql -XAt "$fixture_url" -v ON_ERROR_STOP=1 -c \
+  "SELECT current_setting('fsync') || '|' || current_setting('synchronous_commit') || '|' ||
+          current_setting('full_page_writes') || '|' || current_setting('wal_sync_method')")
+printf '%s\n' "$durability"
+test "$durability" = 'on|on|on|fdatasync'
+```
+
+Probe both target filesystems outside the measurement window.
+
+```sh
+data_probe=$(mktemp -d "$TRACTION_FIXTURE_DATA_ROOT/pg-sync.XXXXXX")
+wal_probe=$(mktemp -d "$TRACTION_FIXTURE_WAL_ROOT/pg-sync.XXXXXX")
+"$pg_bin/pg_test_fsync" -s 1 -f "$data_probe/sync-probe"
+"$pg_bin/pg_test_fsync" -s 1 -f "$wal_probe/sync-probe"
+```
+
+Follow the [load workflow](../.github/workflows/load.yml) to run both complete ladders sequentially, passing `--database-url "$fixture_url"` and the test service PIDs. Before launching each ladder, set `ulimit -Sn 65536` and `ulimit -Hn 65536` in its shell, and record `TRACTION_DB_MAX_CONNECTIONS`. Check the Axum and generator `max_open_files` fields in every report. Retain all stage reports, their SHA-256s, the build fingerprint, the mount and durability receipts, and any interrupted attempts. Stop the disposable cluster after the ladders.
+
+```sh
+"$pg_bin/pg_ctl" -D "$pg_data" -m fast -w stop
+trap - 0
+```
+
+This comparison establishes the result for the tested guest and WAL placement. The workflow's PostgreSQL storage layout is managed by the runner. Fresh Actions measurements on the changed source and direct capacity and cost measurements on the priced host remain pending.
+
 ## Running on a deployed fixture
 
 Use a dedicated authorized fixture host with a fresh Postgres database, an isolated S3 bucket and the packaged standalone app. The driver has a fixture provisioning mode that creates a fresh database and writes a scope manifest with owner-only permissions on Unix. Provision one database per deployed stage and use its printed database name for the Axum config. Run within the two-hour lifetime of the fixture owner sessions. The file contains the seed for disposable test identities and belongs outside the repository and report artifacts.

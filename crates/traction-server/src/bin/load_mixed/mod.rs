@@ -4,8 +4,16 @@ pub(super) use resources::{Sampler, sample_ingest};
 mod storage;
 mod web;
 
+#[cfg(not(test))]
 #[path = "../../../tests/common/github.rs"]
 mod github;
+#[cfg(test)]
+#[path = "../../../tests/common/mod.rs"]
+mod test_support;
+#[cfg(test)]
+use test_support::github;
+#[cfg(test)]
+mod tests;
 
 use super::*;
 use axum::http::{Method, StatusCode};
@@ -18,6 +26,7 @@ use tokio::task::JoinHandle;
 
 const VERSION: &str = "mixed-v1";
 const BUCKET: &str = "traction-load";
+const FIXTURE_REPO_ID: i64 = 1_296_269;
 pub(super) const SUBMISSIONS: u64 = 6;
 
 #[derive(Default)]
@@ -261,7 +270,8 @@ pub(super) async fn prepare(o: &Opts, pool: &PgPool, scope: &str) -> Result<(), 
         .await
         .map_err(sql)?;
     let checked = now_ms() as i64;
-    sqlx::query("INSERT INTO repo_sharing_checks VALUES (1296269, FALSE, $1)")
+    sqlx::query("INSERT INTO repo_sharing_checks VALUES ($1, FALSE, $2)")
+        .bind(FIXTURE_REPO_ID)
         .bind(checked)
         .execute(pool)
         .await
@@ -272,7 +282,7 @@ pub(super) async fn prepare(o: &Opts, pool: &PgPool, scope: &str) -> Result<(), 
     sqlx::query(
         "INSERT INTO linked_repos (user_id, project_id, github_repo_id, full_name,
                                    installation_id, linked_at_ms, repo_private, checked_at_ms)
-         SELECT user_id, project_id, 1296269, 'octocat/Hello-World', 4242, $2, FALSE, $2
+         SELECT user_id, project_id, $3, $4, $5, $2, FALSE, $2
          FROM projects WHERE user_id = ANY($1)",
     )
     .bind(
@@ -282,6 +292,41 @@ pub(super) async fn prepare(o: &Opts, pool: &PgPool, scope: &str) -> Result<(), 
             .collect::<Vec<_>>(),
     )
     .bind(checked)
+    .bind(FIXTURE_REPO_ID)
+    .bind(github::REPO)
+    .bind(github::INSTALLATION_ID)
+    .execute(pool)
+    .await
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// The local stage can inherit a public check from before the long seed and
+/// clone. Renew only the known public profile fixture and its repository check.
+pub(super) async fn refresh_fixture_profile_repo(
+    pool: &PgPool,
+    profile_device: u64,
+) -> Result<(), String> {
+    sqlx::query(
+        "WITH checked_link AS (
+             UPDATE linked_repos l SET checked_at_ms = $1
+             FROM repo_sharing_checks r
+             WHERE l.user_id = $2 AND l.project_id = $3 AND l.github_repo_id = $4
+               AND l.full_name = $5 AND l.installation_id = $6
+               AND l.github_repo_id = r.github_repo_id
+               AND NOT l.repo_private AND NOT r.repo_private
+               AND l.checked_at_ms > 0 AND r.checked_at_ms > 0
+             RETURNING l.github_repo_id
+         )
+         UPDATE repo_sharing_checks r SET checked_at_ms = $1
+         FROM checked_link l WHERE r.github_repo_id = l.github_repo_id",
+    )
+    .bind(now_ms() as i64)
+    .bind(format!("lu{profile_device}"))
+    .bind(project_of(profile_device))
+    .bind(FIXTURE_REPO_ID)
+    .bind(github::REPO)
+    .bind(github::INSTALLATION_ID)
     .execute(pool)
     .await
     .map_err(sql)?;
